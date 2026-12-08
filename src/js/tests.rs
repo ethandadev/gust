@@ -1,0 +1,907 @@
+use super::{Host, Realm, Value};
+
+fn evaluate(source: &str) -> Value {
+    Realm::new().eval(source, &mut ()).expect("execute script")
+}
+
+#[test]
+fn in_checks_existence_not_value_and_preserves_for_syntax() {
+    assert_eq!(evaluate("let o = {a: undefined}; let a = [, 2]; let n = 0; (n++, 'a') in o && n === 1 && !('b' in o) && !(0 in a) && 1 in a && 'length' in a && 'push' in a"), Value::Bool(true));
+    assert_eq!(evaluate("let o = {x: 1}; let n = 0; for (let k in o) n++; for (let x = ('x' in o); x; x = false) n++; n"), Value::Number(2.0));
+    assert!(Realm::new().eval("'x' in null", &mut ()).is_err());
+    struct TestHost;
+    impl Host for TestHost {
+        fn get_global(&mut self, name: &str) -> Result<Option<Value>, String> {
+            Ok((name == "host").then_some(Value::HostObject(1)))
+        }
+        fn has_property(&mut self, _: u64, name: &str) -> Result<bool, String> {
+            Ok(name == "exists")
+        }
+    }
+    assert_eq!(
+        Realm::new()
+            .eval("'exists' in host && !('missing' in host)", &mut TestHost)
+            .unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn delete_removes_own_properties_and_preserves_array_length() {
+    assert_eq!(evaluate("let o = {a: 1, b: 2}; let n = 0; let a = [1, 2]; let result = delete o[(n++, 'a')]; o.a = 3; let keys = ''; for (let k in o) keys += k; result && n === 1 && keys === 'ba' && delete a[0] && a.length === 2 && a[0] === undefined && !(delete a.length)"), Value::Bool(true));
+    assert_eq!(evaluate("let x = 1; let n = 0; !(delete x) && delete absent && delete (n++) && n === 1 && !(delete 'abc'[0]) && delete 'abc'[4]"), Value::Bool(true));
+    assert!(Realm::new().eval("delete null.x", &mut ()).is_err());
+}
+
+#[test]
+fn labelled_control_flows_through_nested_statements() {
+    assert_eq!(evaluate("let n = 0; outer: inner: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) continue outer; n++; } } n === 3"), Value::Bool(true));
+    assert_eq!(evaluate("let n = 0; exit: { for (let x of [1, 2]) { switch(x) { case 2: break exit; } n += x; } n = 99; } n === 1"), Value::Bool(true));
+    assert_eq!(
+        evaluate("let n = 0; a: b: while (n < 4) { n++; if (n < 3) continue a; break b; } n"),
+        Value::Number(3.0)
+    );
+    for source in [
+        "break missing;",
+        "a: { continue a; }",
+        "a: a: while (true) break;",
+        "a: while (true) { function f() { break a; } }",
+        "a: { break\na; }",
+    ] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn for_in_enumerates_supported_own_keys_in_order() {
+    assert_eq!(evaluate("let o = {z: 1, 10: 1, 2: 1, a: 1}; let s = ''; let fs = []; for (let k in o) { s += k + ','; fs.push(() => k); } s === '2,10,z,a,' && fs[0]() === '2' && fs[3]() === 'a'"), Value::Bool(true));
+    assert_eq!(evaluate("let s = ''; let a = [, 5]; a.x = 3; for (var k in a) s += k; for (let n in null) s += 'bad'; for (let n in '🌏') s += n; s === '1x01' && k === 'x'"), Value::Bool(true));
+    assert_eq!(
+        evaluate("let o = {}; for (o.k in {a: 1, b: 2}) { if (o.k === 'a') continue; break; } o.k"),
+        Value::String("b".into())
+    );
+}
+
+#[test]
+fn switch_matches_falls_through_and_respects_scope() {
+    assert_eq!(evaluate("let s = ''; switch (2) { case 1: s += 'a'; break; default: s += 'd'; case 2: s += 'b'; case 3: s += 'c'; break; } s === 'bc'"), Value::Bool(true));
+    assert_eq!(evaluate("let s = ''; let i = 0; switch (4) { case ++i: s += 'a'; default: s += 'd'; case ++i: s += 'b'; } s === 'db' && i === 2"), Value::Bool(true));
+    assert_eq!(evaluate("let x = 0; for (let i = 0; i < 3; i++) { switch(i) { case 1: continue; default: x++; break; } x += 10; } x === 22"), Value::Bool(true));
+    assert_eq!(
+        evaluate("switch (1) { case 1: let x = 4; case 2: x += 1; x; break; }"),
+        Value::Number(5.0)
+    );
+    for source in [
+        "switch (1) { default: break; default: break; }",
+        "switch (1) { case 1: continue; }",
+        "switch (1) { case 1: let x; case 2: let x; }",
+        "switch (2) { case 1: let x = 1; case 2: x; }",
+    ] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn void_evaluates_operand_and_returns_undefined() {
+    assert_eq!(
+        evaluate("let x = 0; (void ++x) === undefined && x === 1 && (void 0 + 2) !== (void 0)"),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn for_of_iterates_and_scopes_bindings() {
+    assert_eq!(evaluate("let fs = []; for (const x of [1, 2, 3]) { fs.push(() => x); } fs[0]() === 1 && fs[1]() === 2 && fs[2]() === 3"), Value::Bool(true));
+    assert_eq!(evaluate("let a = [1, 2]; let total = 0; for (let x of a) { total += x; if (x === 1) a.push(3); if (x === 2) continue; if (x === 3) break; } total"), Value::Number(6.0));
+    assert_eq!(evaluate("let s = ''; for (var x of '🌏a') s += x; let o = {}; for (o.x of [3, 4]) {} s === '🌏a' && x === 'a' && o.x === 4"), Value::Bool(true));
+    for source in [
+        "for (const x of x) {}",
+        "for (let x of [1]) { var x; }",
+        "for (1 of [1]) {}",
+        "for (let x = 1 of [1]) {}",
+        "for (let x of null) {}",
+    ] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn template_literals_evaluate_substitutions_and_escapes() {
+    assert_eq!(
+        evaluate(
+            r#"let n = 0; let s = `a${++n}${{x: `b${n}`}.x}\n\x43\u0044\`\${z}`; s === 'a1b1\nCD`${z}' && n === 1"#
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(evaluate("`a\r\nb`"), Value::String("a\nb".into()));
+    assert_eq!(
+        evaluate("`${(1, 2)}:${false}:${null}`"),
+        Value::String("2:false:null".into())
+    );
+    for source in ["`abc", "`${1", "`${}`", r"`\8`", "`x${1}y"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn bitwise_operators_convert_and_obey_precedence() {
+    assert_eq!(evaluate("(4098 & 4096) === 4096 && (1 | 2 ^ 3 & 1) === 3 && (8 >> 1 + 1) === 2 && (1 << 2 + 1) === 8 && (2 < 3 & 1) === 1"), Value::Bool(true));
+    assert_eq!(evaluate("(~0) === -1 && (-1 >>> 0) === 4294967295 && (-8 >> 34) === -2 && (1 << -1) === -2147483648 && (4294967297 | 0) === 1 && (Infinity | 0) === 0 && (NaN | 0) === 0"), Value::Bool(true));
+    assert_eq!(
+        evaluate("let a = 3; a <<= 2; a |= 1; a &= 15; a ^= 3; a >>= 1; a >>>= 1; a"),
+        Value::Number(3.0)
+    );
+}
+
+#[test]
+fn regex_literals_and_division_are_distinct() {
+    assert_eq!(
+        evaluate(r#"let r = /\/+/g; r.source === '\\/+' && r.flags === 'g' && 24 / 3 / 2 === 4"#),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate(r#"let r = /[a/b\]]+/mi; r.flags === 'im' && r !== /[a/b\]]+/mi"#),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("let n = 0; if (true) /x/.source; n = 8 / 2; n"),
+        Value::Number(4.0)
+    );
+    for source in ["/abc", "/abc/gg", "/abc/z", "/abc/uv", "/abc\n/"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn nullish_coalescing_short_circuits_and_requires_grouping() {
+    assert_eq!(evaluate("let n = 0; let f = () => { n++; return 9; }; (null ?? f()) === 9 && (undefined ?? 3) === 3 && (0 ?? f()) === 0 && (false ?? f()) === false && ('' ?? f()) === '' && n === 1"), Value::Bool(true));
+    assert_eq!(evaluate("(null ?? false) || 4"), Value::Number(4.0));
+    assert_eq!(evaluate("null ?? (false || 4)"), Value::Number(4.0));
+    assert_eq!(evaluate("null ?? undefined ?? 7"), Value::Number(7.0));
+    for source in [
+        "null ?? false || 4",
+        "false && null ?? 4",
+        "null ?? false && 4",
+        "false || null ?? 4",
+    ] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn evaluates_primitives_conditions_and_updates() {
+    assert_eq!(
+        evaluate(
+            "let rate = 2; rate *= 3; let before = rate++;              if (before == '6' && rate === 7) { rate + .5; } else { 0; }"
+        ),
+        Value::Number(7.5)
+    );
+    assert_eq!(
+        evaluate("'Ready ' + (2 + 3) + ' 🚀'"),
+        Value::String("Ready 5 🚀".into())
+    );
+    assert_eq!(
+        evaluate(r#"'\uD83D\uDE80'.length === 2 && 0x3f + 0b1 === 64"#),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("false && absent; null == undefined ? typeof absent : absent"),
+        Value::String("undefined".into())
+    );
+}
+
+#[test]
+fn compares_strings_by_utf16_and_handles_nan_relations() {
+    assert_eq!(
+        evaluate("'🌏' < '' && !('🌏' > '') && !(0 / 0 <= 1) && (0 / 0 !== 0 / 0)"),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn evaluates_arrays_objects_and_identity() {
+    assert_eq!(
+        evaluate(
+            "let items = [4,,]; let copy = items; copy[1] = 8;              let object = { items, 'key': 3 };              items.push(object.key); items.length = 2;              object.items === items && items[2] === undefined && items.length === 2              && items[0] + items[1] === 12 && items !== [4, 8]"
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn spreads_arrays_strings_and_host_iterables_in_order() {
+    let mut host = Document::default();
+    let result = Realm::new()
+        .eval(
+            "let seen = ''; function mark(s) { seen += s; return s; } \
+         let list = [mark('a'), ...[mark('b'), ,], ...document.nodes, ...'🌏Z', mark('c'), ,]; \
+         seen === 'abc' && list.length === 9 && list[2] === undefined && \
+         list[3] === document.getElementById('status') && list[4] === 7 && \
+         list[5] === '🌏' && list[6] === 'Z' && list[7] === 'c' && list[8] === undefined",
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(result, Value::Bool(true));
+    assert_eq!(host.iterations, 1);
+    let error = Realm::new().eval("[...document]", &mut host).unwrap_err();
+    assert!(error.to_string().contains("not iterable"));
+}
+
+#[test]
+fn array_callbacks_handle_sparse_arrays_mutations_and_short_circuiting() {
+    assert_eq!(
+        evaluate(
+            "let input = [1, , 3, 4]; let context = { target: 3 }; let seen = ''; \
+             let some = input.some(function(value, i, array) { \
+                 seen += i; if (array !== input) return false; return value === this.target; \
+             }, context); \
+             let found = input.find((value, i) => { seen += i; return i === 1; }); \
+             let changed = input.find((value, i) => { if (i === 0) input[0] = 9; return i === 0; }); \
+             let mapped = input.map((value, i) => value + i); \
+             let visited = ''; let returned = mapped.forEach((value, i) => visited += i); \
+             some === true && seen === '0201' && found === undefined && changed === 1 && \
+             ![].some(() => true) && [].find(() => true) === undefined && mapped.length === 4 && \
+             mapped[0] === 9 && mapped[2] === 5 && visited === '023' && returned === undefined"
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate(
+            "let input = [0, 1, 2]; let visited = ''; \
+             input.some((value, index) => { if (index === 0) { input.length = 1; input[3] = 3; } \
+             visited += index; return false; }); visited"
+        ),
+        Value::String("0".into())
+    );
+    let error = Realm::new().eval("[].some(1)", &mut ()).unwrap_err();
+    assert!(error.to_string().contains("not callable"));
+}
+
+#[test]
+fn splits_strings_with_separator_and_uint32_limit() {
+    assert_eq!(
+        evaluate(
+            "let words = 'en-US'.split('-'); let empty = 'a,,'.split(','); \
+             let letters = '你好'.split('', 1); \
+             words.length === 2 && words[0] === 'en' && words[1] === 'US' && \
+             empty.length === 3 && empty[1] === '' && empty[2] === '' && \
+             letters.length === 1 && letters[0] === '你' && \
+             'abc'.split()[0] === 'abc' && 'abc'.split(undefined, 1)[0] === 'abc' && \
+             ''.split('').length === 0 && ''.split('-')[0] === '' && \
+             'a-b-c'.split('-', -1).length === 3 && 'a-b-c'.split('-', 4294967297).length === 1 && \
+             'a-b-c'.split('-', 0).length === 0 && 'a-b-c'.split('-', Infinity).length === 0"
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn persists_realm_and_retains_closures() {
+    let mut realm = Realm::new();
+    assert_eq!(
+        realm.eval(
+            "let after = makeCounter(4);              function makeCounter(initial) { let count = initial; return () => ++count; }              let before = after(); before",
+            &mut (),
+        ).unwrap(),
+        Value::Number(5.0)
+    );
+    assert_eq!(realm.eval("after()", &mut ()).unwrap(), Value::Number(6.0));
+    let callback = realm.eval("after", &mut ()).unwrap();
+    assert_eq!(
+        realm
+            .call(callback, Value::Undefined, &[], &mut ())
+            .unwrap(),
+        Value::Number(7.0)
+    );
+}
+
+#[test]
+fn handles_lexical_scope_and_this() {
+    assert_eq!(
+        evaluate(
+            "let outside = 3;              let o = { outside: 8, make: function() { return () => this.outside; } };              let yes = o.make(); { let outside = 2; var result = yes() + outside; }              result + outside"
+        ),
+        Value::Number(13.0)
+    );
+    assert_eq!(
+        evaluate("function f() { return\n42; } f()"),
+        Value::Undefined
+    );
+}
+
+#[test]
+fn evaluates_loops_and_early_returns() {
+    assert_eq!(
+        evaluate(
+            "function sum() { let i = 0, total = 0;              while (i < 10) { ++i; if (i === 2) continue; if (i === 5) break; total += i; }              return total; } sum()"
+        ),
+        Value::Number(8.0)
+    );
+}
+
+#[test]
+fn counted_loops_evaluate_clauses_left_to_right() {
+    assert_eq!(
+        evaluate(
+            "let updates = 0; let value = skipped; for (var skipped; false;) {} \
+             for (var i = 0, j = 5; i < 4; i++, j--, updates++) { \
+                 if (i === 1) continue; if (i === 3) break; } \
+             let successes = 0; for (; successes < 2;) successes++; \
+             for (;;) { ++successes; break; } \
+             value === undefined && updates === 3 && i === 3 && j === 2 && successes === 3"
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("function sample() { for (const result = 9;;) return result; } sample()"),
+        Value::Number(9.0)
+    );
+}
+
+#[test]
+fn counted_loops_capture_a_distinct_let_environment() {
+    assert_eq!(
+        evaluate(
+            "let callbacks = [], updates = []; let i = 99; \
+             for (let i = 0, original = () => i; i < 3; updates.push(() => i), i++) { \
+                 callbacks.push([() => i, original]); } \
+             i === 99 && callbacks[0][0]() === 0 && callbacks[1][0]() === 1 && \
+             callbacks[2][0]() === 2 && callbacks[2][1]() === 0 && \
+             updates[0]() === 1 && updates[1]() === 2 && updates[2]() === 3"
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("let callbacks = []; for (var j = 0; j < 2; j++) callbacks.push(() => j); callbacks[0]() === 2 && callbacks[1]() === 2"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("let callbacks = []; for (let i = 0; i < 3; i++) { let base = 10; callbacks.push(() => base + i); } callbacks[0]() === 10 && callbacks[2]() === 12"),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn does_not_accumulate_scopes_in_uncaptured_loop_iterations() {
+    let mut realm = Realm::new();
+    for _ in 0..4 {
+        assert_eq!(
+            realm
+                .eval("for (let i = 0; i < 5000; i++) i;", &mut ())
+                .unwrap(),
+            Value::Number(4999.0)
+        );
+    }
+}
+
+#[test]
+fn do_while_checks_after_the_first_iteration() {
+    assert_eq!(
+        evaluate(
+            "let n = 0, checks = 0; \
+             do { ++n; if (n === 1) continue; if (n === 3) break; } while (++checks < 8) \
+             do { n++; } while (false); n === 4 && checks === 2"
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("do { 5; break; } while (false)"),
+        Value::Number(5.0)
+    );
+}
+
+#[test]
+fn rejects_invalid_loop_bindings_before_evaluation() {
+    let mut realm = Realm::new();
+    realm.eval("let changed = false", &mut ()).unwrap();
+    for source in [
+        "changed = true; for (let i = 0, i = 1;;) break;",
+        "changed = true; for (let i = 0;;) { if (false) var i; break; }",
+        "changed = true; for (const i;;) break;",
+        "changed = true; for (;;) continue missing;",
+    ] {
+        let error = realm.eval(source, &mut ()).unwrap_err();
+        assert!(
+            error.to_string().starts_with("SyntaxError"),
+            "{source}: {error}"
+        );
+        assert_eq!(realm.eval("changed", &mut ()).unwrap(), Value::Bool(false));
+    }
+    let error = realm
+        .eval("let i = 3; for (let i = i;;) break;", &mut ())
+        .unwrap_err();
+    assert!(error.to_string().starts_with("ReferenceError"));
+}
+
+#[derive(Default)]
+struct Document {
+    text: String,
+    callback: Option<Value>,
+    iterations: usize,
+}
+
+impl Host for Document {
+    fn get_global(&mut self, name: &str) -> Result<Option<Value>, String> {
+        Ok((name == "document").then_some(Value::HostObject(1)))
+    }
+
+    fn get(&mut self, object: u64, name: &str) -> Result<Value, String> {
+        Ok(match (object, name) {
+            (1, "getElementById") => Value::HostFunction(8),
+            (1, "nodes") => Value::HostObject(3),
+            (2, "textContent") => Value::String(self.text.clone()),
+            (2, "listen") => Value::HostFunction(9),
+            _ => Value::Undefined,
+        })
+    }
+
+    fn set(&mut self, object: u64, name: &str, value: Value) -> Result<(), String> {
+        if (object, name) != (2, "textContent") {
+            return Err("unknown property".into());
+        }
+        self.text = value.to_js_string();
+        Ok(())
+    }
+
+    fn call(&mut self, function: u64, receiver: Value, args: &[Value]) -> Result<Value, String> {
+        match (function, receiver, args) {
+            (8, Value::HostObject(1), [Value::String(name)]) if name == "status" => {
+                Ok(Value::HostObject(2))
+            }
+            (9, Value::HostObject(2), [callback]) => {
+                self.callback = Some(callback.clone());
+                Ok(Value::Undefined)
+            }
+            _ => Err("unexpected method call or receiver".into()),
+        }
+    }
+
+    fn iterable(&mut self, object: u64) -> Result<Option<Vec<Value>>, String> {
+        if object != 3 {
+            return Ok(None);
+        }
+        self.iterations += 1;
+        Ok(Some(vec![Value::HostObject(2), Value::Number(7.0)]))
+    }
+}
+
+#[test]
+fn calls_host_methods_and_dispatches_stored_callback() {
+    let mut host = Document::default();
+    let mut realm = Realm::new();
+    let result = realm.eval(
+        "let status = document.getElementById('status');          status.textContent = 'Ready ' + (2+3);          status.listen(function(message) { this.textContent += message; });          status === document.getElementById('status');",
+        &mut host,
+    ).unwrap();
+    assert_eq!(result, Value::Bool(true));
+    assert_eq!(host.text, "Ready 5");
+    let callback = host.callback.take().unwrap();
+    realm
+        .call(
+            callback,
+            Value::HostObject(2),
+            &[Value::String("!".into())],
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(host.text, "Ready 5!");
+}
+
+#[test]
+fn reports_errors_and_bounds_work() {
+    let mut realm = Realm::new();
+    for (source, message) in [
+        ("let x = ;", "SyntaxError"),
+        ("let class = 1", "SyntaxError"),
+        ("return 1", "SyntaxError"),
+        ("{ let x = x; }", "ReferenceError"),
+        ("const x = 1; x = 2", "TypeError"),
+        ("let y; let y;", "SyntaxError"),
+        ("null.field", "TypeError"),
+        ("[].length = -1", "RangeError"),
+        ("while (true);", "execution steps"),
+        ("for (;;);", "execution steps"),
+        ("function recur() { return recur(); } recur()", "call depth"),
+    ] {
+        let error = realm.eval(source, &mut ()).unwrap_err();
+        assert!(error.to_string().contains(message), "{source}: {error}");
+    }
+
+    let nested = format!("{}0{}", "(".repeat(1024), ")".repeat(1024));
+    assert!(realm
+        .eval(&nested, &mut ())
+        .unwrap_err()
+        .to_string()
+        .contains("nesting"));
+    assert!(realm
+        .eval(&"1+".repeat(512), &mut ())
+        .unwrap_err()
+        .to_string()
+        .contains("expression depth"));
+    assert!(realm
+        .eval(&" ".repeat(super::MAX_SOURCE_BYTES + 1), &mut ())
+        .unwrap_err()
+        .to_string()
+        .contains("source size"));
+
+    let blocks = format!(
+        "function deep() {{ {}return deep();{} }} deep()",
+        "{".repeat(24),
+        "}".repeat(24)
+    );
+    assert!(realm
+        .eval(&blocks, &mut ())
+        .unwrap_err()
+        .to_string()
+        .contains("execution nesting"));
+}
+
+#[test]
+fn rejects_an_object_from_another_realm() {
+    let mut realm = Realm::new();
+    let callback = realm.eval("() => 1", &mut ()).unwrap();
+    let error = Realm::new()
+        .call(callback, Value::Undefined, &[], &mut ())
+        .unwrap_err();
+    assert!(error.to_string().contains("different realm"));
+}
+
+#[test]
+fn handles_throw_catch_and_finally_completions() {
+    assert_eq!(evaluate("let x = {}; let got; try { throw x; } catch (e) { got = e; } finally { x.done = true; } got === x && got.done"), Value::Bool(true));
+    assert_eq!(
+        evaluate("function f() { try { return 1; } finally { return 2; } } f()"),
+        Value::Number(2.0)
+    );
+    assert_eq!(evaluate("let n = 0; for (let i = 0; i < 3; i++) { try { if (i < 2) continue; break; } finally { n++; } } n"), Value::Number(3.0));
+    assert_eq!(
+        evaluate("let result; try { missing(); } catch (e) { result = e.name; } result"),
+        Value::String("ReferenceError".into())
+    );
+    assert_eq!(
+        evaluate("let e = 9; try { throw 1; } catch (e) { let f = () => e; e = f() + 1; } e"),
+        Value::Number(9.0)
+    );
+    assert_eq!(evaluate("function f() { try { throw 5; } finally { let x = 1; } } try { f(); } catch (e) { e; }"), Value::Number(5.0));
+    assert_eq!(
+        evaluate("try { throw 1; } catch { 7; }"),
+        Value::Number(7.0)
+    );
+    assert_eq!(
+        evaluate("try { throw 1; } catch (e) { var caught = e; } caught"),
+        Value::Number(1.0)
+    );
+}
+
+#[test]
+fn rejects_invalid_exception_syntax_and_preserves_limits() {
+    for source in ["throw\n1", "try {}", "try {} catch () {}", "try 1 catch {}"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+    let error = Realm::new()
+        .eval("try { while (true) {} } catch (e) { 42; }", &mut ())
+        .unwrap_err();
+    assert!(error.to_string().contains("resource limit"));
+    let error = Realm::new().eval("throw 'bad'", &mut ()).unwrap_err();
+    assert_eq!(error.to_string(), "Uncaught bad");
+}
+
+#[test]
+fn array_filter_every_reduce_and_includes_follow_sparse_semantics() {
+    assert_eq!(evaluate("let a = [1, , 3, 4]; let visited = ''; let selected = a.filter((v, i) => { visited += i; return v > 1; }); \
+        let total = a.reduce((sum, v, i) => sum + v + i, 0); \
+        visited === '023' && selected.length === 2 && selected[0] === 3 && selected[1] === 4 && \
+        total === 13 && a.reduce((x, y) => x + y) === 8 && a.every(v => v > 0) && \
+        !a.every(v => v < 4) && [].every(() => false) && a.includes(undefined) && \
+        [NaN].includes(NaN) && a.includes(3, -2) && !a.includes(1, 1)"), Value::Bool(true));
+    assert_eq!(evaluate("let a = [1, 2, 3]; let seen = ''; let r = a.filter((v, i) => { seen += i; if (i === 0) a.length = 1; return true; }); seen === '0' && r.length === 1"), Value::Bool(true));
+    assert!(Realm::new()
+        .eval("[,].reduce((a, b) => a + b)", &mut ())
+        .unwrap_err()
+        .to_string()
+        .contains("TypeError"));
+    assert!(Realm::new()
+        .eval("[].every(1)", &mut ())
+        .unwrap_err()
+        .to_string()
+        .contains("not callable"));
+}
+
+#[test]
+fn object_keys_and_assign_copy_own_properties_in_order() {
+    assert_eq!(evaluate("let source = { z: 1, '3': 3, a: 2, '1': 1 }; let target = { old: 8 }; let result = Object.assign(target, null, source, { a: 9 }); let keys = Object.keys(result); result === target && result.a === 9 && keys.length === 5 && keys[0] === '1' && keys[1] === '3' && keys[2] === 'old' && keys[3] === 'z' && keys[4] === 'a'"), Value::Bool(true));
+    assert_eq!(evaluate("let a = [1, 2, 3]; a.length = 1; a[2] = 4; let keys = Object.keys(a); keys.length === 2 && keys[0] === '0' && keys[1] === '2'"), Value::Bool(true));
+    assert!(Realm::new().eval("Object.keys(null)", &mut ()).is_err());
+}
+
+#[test]
+fn float32_arrays_are_mutable_and_visible_to_host_calls() {
+    struct Upload(Vec<f32>);
+    impl Host for Upload {
+        fn get_global(&mut self, name: &str) -> Result<Option<Value>, String> {
+            Ok((name == "upload").then_some(Value::HostFunction(1)))
+        }
+        fn call(&mut self, _: u64, _: Value, args: &[Value]) -> Result<Value, String> {
+            let Value::Float32Array(data) = &args[0] else {
+                return Err("expected float array".into());
+            };
+            self.0 = data.borrow().clone();
+            Ok(Value::Undefined)
+        }
+    }
+    let mut host = Upload(Vec::new());
+    let result = Realm::new().eval("let a = new Float32Array([1, 0.1, -2]); a[0] = 3; upload(a); let b = new Float32Array(2); b[1] = 4; a !== new Float32Array([3, 0.1, -2]) && a === a && a.length === 3 && a.byteLength === 12 && b[0] === 0 && b[1] === 4", &mut host).unwrap();
+    assert_eq!(result, Value::Bool(true));
+    assert_eq!(host.0, vec![3.0, 0.1_f32, -2.0]);
+}
+
+#[test]
+fn token_limit_is_bounded() {
+    assert!(super::lexer::tokenize(&";".repeat(131_071)).is_ok());
+    assert!(super::lexer::tokenize(&";".repeat(131_072)).is_err());
+}
+
+#[test]
+fn prototype_chains_constructors_and_instanceof() {
+    assert_eq!(evaluate("function A(x){this.x=x} A.prototype.y=2; let a=new A(3); a.x===3 && a.y===2 && a instanceof A && a instanceof Object && 'y' in a"), Value::Bool(true));
+    assert_eq!(evaluate("function A(){} function B(){} B.prototype=Object.create(A.prototype); let b=new B(); b instanceof A && b instanceof B && Object.getPrototypeOf(b)===B.prototype"), Value::Bool(true));
+    assert_eq!(evaluate("let p={x:1}; let o=Object.create(p); o.x=2; delete o.x; o.x===1 && Object.keys(o).length===0"), Value::Bool(true));
+    assert_eq!(
+        evaluate("function A(){return {x:4}} new A().x"),
+        Value::Number(4.0)
+    );
+    assert!(Realm::new()
+        .eval(
+            "let a={}; let b=Object.create(a); Object.setPrototypeOf(a,b)",
+            &mut ()
+        )
+        .is_err());
+    assert!(Realm::new().eval("1 instanceof {}", &mut ()).is_err());
+}
+
+#[test]
+fn optional_chaining_short_circuits_and_preserves_receivers() {
+    assert_eq!(
+        evaluate("let n=0; let a=null; a?.x.y(n++); a?.[n++]; a?.(n++); n===0"),
+        Value::Bool(true)
+    );
+    assert_eq!(evaluate("let o={x:3, f:function(a){return this.x+a}}; o?.f(2)===5 && o.f?.(4)===7 && o?.['f']?.(1)===4"), Value::Bool(true));
+    assert_eq!(
+        evaluate("let a={x:null}; a?.x?.y === undefined"),
+        Value::Bool(true)
+    );
+    assert!(Realm::new()
+        .eval("let a={x:null}; a?.x.y", &mut ())
+        .is_err());
+    assert!(Realm::new().eval("let a=null; (a?.x).y", &mut ()).is_err());
+}
+
+#[test]
+fn array_destructuring_declarations() {
+    assert_eq!(evaluate("let n=0; function f(){n++; return [2,3]}; let [a,b,c]=f(); a===2 && b===3 && c===undefined && n===1"), Value::Bool(true));
+    assert_eq!(
+        evaluate("const [a,,c]='abc'; a==='a' && c==='c'"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("function f(){var [a]=[4]; return a} f()"),
+        Value::Number(4.0)
+    );
+    assert!(Realm::new().eval("let [a,a]=[1,2]", &mut ()).is_err());
+    assert!(Realm::new().eval("let [a]=null", &mut ()).is_err());
+}
+
+#[test]
+fn rethrown_errors_keep_value_and_descriptive_message() {
+    assert_eq!(
+        evaluate("let x={name:'Problem', message:'bad'}; try { throw x } catch(e) { e===x }"),
+        Value::Bool(true)
+    );
+    let error = Realm::new()
+        .eval("try { missing.value } catch(e) { throw e }", &mut ())
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("ReferenceError: missing is not defined"));
+}
+
+#[test]
+fn symbols_preserve_identity_and_property_enumeration() {
+    assert_eq!(evaluate("let a=Symbol('x'); let b=Symbol('x'); let o={x:1}; o[a]=2; o[b]=3; let keys=Object.keys(o); let syms=Object.getOwnPropertySymbols(o); let copy=Object.assign({},o); typeof a==='symbol' && a!==b && o[a]===2 && o[b]===3 && keys.length===1 && syms.length===2 && syms[0]===a && syms[1]===b && copy[a]===2 && a in o && delete o[a] && !(a in o)"), Value::Bool(true));
+    assert_eq!(evaluate("Symbol.for('x')===Symbol.for('x') && Symbol.keyFor(Symbol.for('x'))==='x' && Symbol.keyFor(Symbol('x'))===undefined && Symbol.iterator===Symbol.iterator && typeof Symbol.toStringTag==='symbol'"), Value::Bool(true));
+    assert!(Realm::new().eval("new Symbol()", &mut ()).is_err());
+    assert!(Realm::new().eval("Symbol.keyFor('x')", &mut ()).is_err());
+}
+
+#[test]
+fn array_constructor_and_is_array() {
+    assert_eq!(evaluate("let a=Array(3); let b=new Array(1,2); Array.isArray(a) && a.length===3 && !(0 in a) && b.length===2 && b[1]===2 && Array.isArray([]) && !Array.isArray({}) && a instanceof Array && Object.getPrototypeOf(a)===Array.prototype && Array.isArray(Array.prototype)"), Value::Bool(true));
+    assert!(Realm::new().eval("Array(-1)", &mut ()).is_err());
+    assert!(Realm::new().eval("Array(1.5)", &mut ()).is_err());
+}
+
+#[test]
+fn object_define_property_descriptors() {
+    assert_eq!(evaluate("let o={}; let d={value:4}; Object.defineProperty(o,'x',d); o.x=7; o.x===4 && Object.keys(o).length===0 && !delete o.x"), Value::Bool(true));
+    assert_eq!(evaluate("let o={v:2}; Object.defineProperty(o,'x',{get:function(){return this.v},set:function(x){this.v=x},enumerable:true,configurable:true}); let p=Object.create(o); p.v=4; let a=p.x; p.x=8; a===4 && p.v===8 && o.v===2 && Object.keys(o).length===2 && delete o.x"), Value::Bool(true));
+    assert!(Realm::new()
+        .eval("Object.defineProperty({},'x',{get:1})", &mut ())
+        .is_err());
+    assert!(Realm::new()
+        .eval(
+            "Object.defineProperty({},'x',{value:1,get:function(){}})",
+            &mut ()
+        )
+        .is_err());
+}
+
+#[test]
+fn own_property_names_include_nonenumerable_and_order_indices() {
+    assert_eq!(evaluate("let o={b:1,'3':2,'1':3}; Object.defineProperty(o,'hidden',{value:4}); let names=Object.getOwnPropertyNames(o); names.length===4 && names[0]==='1' && names[1]==='3' && names[2]==='b' && names[3]==='hidden' && Object.keys(o).length===3 && Object.getOwnPropertyNames([1]).join===undefined"), Value::Bool(true));
+    assert_eq!(evaluate("let a=Object.getOwnPropertyNames([1,2]); a.length===3 && a[0]==='0' && a[1]==='1' && a[2]==='length'"), Value::Bool(true));
+}
+
+#[test]
+fn has_own_property_and_function_call_use_receivers() {
+    assert_eq!(evaluate("let s=Symbol(); let p={inherited:1}; let o=Object.create(p); o[s]=2; o.x=3; Object.prototype.hasOwnProperty.call(o,s) && o.hasOwnProperty('x') && !o.hasOwnProperty('inherited') && !o.hasOwnProperty(Symbol()) && [1].hasOwnProperty('length')"), Value::Bool(true));
+    assert_eq!(
+        evaluate("function f(x){return this.n+x} f.call({n:2},3)===5"),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn own_property_descriptor_reports_attributes_and_accessors() {
+    assert_eq!(evaluate("let p={inherited:1}; let o=Object.create(p); o.x=3; let d=Object.getOwnPropertyDescriptor(o,'x'); let g=function(){return 2}; Object.defineProperty(o,'y',{get:g,enumerable:true}); let a=Object.getOwnPropertyDescriptor(o,'y'); let s=Symbol(); o[s]=7; let sd=Object.getOwnPropertyDescriptor(o,s); d.value===3 && d.writable && d.enumerable && d.configurable && a.get===g && a.set===undefined && !a.configurable && a.enumerable && !('value' in a) && sd.value===7 && sd.writable && Object.getOwnPropertyDescriptor(o,'inherited')===undefined && Object.getOwnPropertyDescriptor([1],'length').value===1 && Object.getOwnPropertyDescriptor('abc','0').value==='a'"), Value::Bool(true));
+    assert!(Realm::new()
+        .eval("Object.getOwnPropertyDescriptor(null,'x')", &mut ())
+        .is_err());
+}
+
+#[test]
+fn date_now_returns_unix_milliseconds() {
+    let value = evaluate("Date.now()");
+    let Value::Number(milliseconds) = value else {
+        panic!("Date.now did not return a number")
+    };
+    let expected = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    assert!((milliseconds - expected).abs() < 10_000.0);
+}
+
+#[test]
+fn math_operations_used_by_react() {
+    assert_eq!(evaluate("Math.floor(-1.2)===-2 && Math.clz32(1)===31 && Math.clz32(0)===32 && Math.log(1)===0 && Math.LN2>0.69 && Math.min(4,2,3)===2 && Math.min()===Infinity && Math.random()>=0 && Math.random()<1"), Value::Bool(true));
+}
+
+#[test]
+fn string_slice_and_number_to_string() {
+    assert_eq!(evaluate("'abcdef'.slice(2,4)==='cd' && 'abc'.slice(-2)==='bc' && 'abc'.slice(2,1)==='' && (255).toString(16)==='ff' && (0.5).toString(2)==='0.1' && (10).toString()==='10'"), Value::Bool(true));
+}
+
+#[test]
+fn set_uses_identity_same_value_zero_and_insertion_order() {
+    assert_eq!(evaluate("let a = {}; let b = {}; let s = new Set([NaN, NaN, -0, 0, a, b, a]); s.size === 4 && s.has(NaN) && s.has(a) && !s.has({}) && s.add(3) === s && s.delete(a) && !s.delete(a) && [...s][3] === 3"), Value::Bool(true));
+    assert_eq!(evaluate("let s = new Set('aba'); let v = ''; for (let x of s) v += x; s.clear(); v === 'ab' && s.size === 0"), Value::Bool(true));
+    assert!(Realm::new().eval("new Set(1)", &mut ()).is_err());
+}
+
+#[test]
+fn number_to_string_uses_shortest_radix_representation() {
+    assert_eq!(evaluate("(0.1).toString(2) === '0.0001100110011001100110011001100110011001100110011001101' && (0.1).toString(16) === '0.1999999999999a' && (1e20).toString(16) === '56bc75e2d63100000'"), Value::Bool(true));
+}
+
+#[test]
+fn regexp_constructor_tests_and_state() {
+    assert_eq!(
+        evaluate(
+            r#"let r = RegExp('^ab[0-9]+$', 'i'); r.test('AB42') && !r.test('xAB42') && !r.test('ab')"#
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate(
+            r#"let r = new RegExp('a', 'g'); r.test('aba') && r.lastIndex === 1 && r.test('aba') && r.lastIndex === 3 && !r.test('aba') && r.lastIndex === 0"#
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate(
+            r#"let r = /a/y; r.lastIndex = 1; r.test('ba') && r.lastIndex === 2 && !r.test('ba') && r.lastIndex === 0"#
+        ),
+        Value::Bool(true)
+    );
+    for source in ["RegExp('(')", "RegExp('(a+)+')", "RegExp('x', 'gg')"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn map_identity_order_and_live_iteration() {
+    assert_eq!(evaluate("let a = {}; let b = {}; let m = new Map([[NaN, 1], [NaN, 2], [-0, 3], [a, 4], [b, 5]]); m.size === 4 && m.get(NaN) === 2 && m.get(0) === 3 && m.get(a) === 4 && !m.has({}) && m.set(a, 8) === m && m.get(a) === 8"), Value::Bool(true));
+    assert_eq!(evaluate("let m = new Map([[1, 'a'], [2, 'b']]); let s = ''; for (let pair of m) { s += pair[1]; if (pair[0] === 1) { m.delete(2); m.set(3, 'c'); } } let it = m.entries(); let first = it.next(); let second = it.next(); let end = it.next(); s === 'ac' && first.value[0] === 1 && second.value[0] === 3 && end.done"), Value::Bool(true));
+    assert_eq!(evaluate("let m = new Map([[1, 2]]); let n = 0; m.forEach((v, k, map) => { n += v + k; if (k === 1) map.set(2, 3); }); n === 8 && [...m].length === 2 && m.delete(1) && !m.has(1)"), Value::Bool(true));
+}
+
+#[test]
+fn regexp_allows_only_deterministic_multiple_repetitions() {
+    assert_eq!(
+        evaluate(
+            r#"let r = RegExp('^[\\r\\n]*a[0-9]*b[ ]*:', 'i'); r.test('\nA123b :') && !r.test('\na123b x')"#
+        ),
+        Value::Bool(true)
+    );
+    for source in [
+        r#"RegExp('^[a]*a[b]*b$')"#,
+        r#"RegExp('^[a]*A[b]*c$', 'i')"#,
+        r#"RegExp('^[a]*b[a]*b$', 'm')"#,
+        r#"RegExp('^(a+)+$')"#,
+        r#"RegExp('^a*a*$')"#,
+        r#"RegExp('^[^a]*b[c]*d$')"#,
+    ] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn string_lowercase() {
+    assert_eq!(evaluate("'Animation'.toLowerCase() === 'animation' && 'ÉCOLE'.toLowerCase() === 'école' && 'İ'.toLowerCase() === 'i̇' && 'straße'.toUpperCase() === 'STRASSE'"), Value::Bool(true));
+}
+
+#[test]
+fn weak_collections_enforce_object_keys_and_identity() {
+    assert_eq!(evaluate("let a = {}, b = {}; let m = new WeakMap([[a, 1]]); let s = new WeakSet([a]); m.set(b, 2).set(a, 3) === m && m.get(a) === 3 && m.get({}) === undefined && !m.has(1) && !m.delete(1) && s.has(a) && !s.has(b) && s.add(b) === s && s.delete(a) && !s.has(a) && m.size === undefined"), Value::Bool(true));
+    for source in [
+        "new WeakMap().set(1, 2)",
+        "new WeakSet().add('x')",
+        "new WeakMap([[1, 2]])",
+    ] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn error_constructors_and_prototypes() {
+    assert_eq!(evaluate("let e = new TypeError('bad'); e.name === 'TypeError' && e.message === 'bad' && e.toString() === 'TypeError: bad' && e instanceof TypeError && e instanceof Error && !(e instanceof RangeError) && Error().toString() === 'Error' && Object.keys(e).length === 0"), Value::Bool(true));
+    assert_eq!(evaluate("let ok = false; try { null.x; } catch(e) { ok = e instanceof TypeError && e.name === 'TypeError'; } ok"), Value::Bool(true));
+}
+
+#[test]
+fn ordinary_arguments_and_arrow_inheritance() {
+    assert_eq!(evaluate("function f(a,b) { let arrow = () => arguments[0]; arguments[0] = 3; let x = a === 3 && arrow() === 3 && arguments.length === 2; b = 9; x = x && arguments[1] === 9; delete arguments[0]; a = 5; return x && arguments[0] === undefined && Object.keys(arguments).length === 1; } f(1, 2)"), Value::Bool(true));
+    assert_eq!(evaluate("function f(a) { 'use strict'; arguments[0] = 3; return a === 1 && arguments[0] === 3; } f(1)"), Value::Bool(true));
+    assert_eq!(
+        evaluate("function f(arguments) { return arguments; } f(7) === 7"),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn array_concat_preserves_holes_and_order() {
+    assert_eq!(evaluate("let a = [1,,3], b = a.concat([4,5], 6); b.length === 6 && b[0] === 1 && !(1 in b) && b[2] === 3 && b[3] === 4 && b[5] === 6 && a.length === 3"), Value::Bool(true));
+}
+
+#[test]
+fn set_foreach_tracks_mutations() {
+    assert_eq!(evaluate("let s = new Set([1,2]); let seen = ''; s.forEach((v,k,owner) => { seen += v; if (v === 1) { owner.delete(2); owner.add(3); } }); seen === '13'"), Value::Bool(true));
+    assert!(Realm::new().eval("new Set().forEach(1)", &mut ()).is_err());
+}
+
+#[test]
+fn function_bind_preserves_receiver_and_arguments() {
+    assert_eq!(evaluate("let obj = {n: 4}; function add(a,b) { return this.n + a + b; } let f = add.bind(obj, 2); typeof f === 'function' && f(3) === 9 && f.bind({n: 100}, 1)() === 7"), Value::Bool(true));
+    assert_eq!(evaluate("function C(a,b) { this.n = a + b; } let B = C.bind(null, 2); let x = new B(3); x.n === 5 && x instanceof C"), Value::Bool(true));
+}
+
+#[test]
+fn string_index_of_and_array_pop() {
+    assert_eq!(evaluate("'a🌏b🌏'.indexOf('b') === 3 && 'abc'.indexOf('', 99) === 3 && 'abc'.indexOf('z') === -1 && 'undefined'.indexOf() === 0"), Value::Bool(true));
+    assert_eq!(evaluate("let a = [1,,3]; a.pop() === 3 && a.length === 2 && a.pop() === undefined && a.length === 1 && a.pop() === 1 && a.pop() === undefined"), Value::Bool(true));
+}
+
+#[test]
+fn string_trim_uses_ecmascript_whitespace() {
+    assert_eq!(evaluate("' \\n\\ufeffhello\\u00a0 '.trim() === 'hello' && '\\u0085x\\u0085'.trim() === '\\u0085x\\u0085'"), Value::Bool(true));
+}

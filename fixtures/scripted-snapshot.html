@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ferry Departures</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html { background: #f3f5ef; }
+    body { margin: 0; padding: 0; font-family: sans-serif; color: #21342c; }
+    header { padding: 16px 24px; background: #173d42; color: #ffffff; }
+    h1 { margin: 0; font-size: 30px; line-height: 40px; }
+    main { padding: 24px; }
+    #status { margin: 0; padding: 12px 16px; font-size: 16px; line-height: 24px; background: #f3dad5; }
+    #status.ready { background: #d1e7d7; }
+    #schedule { display: flex; gap: 20px; margin-top: 16px; }
+    .card { width: 180px; padding: 12px 16px; font-size: 16px; line-height: 24px; background: #dce7d6; }
+    .card.late { background: #eee1ba; }
+  </style>
+</head>
+<body>
+  <header><h1>Ferry Departures</h1></header>
+  <main>
+    <p id="status">Awaiting schedule</p>
+    <div id="schedule"></div>
+  </main>
+  <script>
+    const routes = [
+      {name: "North Pier", seats: 12},
+      {name: "Central Pier", seats: 6},
+      {name: "South Pier", seats: 9}
+    ];
+    const schedule = document.getElementById("schedule");
+    const status = document.getElementById("status");
+    let total = 0;
+    let index = 0;
+    while (index < routes.length) {
+      const route = routes[index];
+      const item = document.createElement("div");
+      item.className = index === 1 ? "card late" : "card";
+      item.textContent = route.name + " · " + route.seats + " seats";
+      schedule.appendChild(item);
+      total += route.seats;
+      index += 1;
+    }
+    status.textContent = "Seats available: " + total;
+    if (total === 27 && schedule.children.length === 3) status.className = "ready";
+  </script>
+</body>
+</html>

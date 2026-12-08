@@ -1,0 +1,1257 @@
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use super::lexer::{tokenize, Tag, Token};
+use super::{Error, Value, MAX_NESTING};
+
+pub(super) enum Stmt {
+    Empty,
+    Expr(Expr),
+    Declare(Declaration, Bindings),
+    Destructure(Declaration, Vec<Option<String>>, Expr),
+    Function(Rc<Function>),
+    Block(Vec<Stmt>),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    While(Expr, Box<Stmt>),
+    DoWhile(Box<Stmt>, Expr),
+    For(ForLoop),
+    ForOf(ForOfLoop),
+    Switch(Expr, Vec<SwitchCase>),
+    Return(Option<Expr>),
+    Throw(Expr),
+    Try(
+        Vec<Stmt>,
+        Option<(Option<String>, Vec<Stmt>)>,
+        Option<Vec<Stmt>>,
+    ),
+    Break(Option<String>),
+    Continue(Option<String>),
+    Label(String, Box<Stmt>),
+}
+
+pub(super) struct SwitchCase {
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+pub(super) struct ForLoop {
+    pub initializer: Option<ForInitializer>,
+    pub condition: Option<Expr>,
+    pub update: Option<Expr>,
+    pub body: Box<Stmt>,
+}
+
+pub(super) struct ForOfLoop {
+    pub enumerate: bool,
+    pub target: ForOfTarget,
+    pub iterable: Expr,
+    pub body: Box<Stmt>,
+}
+
+pub(super) enum ForOfTarget {
+    Declare(Declaration, String),
+    Expression(Expr),
+}
+
+pub(super) enum ForInitializer {
+    Declare(Declaration, Bindings),
+    Expression(Expr),
+}
+
+pub(super) type Bindings = Vec<(String, Option<Expr>)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Declaration {
+    Let,
+    Const,
+    Var,
+}
+
+pub(super) struct Function {
+    pub name: Option<String>,
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub arrow: bool,
+}
+
+pub(super) struct Expr {
+    pub kind: ExprKind,
+    height: usize,
+    grouped: bool,
+}
+
+impl Expr {
+    fn leaf(kind: ExprKind) -> Self {
+        Self {
+            kind,
+            height: 1,
+            grouped: false,
+        }
+    }
+
+    fn enclosing(kind: ExprKind, child_height: usize) -> Result<Self, Error> {
+        if child_height >= MAX_NESTING {
+            return Err(Error::limit("expression depth"));
+        }
+        Ok(Self {
+            kind,
+            height: child_height + 1,
+            grouped: false,
+        })
+    }
+
+    fn is_target(&self) -> bool {
+        matches!(self.kind, ExprKind::Variable(_) | ExprKind::Member(..))
+    }
+}
+
+pub(super) enum ExprKind {
+    Literal(Value),
+    Regex(String, String),
+    Template(Vec<(String, Expr)>, String),
+    Variable(String),
+    This,
+    Array(Vec<ArrayItem>),
+    Object(Vec<(String, Expr)>),
+    Function(Rc<Function>),
+    Unary(Unary, Box<Expr>),
+    Binary(Binary, Box<Expr>, Box<Expr>),
+    Assign(Option<Binary>, Box<Expr>, Box<Expr>),
+    Update(i8, bool, Box<Expr>),
+    Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
+    Sequence(Vec<Expr>),
+    Member(Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Expr>),
+    OptionalMember(Box<Expr>, Box<Expr>),
+    OptionalCall(Box<Expr>, Vec<Expr>),
+    Chain(Box<Expr>),
+    New(Box<Expr>, Vec<Expr>),
+}
+
+pub(super) enum ArrayItem {
+    Hole,
+    Value(Expr),
+    Spread(Expr),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Unary {
+    Not,
+    BitNot,
+    Plus,
+    Minus,
+    Typeof,
+    Void,
+    Delete,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Binary {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    StrictEqual,
+    StrictNotEqual,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    In,
+    Instanceof,
+    And,
+    Or,
+    Nullish,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LeftShift,
+    RightShift,
+    UnsignedRightShift,
+}
+
+pub(super) fn parse(source: &str) -> Result<Vec<Stmt>, Error> {
+    let mut parser = Parser {
+        tokens: tokenize(source)?,
+        source,
+        cursor: 0,
+        depth: 0,
+        function_depth: 0,
+        loop_depth: 0,
+        switch_depth: 0,
+        labels: Vec::new(),
+        allow_in: true,
+    };
+    parser.statements(Tag::End)
+}
+
+struct Parser<'a> {
+    tokens: Vec<Token>,
+    source: &'a str,
+    cursor: usize,
+    depth: usize,
+    function_depth: usize,
+    loop_depth: usize,
+    switch_depth: usize,
+    labels: Vec<(String, bool)>,
+    allow_in: bool,
+}
+
+impl Parser<'_> {
+    fn statements(&mut self, end: Tag) -> Result<Vec<Stmt>, Error> {
+        let mut statements = Vec::new();
+        while self.peek() != end && self.peek() != Tag::End {
+            statements.push(self.statement()?);
+        }
+        self.expect(end)?;
+        Ok(statements)
+    }
+
+    fn statement(&mut self) -> Result<Stmt, Error> {
+        self.nested(Self::statement_inner)
+    }
+
+    fn statement_inner(&mut self) -> Result<Stmt, Error> {
+        if self.peek() == Tag::Identifier && self.peek_offset(1) == Tag::Colon {
+            let name = self.identifier()?;
+            if self.labels.iter().any(|(label, _)| label == &name) {
+                return Err(self.syntax("duplicate label"));
+            }
+            self.expect(Tag::Colon)?;
+            let mut offset = 0;
+            while self.peek_offset(offset) == Tag::Identifier
+                && self.peek_offset(offset + 1) == Tag::Colon
+            {
+                offset += 2;
+            }
+            let iteration = matches!(self.peek_offset(offset), Tag::For | Tag::While | Tag::Do);
+            self.labels.push((name.clone(), iteration));
+            let body = self.single_statement();
+            self.labels.pop();
+            return Ok(Stmt::Label(name, Box::new(body?)));
+        }
+        Ok(match self.peek() {
+            Tag::Semicolon => {
+                self.advance();
+                Stmt::Empty
+            }
+            Tag::LeftBrace => Stmt::Block(self.block()?),
+            Tag::Let | Tag::Const | Tag::Var => self.declaration()?,
+            Tag::Function => {
+                self.advance();
+                let name = self.identifier()?;
+                Stmt::Function(self.function(Some(name))?)
+            }
+            Tag::If => {
+                self.advance();
+                let condition = self.parenthesized()?;
+                let yes = Box::new(self.single_statement()?);
+                let no = if self.eat(Tag::Else) {
+                    Some(Box::new(self.single_statement()?))
+                } else {
+                    None
+                };
+                Stmt::If(condition, yes, no)
+            }
+            Tag::While => {
+                self.advance();
+                let condition = self.parenthesized()?;
+                Stmt::While(condition, self.loop_body()?)
+            }
+            Tag::Do => {
+                self.advance();
+                let body = self.loop_body()?;
+                self.expect(Tag::While)?;
+                let condition = self.parenthesized()?;
+                self.eat(Tag::Semicolon);
+                Stmt::DoWhile(body, condition)
+            }
+            Tag::For => self.for_loop()?,
+            Tag::Switch => self.switch_statement()?,
+            Tag::Throw => {
+                self.advance();
+                if self.end_of_statement() {
+                    return Err(self.syntax("expected expression after throw on the same line"));
+                }
+                let value = self.sequence()?;
+                self.terminate()?;
+                Stmt::Throw(value)
+            }
+            Tag::Try => {
+                self.advance();
+                let body = self.block()?;
+                let handler = if self.eat(Tag::Catch) {
+                    let binding = if self.eat(Tag::LeftParen) {
+                        let name = self.identifier()?;
+                        self.expect(Tag::RightParen)?;
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    Some((binding, self.block()?))
+                } else {
+                    None
+                };
+                let finalizer = if self.eat(Tag::Finally) {
+                    Some(self.block()?)
+                } else {
+                    None
+                };
+                if handler.is_none() && finalizer.is_none() {
+                    return Err(self.syntax("try requires catch or finally"));
+                }
+                Stmt::Try(body, handler, finalizer)
+            }
+            Tag::Return => {
+                if self.function_depth == 0 {
+                    return Err(self.syntax("return outside a function"));
+                }
+                self.advance();
+                let value = if self.end_of_statement() {
+                    None
+                } else {
+                    Some(self.sequence()?)
+                };
+                self.terminate()?;
+                Stmt::Return(value)
+            }
+            Tag::Break | Tag::Continue => {
+                let tag = self.advance().tag;
+                let label = if !self.current().line_break_before && self.peek() == Tag::Identifier {
+                    Some(self.identifier()?)
+                } else {
+                    None
+                };
+                if let Some(name) = &label {
+                    let Some((_, iteration)) =
+                        self.labels.iter().rev().find(|(label, _)| label == name)
+                    else {
+                        return Err(self.syntax("unknown label"));
+                    };
+                    if tag == Tag::Continue && !iteration {
+                        return Err(self.syntax("continue label is not a loop"));
+                    }
+                } else if self.loop_depth == 0 && (tag == Tag::Continue || self.switch_depth == 0) {
+                    return Err(self.syntax("loop control outside a loop"));
+                }
+                self.terminate()?;
+                if tag == Tag::Break {
+                    Stmt::Break(label)
+                } else {
+                    Stmt::Continue(label)
+                }
+            }
+            _ => {
+                let value = self.sequence()?;
+                self.terminate()?;
+                Stmt::Expr(value)
+            }
+        })
+    }
+
+    fn switch_statement(&mut self) -> Result<Stmt, Error> {
+        self.expect(Tag::Switch)?;
+        let discriminant = self.parenthesized()?;
+        self.expect(Tag::LeftBrace)?;
+        self.switch_depth += 1;
+        let result = self.switch_cases();
+        self.switch_depth -= 1;
+        Ok(Stmt::Switch(discriminant, result?))
+    }
+
+    fn switch_cases(&mut self) -> Result<Vec<SwitchCase>, Error> {
+        let mut cases = Vec::new();
+        let mut default_seen = false;
+        while self.peek() != Tag::RightBrace {
+            let test = if self.eat(Tag::Case) {
+                Some(self.sequence()?)
+            } else if self.eat(Tag::Default) {
+                if default_seen {
+                    return Err(self.syntax("duplicate switch default"));
+                }
+                default_seen = true;
+                None
+            } else {
+                return Err(self.syntax("expected case or default"));
+            };
+            self.expect(Tag::Colon)?;
+            let mut body = Vec::new();
+            while !matches!(
+                self.peek(),
+                Tag::Case | Tag::Default | Tag::RightBrace | Tag::End
+            ) {
+                body.push(self.statement()?);
+            }
+            cases.push(SwitchCase { test, body });
+        }
+        self.expect(Tag::RightBrace)?;
+        Ok(cases)
+    }
+
+    fn single_statement(&mut self) -> Result<Stmt, Error> {
+        if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Function) {
+            return Err(self.syntax("declaration requires a block here"));
+        }
+        self.statement()
+    }
+
+    fn declaration(&mut self) -> Result<Stmt, Error> {
+        if self.peek_offset(1) == Tag::LeftBracket {
+            let mode = match self.advance().tag {
+                Tag::Let => Declaration::Let,
+                Tag::Const => Declaration::Const,
+                _ => Declaration::Var,
+            };
+            self.expect(Tag::LeftBracket)?;
+            let mut names = Vec::new();
+            while self.peek() != Tag::RightBracket {
+                if names.len() >= 4096 {
+                    return Err(Error::limit("binding count"));
+                }
+                if self.eat(Tag::Comma) {
+                    names.push(None);
+                    continue;
+                }
+                names.push(Some(self.identifier()?));
+                if !self.eat(Tag::Comma) {
+                    break;
+                }
+            }
+            self.expect(Tag::RightBracket)?;
+            self.expect(Tag::Assign)?;
+            let initializer = self.assignment()?;
+            self.terminate()?;
+            return Ok(Stmt::Destructure(mode, names, initializer));
+        }
+        let (mode, bindings) = self.declaration_head()?;
+        self.terminate()?;
+        Ok(Stmt::Declare(mode, bindings))
+    }
+
+    fn declaration_head(&mut self) -> Result<(Declaration, Bindings), Error> {
+        let mode = match self.advance().tag {
+            Tag::Let => Declaration::Let,
+            Tag::Const => Declaration::Const,
+            _ => Declaration::Var,
+        };
+        let mut bindings = Vec::new();
+        loop {
+            let name = self.identifier()?;
+            let value = if self.eat(Tag::Assign) {
+                Some(self.assignment()?)
+            } else if mode == Declaration::Const {
+                return Err(self.syntax("const declaration requires an initializer"));
+            } else {
+                None
+            };
+            bindings.push((name, value));
+            if !self.eat(Tag::Comma) {
+                break;
+            }
+        }
+        Ok((mode, bindings))
+    }
+
+    fn for_loop(&mut self) -> Result<Stmt, Error> {
+        self.expect(Tag::For)?;
+        self.expect(Tag::LeftParen)?;
+        if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Var)
+            && self.peek_offset(1) == Tag::Identifier
+            && (self.token_is_of(2) || self.peek_offset(2) == Tag::In)
+        {
+            let mode = match self.advance().tag {
+                Tag::Let => Declaration::Let,
+                Tag::Const => Declaration::Const,
+                _ => Declaration::Var,
+            };
+            let name = self.identifier()?;
+            let enumerate = self.advance().tag == Tag::In;
+            let iterable = if enumerate {
+                self.sequence()?
+            } else {
+                self.assignment()?
+            };
+            self.expect(Tag::RightParen)?;
+            let body = self.loop_body()?;
+            if mode != Declaration::Var {
+                let mut names = HashSet::new();
+                collect_variables(std::slice::from_ref(body.as_ref()), &mut names);
+                if names.contains(name.as_str()) {
+                    return Err(
+                        self.syntax(format_args!("identifier {name} has already been declared"))
+                    );
+                }
+            }
+            return Ok(Stmt::ForOf(ForOfLoop {
+                enumerate,
+                target: ForOfTarget::Declare(mode, name),
+                iterable,
+                body,
+            }));
+        }
+        let previous_allow_in = std::mem::replace(&mut self.allow_in, false);
+        let initializer = (|| {
+            Ok(match self.peek() {
+                Tag::Semicolon => None,
+                Tag::Let | Tag::Const | Tag::Var => {
+                    let (mode, bindings) = self.declaration_head()?;
+                    Some(ForInitializer::Declare(mode, bindings))
+                }
+                _ => Some(ForInitializer::Expression(self.sequence()?)),
+            })
+        })();
+        self.allow_in = previous_allow_in;
+        let initializer = initializer?;
+        if self.token_is_of(0) || self.peek() == Tag::In {
+            let Some(ForInitializer::Expression(target)) = initializer else {
+                return Err(self.syntax("invalid for-of target"));
+            };
+            if !target.is_target() {
+                return Err(self.syntax("invalid for-of target"));
+            }
+            let enumerate = self.advance().tag == Tag::In;
+            let iterable = if enumerate {
+                self.sequence()?
+            } else {
+                self.assignment()?
+            };
+            self.expect(Tag::RightParen)?;
+            let body = self.loop_body()?;
+            return Ok(Stmt::ForOf(ForOfLoop {
+                enumerate,
+                target: ForOfTarget::Expression(target),
+                iterable,
+                body,
+            }));
+        }
+        self.expect(Tag::Semicolon)?;
+        let condition = if self.peek() == Tag::Semicolon {
+            None
+        } else {
+            Some(self.sequence()?)
+        };
+        self.expect(Tag::Semicolon)?;
+        let update = if self.peek() == Tag::RightParen {
+            None
+        } else {
+            Some(self.sequence()?)
+        };
+        self.expect(Tag::RightParen)?;
+        let body = self.loop_body()?;
+        if let Some(ForInitializer::Declare(Declaration::Let | Declaration::Const, bindings)) =
+            &initializer
+        {
+            let mut names = HashSet::new();
+            collect_variables(std::slice::from_ref(body.as_ref()), &mut names);
+            for (name, _) in bindings {
+                if !names.insert(name) {
+                    return Err(
+                        self.syntax(format_args!("identifier {name} has already been declared"))
+                    );
+                }
+            }
+        }
+        Ok(Stmt::For(ForLoop {
+            initializer,
+            condition,
+            update,
+            body,
+        }))
+    }
+
+    fn token_is_of(&self, offset: usize) -> bool {
+        self.tokens.get(self.cursor + offset).is_some_and(|token| {
+            token.tag == Tag::Identifier && &self.source[token.start..token.end] == "of"
+        })
+    }
+
+    fn loop_body(&mut self) -> Result<Box<Stmt>, Error> {
+        self.loop_depth += 1;
+        let body = self.single_statement();
+        self.loop_depth -= 1;
+        body.map(Box::new)
+    }
+
+    fn block(&mut self) -> Result<Vec<Stmt>, Error> {
+        self.expect(Tag::LeftBrace)?;
+        self.statements(Tag::RightBrace)
+    }
+
+    fn function(&mut self, name: Option<String>) -> Result<Rc<Function>, Error> {
+        self.expect(Tag::LeftParen)?;
+        let params = self.parameters()?;
+        self.expect(Tag::RightParen)?;
+        self.function_body(name, params, false)
+    }
+
+    fn function_body(
+        &mut self,
+        name: Option<String>,
+        params: Vec<String>,
+        arrow: bool,
+    ) -> Result<Rc<Function>, Error> {
+        self.function_depth += 1;
+        let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let old_switch_depth = std::mem::replace(&mut self.switch_depth, 0);
+        let old_labels = std::mem::take(&mut self.labels);
+        let body = if arrow && self.peek() != Tag::LeftBrace {
+            self.assignment()
+                .map(|value| vec![Stmt::Return(Some(value))])
+        } else {
+            self.block()
+        };
+        self.loop_depth = old_loop_depth;
+        self.switch_depth = old_switch_depth;
+        self.labels = old_labels;
+        self.function_depth -= 1;
+        Ok(Rc::new(Function {
+            name,
+            params,
+            body: body?,
+            arrow,
+        }))
+    }
+
+    fn parameters(&mut self) -> Result<Vec<String>, Error> {
+        let mut params = Vec::new();
+        while self.peek() != Tag::RightParen {
+            params.push(self.identifier()?);
+            if !self.eat(Tag::Comma) {
+                break;
+            }
+        }
+        Ok(params)
+    }
+
+    fn parenthesized(&mut self) -> Result<Expr, Error> {
+        self.expect(Tag::LeftParen)?;
+        let previous_allow_in = std::mem::replace(&mut self.allow_in, true);
+        let value = self.sequence();
+        self.allow_in = previous_allow_in;
+        let mut value = value?;
+        self.expect(Tag::RightParen)?;
+        value.grouped = true;
+        Ok(value)
+    }
+
+    fn sequence(&mut self) -> Result<Expr, Error> {
+        let first = self.assignment()?;
+        if !self.eat(Tag::Comma) {
+            return Ok(first);
+        }
+        let mut height = first.height;
+        let mut expressions = vec![first];
+        loop {
+            let next = self.assignment()?;
+            height = height.max(next.height);
+            expressions.push(next);
+            if !self.eat(Tag::Comma) {
+                return Expr::enclosing(ExprKind::Sequence(expressions), height);
+            }
+        }
+    }
+
+    fn assignment(&mut self) -> Result<Expr, Error> {
+        self.nested(Self::assignment_inner)
+    }
+
+    fn assignment_inner(&mut self) -> Result<Expr, Error> {
+        if let Some(params) = self.arrow_parameters()? {
+            let function = self.function_body(None, params, true)?;
+            return Ok(Expr::leaf(ExprKind::Function(function)));
+        }
+
+        let mut left = self.binary(1)?;
+        if self.eat(Tag::Question) {
+            let yes = self.assignment()?;
+            self.expect(Tag::Colon)?;
+            let no = self.assignment()?;
+            let height = left.height.max(yes.height).max(no.height);
+            left = Expr::enclosing(
+                ExprKind::Conditional(Box::new(left), Box::new(yes), Box::new(no)),
+                height,
+            )?;
+        }
+        let op = match self.peek() {
+            Tag::Assign => None,
+            Tag::PlusAssign => Some(Binary::Add),
+            Tag::MinusAssign => Some(Binary::Subtract),
+            Tag::StarAssign => Some(Binary::Multiply),
+            Tag::SlashAssign => Some(Binary::Divide),
+            Tag::PercentAssign => Some(Binary::Remainder),
+            Tag::BitAndAssign => Some(Binary::BitAnd),
+            Tag::BitOrAssign => Some(Binary::BitOr),
+            Tag::BitXorAssign => Some(Binary::BitXor),
+            Tag::LeftShiftAssign => Some(Binary::LeftShift),
+            Tag::RightShiftAssign => Some(Binary::RightShift),
+            Tag::UnsignedRightShiftAssign => Some(Binary::UnsignedRightShift),
+            _ => return Ok(left),
+        };
+        if !left.is_target() {
+            return Err(self.syntax("invalid assignment target"));
+        }
+        self.advance();
+        let right = self.assignment()?;
+        let height = left.height.max(right.height);
+        Expr::enclosing(
+            ExprKind::Assign(op, Box::new(left), Box::new(right)),
+            height,
+        )
+    }
+
+    fn arrow_parameters(&mut self) -> Result<Option<Vec<String>>, Error> {
+        if self.peek() == Tag::Identifier && self.peek_offset(1) == Tag::Arrow {
+            let name = self.identifier()?;
+            self.expect_arrow()?;
+            return Ok(Some(vec![name]));
+        }
+        if self.peek() != Tag::LeftParen {
+            return Ok(None);
+        }
+
+        let mut index = 1;
+        while self.peek_offset(index) == Tag::Identifier {
+            index += 1;
+            if self.peek_offset(index) != Tag::Comma {
+                break;
+            }
+            index += 1;
+        }
+        if self.peek_offset(index) != Tag::RightParen || self.peek_offset(index + 1) != Tag::Arrow {
+            return Ok(None);
+        }
+
+        self.advance();
+        let params = self.parameters()?;
+        self.expect(Tag::RightParen)?;
+        self.expect_arrow()?;
+        Ok(Some(params))
+    }
+
+    fn expect_arrow(&mut self) -> Result<(), Error> {
+        if self.current().line_break_before {
+            return Err(self.syntax("unexpected line break before =>"));
+        }
+        self.expect(Tag::Arrow)
+    }
+
+    fn binary(&mut self, minimum: u8) -> Result<Expr, Error> {
+        let mut left = self.unary()?;
+        while let Some((precedence, op)) = binary_operator(self.peek()) {
+            if matches!(op, Binary::In) && !self.allow_in {
+                break;
+            }
+            if precedence < minimum {
+                break;
+            }
+            self.advance();
+            let right = self.binary(precedence + 1)?;
+            let conflicts = |expr: &Expr| {
+                !expr.grouped
+                    && matches!(
+                        (&op, &expr.kind),
+                        (
+                            Binary::Nullish,
+                            ExprKind::Binary(Binary::And | Binary::Or, ..)
+                        ) | (
+                            Binary::And | Binary::Or,
+                            ExprKind::Binary(Binary::Nullish, ..)
+                        )
+                    )
+            };
+            if conflicts(&left) || conflicts(&right) {
+                return Err(self.syntax("cannot mix ?? with && or || without parentheses"));
+            }
+            let height = left.height.max(right.height);
+            left = Expr::enclosing(
+                ExprKind::Binary(op, Box::new(left), Box::new(right)),
+                height,
+            )?;
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Result<Expr, Error> {
+        if self.eat(Tag::New) {
+            let value = self.nested(Self::postfix)?;
+            if Self::contains_call(&value) {
+                return Self::mark_new(value);
+            }
+            let height = value.height;
+            return Expr::enclosing(ExprKind::New(Box::new(value), Vec::new()), height);
+        }
+        let op = match self.peek() {
+            Tag::Bang => Unary::Not,
+            Tag::BitNot => Unary::BitNot,
+            Tag::Plus => Unary::Plus,
+            Tag::Minus => Unary::Minus,
+            Tag::Typeof => Unary::Typeof,
+            Tag::Void => Unary::Void,
+            Tag::Delete => Unary::Delete,
+            Tag::Increment | Tag::Decrement => {
+                let step = if self.advance().tag == Tag::Increment {
+                    1
+                } else {
+                    -1
+                };
+                let operand = self.nested(Self::unary)?;
+                return self.update(step, true, operand);
+            }
+            _ => return self.postfix(),
+        };
+        self.advance();
+        let operand = self.nested(Self::unary)?;
+        let height = operand.height;
+        Expr::enclosing(ExprKind::Unary(op, Box::new(operand)), height)
+    }
+
+    fn postfix(&mut self) -> Result<Expr, Error> {
+        let mut value = self.primary()?;
+        let mut optional = false;
+        loop {
+            value = match self.peek() {
+                Tag::OptionalChain => {
+                    self.advance();
+                    optional = true;
+                    if self.eat(Tag::LeftParen) {
+                        let mut args = Vec::new();
+                        while self.peek() != Tag::RightParen {
+                            args.push(self.assignment()?);
+                            if !self.eat(Tag::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(Tag::RightParen)?;
+                        let height = args
+                            .iter()
+                            .map(|arg| arg.height)
+                            .fold(value.height, usize::max);
+                        Expr::enclosing(ExprKind::OptionalCall(Box::new(value), args), height)?
+                    } else {
+                        let key = if self.eat(Tag::LeftBracket) {
+                            let key = self.sequence()?;
+                            self.expect(Tag::RightBracket)?;
+                            key
+                        } else {
+                            Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                        };
+                        let height = value.height.max(key.height);
+                        Expr::enclosing(
+                            ExprKind::OptionalMember(Box::new(value), Box::new(key)),
+                            height,
+                        )?
+                    }
+                }
+                Tag::LeftParen => {
+                    self.advance();
+                    let mut args = Vec::new();
+                    while self.peek() != Tag::RightParen {
+                        args.push(self.assignment()?);
+                        if !self.eat(Tag::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(Tag::RightParen)?;
+                    let height = args
+                        .iter()
+                        .map(|arg| arg.height)
+                        .fold(value.height, usize::max);
+                    Expr::enclosing(ExprKind::Call(Box::new(value), args), height)?
+                }
+                Tag::Dot | Tag::LeftBracket => {
+                    let key = if self.eat(Tag::Dot) {
+                        Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                    } else {
+                        self.advance();
+                        let key = self.sequence()?;
+                        self.expect(Tag::RightBracket)?;
+                        key
+                    };
+                    let height = value.height.max(key.height);
+                    Expr::enclosing(ExprKind::Member(Box::new(value), Box::new(key)), height)?
+                }
+                Tag::Increment | Tag::Decrement if !self.current().line_break_before => {
+                    let step = if self.advance().tag == Tag::Increment {
+                        1
+                    } else {
+                        -1
+                    };
+                    return self.update(step, false, value);
+                }
+                _ => {
+                    return if optional {
+                        let height = value.height;
+                        Expr::enclosing(ExprKind::Chain(Box::new(value)), height)
+                    } else {
+                        Ok(value)
+                    }
+                }
+            };
+        }
+    }
+
+    fn contains_call(value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::Call(..) => true,
+            ExprKind::Member(base, _) => Self::contains_call(base),
+            _ => false,
+        }
+    }
+
+    fn mark_new(mut value: Expr) -> Result<Expr, Error> {
+        match value.kind {
+            ExprKind::Call(callee, args) => {
+                value.kind = ExprKind::New(callee, args);
+                Ok(value)
+            }
+            ExprKind::Member(base, key) => {
+                let base = Self::mark_new(*base)?;
+                value.kind = ExprKind::Member(Box::new(base), key);
+                Ok(value)
+            }
+            _ => {
+                let height = value.height;
+                Expr::enclosing(ExprKind::New(Box::new(value), Vec::new()), height)
+            }
+        }
+    }
+
+    fn update(&self, step: i8, prefix: bool, operand: Expr) -> Result<Expr, Error> {
+        if !operand.is_target() {
+            return Err(self.syntax("invalid update target"));
+        }
+        let height = operand.height;
+        Expr::enclosing(ExprKind::Update(step, prefix, Box::new(operand)), height)
+    }
+
+    fn primary(&mut self) -> Result<Expr, Error> {
+        let kind = match self.peek() {
+            Tag::Identifier => ExprKind::Variable(self.identifier()?),
+            Tag::This => {
+                self.advance();
+                ExprKind::This
+            }
+            Tag::Number => {
+                let index = self.cursor;
+                self.advance();
+                let token = &self.tokens[index];
+                let number = self.number(token)?;
+                ExprKind::Literal(Value::Number(number))
+            }
+            Tag::String => {
+                let index = self.cursor;
+                self.advance();
+                let value = self.tokens[index]
+                    .cooked
+                    .take()
+                    .expect("string token value");
+                ExprKind::Literal(Value::String(value))
+            }
+            Tag::Regex => {
+                let token = self.advance();
+                let raw = token.cooked.as_ref().expect("regex token value");
+                let (pattern, flags) = raw.split_once('\0').expect("regex token separator");
+                ExprKind::Regex(pattern.to_owned(), flags.to_owned())
+            }
+            Tag::TemplateHead | Tag::TemplateTail => return self.template_literal(),
+            Tag::True | Tag::False => {
+                ExprKind::Literal(Value::Bool(self.advance().tag == Tag::True))
+            }
+            Tag::Null => {
+                self.advance();
+                ExprKind::Literal(Value::Null)
+            }
+            Tag::Function => {
+                self.advance();
+                let name = if self.peek() == Tag::Identifier {
+                    Some(self.identifier()?)
+                } else {
+                    None
+                };
+                ExprKind::Function(self.function(name)?)
+            }
+            Tag::LeftParen => return self.parenthesized(),
+            Tag::LeftBracket => return self.array(),
+            Tag::LeftBrace => return self.object(),
+            _ => return Err(self.syntax("expected an expression")),
+        };
+        Ok(Expr::leaf(kind))
+    }
+
+    fn template_literal(&mut self) -> Result<Expr, Error> {
+        let mut parts = Vec::new();
+        let mut height = 0;
+        loop {
+            let token = self.advance();
+            let text = token.cooked.as_ref().expect("template token value").clone();
+            if token.tag == Tag::TemplateTail {
+                return Expr::enclosing(ExprKind::Template(parts, text), height);
+            }
+            let expr = self.sequence()?;
+            height = height.max(expr.height);
+            parts.push((text, expr));
+            if !matches!(self.peek(), Tag::TemplateHead | Tag::TemplateTail) {
+                return Err(self.syntax("expected end of template substitution"));
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<Expr, Error> {
+        self.expect(Tag::LeftBracket)?;
+        let mut items = Vec::new();
+        let mut height = 0;
+        while self.peek() != Tag::RightBracket {
+            if self.eat(Tag::Comma) {
+                items.push(ArrayItem::Hole);
+                continue;
+            }
+            let spread = self.eat(Tag::Spread);
+            let item = self.assignment()?;
+            height = height.max(item.height);
+            items.push(if spread {
+                ArrayItem::Spread(item)
+            } else {
+                ArrayItem::Value(item)
+            });
+            if !self.eat(Tag::Comma) {
+                break;
+            }
+        }
+        self.expect(Tag::RightBracket)?;
+        Expr::enclosing(ExprKind::Array(items), height)
+    }
+
+    fn object(&mut self) -> Result<Expr, Error> {
+        self.expect(Tag::LeftBrace)?;
+        let mut fields = Vec::new();
+        let mut height = 0;
+        while self.peek() != Tag::RightBrace {
+            let short = self.peek() == Tag::Identifier;
+            let name = match self.peek() {
+                Tag::String => {
+                    let index = self.cursor;
+                    self.advance();
+                    self.tokens[index]
+                        .cooked
+                        .take()
+                        .expect("string token value")
+                }
+                Tag::Number => {
+                    let index = self.cursor;
+                    self.advance();
+                    super::number_string(self.number(&self.tokens[index])?)
+                }
+                _ => self.property_name()?,
+            };
+            let value = if self.eat(Tag::Colon) {
+                self.assignment()?
+            } else if short {
+                Expr::leaf(ExprKind::Variable(name.clone()))
+            } else {
+                return Err(self.syntax("expected a property value"));
+            };
+            height = height.max(value.height);
+            fields.push((name, value));
+            if !self.eat(Tag::Comma) {
+                break;
+            }
+        }
+        self.expect(Tag::RightBrace)?;
+        Expr::enclosing(ExprKind::Object(fields), height)
+    }
+
+    fn number(&self, token: &Token) -> Result<f64, Error> {
+        let text = &self.source[token.start..token.end];
+        let radix = match text.as_bytes().get(..2) {
+            Some(b"0x" | b"0X") => Some(16),
+            Some(b"0b" | b"0B") => Some(2),
+            Some(b"0o" | b"0O") => Some(8),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            return Ok(text[2..].chars().fold(0.0, |result, ch| {
+                result * f64::from(radix) + f64::from(ch.to_digit(radix).expect("lexed number"))
+            }));
+        }
+        text.parse()
+            .map_err(|_| Error::syntax(token.start, "invalid number"))
+    }
+
+    fn identifier(&mut self) -> Result<String, Error> {
+        if self.peek() != Tag::Identifier {
+            return Err(self.syntax("expected an identifier"));
+        }
+        Ok(self.take_text())
+    }
+
+    fn property_name(&mut self) -> Result<String, Error> {
+        let token = self.current();
+        if !self.source[token.start..token.end]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphabetic())
+        {
+            return Err(self.syntax("expected a property name"));
+        }
+        Ok(self.take_text())
+    }
+
+    fn take_text(&mut self) -> String {
+        let index = self.cursor;
+        self.advance();
+        let token = &self.tokens[index];
+        self.source[token.start..token.end].to_owned()
+    }
+
+    fn end_of_statement(&self) -> bool {
+        self.current().line_break_before
+            || matches!(self.peek(), Tag::Semicolon | Tag::RightBrace | Tag::End)
+    }
+
+    fn terminate(&mut self) -> Result<(), Error> {
+        if self.eat(Tag::Semicolon) || self.end_of_statement() {
+            Ok(())
+        } else {
+            Err(self.syntax("expected ';' or a line break"))
+        }
+    }
+
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if self.depth >= MAX_NESTING {
+            return Err(Error::limit("parser nesting"));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn expect(&mut self, tag: Tag) -> Result<(), Error> {
+        if self.eat(tag) {
+            Ok(())
+        } else {
+            Err(self.syntax(format_args!("expected {tag:?}")))
+        }
+    }
+
+    fn eat(&mut self, tag: Tag) -> bool {
+        if self.peek() == tag {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn advance(&mut self) -> &Token {
+        let index = self.cursor;
+        if self.tokens[index].tag != Tag::End {
+            self.cursor += 1;
+        }
+        &self.tokens[index]
+    }
+
+    fn current(&self) -> &Token {
+        &self.tokens[self.cursor]
+    }
+
+    fn peek(&self) -> Tag {
+        self.current().tag
+    }
+
+    fn peek_offset(&self, offset: usize) -> Tag {
+        self.tokens
+            .get(self.cursor + offset)
+            .map_or(Tag::End, |token| token.tag)
+    }
+
+    fn syntax(&self, message: impl std::fmt::Display) -> Error {
+        Error::syntax(self.current().start, message)
+    }
+}
+
+pub(super) fn collect_variables<'a>(statements: &'a [Stmt], names: &mut HashSet<&'a str>) {
+    for statement in statements {
+        match statement {
+            Stmt::Declare(Declaration::Var, declarations) => {
+                names.extend(declarations.iter().map(|(name, _)| name.as_str()));
+            }
+            Stmt::Destructure(Declaration::Var, bindings, _) => {
+                names.extend(bindings.iter().flatten().map(String::as_str))
+            }
+            Stmt::Block(body) => collect_variables(body, names),
+            Stmt::Try(body, handler, finalizer) => {
+                collect_variables(body, names);
+                if let Some((_, body)) = handler {
+                    collect_variables(body, names);
+                }
+                if let Some(body) = finalizer {
+                    collect_variables(body, names);
+                }
+            }
+            Stmt::If(_, yes, no) => {
+                collect_variables(std::slice::from_ref(yes.as_ref()), names);
+                if let Some(no) = no {
+                    collect_variables(std::slice::from_ref(no.as_ref()), names);
+                }
+            }
+            Stmt::While(_, body) | Stmt::DoWhile(body, _) => {
+                collect_variables(std::slice::from_ref(body.as_ref()), names);
+            }
+            Stmt::For(ForLoop {
+                initializer, body, ..
+            }) => {
+                if let Some(ForInitializer::Declare(Declaration::Var, declarations)) = initializer {
+                    names.extend(declarations.iter().map(|(name, _)| name.as_str()));
+                }
+                collect_variables(std::slice::from_ref(body.as_ref()), names);
+            }
+            Stmt::ForOf(ForOfLoop { target, body, .. }) => {
+                if let ForOfTarget::Declare(Declaration::Var, name) = target {
+                    names.insert(name);
+                }
+                collect_variables(std::slice::from_ref(body.as_ref()), names);
+            }
+            Stmt::Switch(_, cases) => {
+                for case in cases {
+                    collect_variables(&case.body, names);
+                }
+            }
+            Stmt::Label(_, body) => collect_variables(std::slice::from_ref(body.as_ref()), names),
+            _ => {}
+        }
+    }
+}
+
+fn binary_operator(tag: Tag) -> Option<(u8, Binary)> {
+    Some(match tag {
+        Tag::Or => (1, Binary::Or),
+        Tag::Nullish => (1, Binary::Nullish),
+        Tag::And => (2, Binary::And),
+        Tag::BitOr => (3, Binary::BitOr),
+        Tag::BitXor => (4, Binary::BitXor),
+        Tag::BitAnd => (5, Binary::BitAnd),
+        Tag::Equal => (6, Binary::Equal),
+        Tag::NotEqual => (6, Binary::NotEqual),
+        Tag::StrictEqual => (6, Binary::StrictEqual),
+        Tag::StrictNotEqual => (6, Binary::StrictNotEqual),
+        Tag::Less => (7, Binary::Less),
+        Tag::LessEqual => (7, Binary::LessEqual),
+        Tag::Greater => (7, Binary::Greater),
+        Tag::GreaterEqual => (7, Binary::GreaterEqual),
+        Tag::In => (7, Binary::In),
+        Tag::Instanceof => (7, Binary::Instanceof),
+        Tag::LeftShift => (8, Binary::LeftShift),
+        Tag::RightShift => (8, Binary::RightShift),
+        Tag::UnsignedRightShift => (8, Binary::UnsignedRightShift),
+        Tag::Plus => (9, Binary::Add),
+        Tag::Minus => (9, Binary::Subtract),
+        Tag::Star => (10, Binary::Multiply),
+        Tag::Slash => (10, Binary::Divide),
+        Tag::Percent => (10, Binary::Remainder),
+        _ => return None,
+    })
+}

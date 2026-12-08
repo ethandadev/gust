@@ -1,0 +1,514 @@
+use super::html::{html_space, Kind, Node};
+
+const MAX_SELECTOR_BYTES: usize = 4096;
+const MAX_COMPOUNDS: usize = 24;
+
+#[derive(Clone, Copy)]
+enum Relation {
+    Ancestor,
+    Parent,
+    Previous,
+    Sibling,
+}
+
+struct Compound<'a> {
+    tag: Option<&'a str>,
+    tests: Vec<Test<'a>>,
+}
+
+enum Test<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Attribute(&'a str, Option<(AttributeOp, &'a str, bool)>),
+    Root,
+    Empty,
+    First,
+    Last,
+    NthChild(i64, i64, bool),
+    Link,
+}
+
+#[derive(Clone, Copy)]
+enum AttributeOp {
+    Exact,
+    Includes,
+    Dash,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Specificity(u16, u16, u16);
+
+pub struct Selector<'a> {
+    compounds: Vec<Compound<'a>>,
+    relations: Vec<Relation>,
+    pub specificity: Specificity,
+}
+
+pub fn list(mut input: &str) -> Option<Vec<Selector<'_>>> {
+    if input.len() > MAX_SELECTOR_BYTES {
+        return None;
+    }
+    let mut result = Vec::new();
+    loop {
+        let parsed = selector(&mut input)?;
+        result.push(parsed);
+        if input.is_empty() {
+            return Some(result);
+        }
+        input = input.strip_prefix(',')?;
+    }
+}
+
+fn selector<'a>(input: &mut &'a str) -> Option<Selector<'a>> {
+    *input = input.trim_start_matches(html_space);
+    let mut specificity = Specificity::default();
+    let mut compounds = vec![compound(input, &mut specificity)?];
+    let mut relations = Vec::new();
+    loop {
+        let rest = input.trim_start_matches(html_space);
+        let had_space = rest.len() != input.len();
+        *input = rest;
+        if input.is_empty() || input.starts_with(',') {
+            break;
+        }
+        let relation = match input.as_bytes()[0] {
+            b'>' => Relation::Parent,
+            b'+' => Relation::Previous,
+            b'~' => Relation::Sibling,
+            _ if had_space => Relation::Ancestor,
+            _ => return None,
+        };
+        if !matches!(relation, Relation::Ancestor) {
+            *input = input[1..].trim_start_matches(html_space);
+        }
+        if compounds.len() == MAX_COMPOUNDS {
+            return None;
+        }
+        relations.push(relation);
+        compounds.push(compound(input, &mut specificity)?);
+    }
+    Some(Selector {
+        compounds,
+        relations,
+        specificity,
+    })
+}
+
+fn compound<'a>(input: &mut &'a str, specificity: &mut Specificity) -> Option<Compound<'a>> {
+    let start = input.len();
+    let tag = if let Some(rest) = input.strip_prefix('*') {
+        *input = rest;
+        None
+    } else if let Some(tag) = ident(input) {
+        specificity.2 += 1;
+        Some(tag)
+    } else {
+        None
+    };
+
+    let mut tests = Vec::new();
+    while let Some(prefix) = input.as_bytes().first().copied() {
+        let test = match prefix {
+            b'#' | b'.' => {
+                *input = &input[1..];
+                let value = ident(input)?;
+                if prefix == b'#' {
+                    specificity.0 += 1;
+                    Test::Id(value)
+                } else {
+                    specificity.1 += 1;
+                    Test::Class(value)
+                }
+            }
+            b'[' => {
+                *input = input[1..].trim_start_matches(html_space);
+                let name = ident(input)?;
+                *input = input.trim_start_matches(html_space);
+                let op = [
+                    ("~=", AttributeOp::Includes),
+                    ("|=", AttributeOp::Dash),
+                    ("^=", AttributeOp::Prefix),
+                    ("$=", AttributeOp::Suffix),
+                    ("*=", AttributeOp::Substring),
+                    ("=", AttributeOp::Exact),
+                ]
+                .into_iter()
+                .find_map(|(prefix, op)| input.strip_prefix(prefix).map(|rest| (rest, op)));
+                let value = if let Some((rest, op)) = op {
+                    *input = rest.trim_start_matches(html_space);
+                    let value = attribute_value(input)?;
+                    *input = input.trim_start_matches(html_space);
+                    let insensitive = if input.starts_with('i') || input.starts_with('I') {
+                        *input = &input[1..];
+                        true
+                    } else if input.starts_with('s') || input.starts_with('S') {
+                        *input = &input[1..];
+                        false
+                    } else {
+                        false
+                    };
+                    Some((op, value, insensitive))
+                } else {
+                    None
+                };
+                *input = input.trim_start_matches(html_space).strip_prefix(']')?;
+                specificity.1 += 1;
+                Test::Attribute(name, value)
+            }
+            b':' => {
+                *input = &input[1..];
+                specificity.1 += 1;
+                match ident(input)? {
+                    "root" => Test::Root,
+                    "empty" => Test::Empty,
+                    "first-child" => Test::First,
+                    "last-child" => Test::Last,
+                    "nth-child" => {
+                        let (a, b) = nth_expression(input)?;
+                        Test::NthChild(a, b, false)
+                    }
+                    "nth-last-child" => {
+                        let (a, b) = nth_expression(input)?;
+                        Test::NthChild(a, b, true)
+                    }
+                    "link" | "any-link" => Test::Link,
+                    _ => return None,
+                }
+            }
+            _ => break,
+        };
+        tests.push(test);
+    }
+
+    (input.len() < start).then_some(Compound { tag, tests })
+}
+
+// Parse the common An+B form, including odd and even. CSS comments, escapes,
+// and the Selectors Level 4 `of <selector-list>` extension are not supported.
+fn nth_expression(input: &mut &str) -> Option<(i64, i64)> {
+    let tail = input.strip_prefix('(')?;
+    let end = tail.find(')')?;
+    let expression = tail[..end].trim_matches(html_space);
+    *input = &tail[end + 1..];
+    if expression.eq_ignore_ascii_case("odd") {
+        return Some((2, 1));
+    }
+    if expression.eq_ignore_ascii_case("even") {
+        return Some((2, 0));
+    }
+    if let Some(n) = expression.find(['n', 'N']) {
+        let coefficient = &expression[..n];
+        let a = match coefficient {
+            "" | "+" => 1,
+            "-" => -1,
+            value => value.parse().ok()?,
+        };
+        let rest = expression[n + 1..].trim_matches(html_space);
+        let b = if rest.is_empty() {
+            0
+        } else {
+            let sign = rest.as_bytes()[0];
+            if sign != b'+' && sign != b'-' {
+                return None;
+            }
+            let digits = rest[1..].trim_start_matches(html_space);
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let magnitude: i64 = digits.parse().ok()?;
+            if sign == b'-' {
+                -magnitude
+            } else {
+                magnitude
+            }
+        };
+        Some((a, b))
+    } else {
+        Some((0, expression.parse().ok()?))
+    }
+}
+
+fn ident<'a>(input: &mut &'a str) -> Option<&'a str> {
+    let mut chars = input.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_ascii_alphabetic() || !first.is_ascii() || matches!(first, '-' | '_')) {
+        return None;
+    }
+    let end = chars
+        .find(|&(_, ch)| !(ch.is_alphanumeric() || !ch.is_ascii() || matches!(ch, '-' | '_')))
+        .map_or(input.len(), |(index, _)| index);
+    let value = &input[..end];
+    *input = &input[end..];
+    Some(value)
+}
+
+fn attribute_value<'a>(input: &mut &'a str) -> Option<&'a str> {
+    let quote = input.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return ident(input);
+    }
+    let tail = &input[1..];
+    let end = tail.find(quote)?;
+    let value = &tail[..end];
+    if value.contains('\\') {
+        return None;
+    }
+    *input = &tail[end + 1..];
+    Some(value)
+}
+
+impl Selector<'_> {
+    pub fn matches(&self, nodes: &[Node], index: usize) -> bool {
+        let mut budget = 8_192;
+        self.matches_at(nodes, index, self.compounds.len() - 1, &mut budget)
+    }
+
+    fn matches_at(&self, nodes: &[Node], index: usize, step: usize, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if !self.compounds[step].matches(nodes, index) {
+            return false;
+        }
+        if step == 0 {
+            return true;
+        }
+
+        let prior = step - 1;
+        let check =
+            |candidate, budget: &mut usize| self.matches_at(nodes, candidate, prior, budget);
+        match self.relations[prior] {
+            Relation::Parent => nodes[index]
+                .parent
+                .is_some_and(|parent| check(parent, budget)),
+            Relation::Ancestor => {
+                let mut ancestor = nodes[index].parent;
+                while let Some(parent) = ancestor {
+                    if check(parent, budget) {
+                        return true;
+                    }
+                    ancestor = nodes[parent].parent;
+                }
+                false
+            }
+            Relation::Previous | Relation::Sibling => {
+                let Some(parent) = nodes[index].parent else {
+                    return false;
+                };
+                let siblings = &nodes[parent].children;
+                let Some(position) = siblings.iter().position(|&id| id == index) else {
+                    return false;
+                };
+                let mut previous = siblings[..position]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&id| !nodes[id].name().is_empty());
+                if matches!(self.relations[prior], Relation::Previous) {
+                    previous
+                        .next()
+                        .is_some_and(|sibling| check(sibling, budget))
+                } else {
+                    previous.any(|sibling| check(sibling, budget))
+                }
+            }
+        }
+    }
+}
+
+impl Compound<'_> {
+    fn matches(&self, nodes: &[Node], index: usize) -> bool {
+        let node = &nodes[index];
+        if node.name().is_empty()
+            || self
+                .tag
+                .is_some_and(|tag| !tag.eq_ignore_ascii_case(node.name()))
+        {
+            return false;
+        }
+
+        self.tests.iter().all(|test| match test {
+            Test::Id(id) => node.attribute("id") == Some(id),
+            Test::Class(class) => node.attribute("class").is_some_and(|classes| {
+                classes
+                    .split(html_space)
+                    .any(|candidate| candidate == *class)
+            }),
+            Test::Attribute(name, value) => {
+                node.attribute_ignore_ascii_case(name)
+                    .is_some_and(|attribute| {
+                        value.is_none_or(|(op, wanted, insensitive)| {
+                            let attribute = if insensitive {
+                                attribute.to_ascii_lowercase()
+                            } else {
+                                attribute.to_owned()
+                            };
+                            let wanted = if insensitive {
+                                wanted.to_ascii_lowercase()
+                            } else {
+                                wanted.to_owned()
+                            };
+                            match op {
+                                AttributeOp::Exact => attribute == wanted,
+                                AttributeOp::Includes => {
+                                    !wanted.is_empty()
+                                        && attribute.split(html_space).any(|part| part == wanted)
+                                }
+                                AttributeOp::Dash => {
+                                    attribute == wanted
+                                        || attribute
+                                            .strip_prefix(&wanted)
+                                            .is_some_and(|rest| rest.starts_with('-'))
+                                }
+                                AttributeOp::Prefix => {
+                                    !wanted.is_empty() && attribute.starts_with(&wanted)
+                                }
+                                AttributeOp::Suffix => {
+                                    !wanted.is_empty() && attribute.ends_with(&wanted)
+                                }
+                                AttributeOp::Substring => {
+                                    !wanted.is_empty() && attribute.contains(&wanted)
+                                }
+                            }
+                        })
+                    })
+            }
+            Test::Root => node
+                .parent
+                .is_some_and(|parent| matches!(nodes[parent].kind, Kind::Root)),
+            Test::Empty => node
+                .children
+                .iter()
+                .all(|&child| matches!(&nodes[child].kind, Kind::Text(text) if text.is_empty())),
+            Test::First | Test::Last => node.parent.is_some_and(|parent| {
+                let children = &nodes[parent].children;
+                let is_element = |&&candidate: &&usize| !nodes[candidate].name().is_empty();
+                let found = if matches!(test, Test::First) {
+                    children.iter().find(is_element)
+                } else {
+                    children.iter().rfind(is_element)
+                };
+                found == Some(&index)
+            }),
+            Test::NthChild(a, b, from_end) => node.parent.is_some_and(|parent| {
+                let mut elements = nodes[parent]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&child| !nodes[child].name().is_empty());
+                let position = if *from_end {
+                    elements.rev().position(|child| child == index)
+                } else {
+                    elements.position(|child| child == index)
+                };
+                position.is_some_and(|position| {
+                    let difference = (position as i128 + 1) - i128::from(*b);
+                    let a = i128::from(*a);
+                    if a == 0 {
+                        difference == 0
+                    } else {
+                        difference % a == 0 && difference / a >= 0
+                    }
+                })
+            }),
+            Test::Link => matches!(node.name(), "a" | "area") && node.attribute("href").is_some(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::html::parse;
+
+    #[test]
+    fn combinators_follow_element_and_document_order() {
+        let nodes = parse("<main><section><p class='item'>a</p> text <p data-kind='note, draft'>b</p><a href='/'>link</a></section></main>").unwrap();
+        let matches = |selector: &str| {
+            let selectors = list(selector).unwrap();
+            nodes
+                .iter()
+                .enumerate()
+                .filter(|(id, _)| {
+                    selectors
+                        .iter()
+                        .any(|selector| selector.matches(&nodes, *id))
+                })
+                .count()
+        };
+        assert_eq!(matches("main > section .item:first-child"), 1);
+        assert_eq!(matches("p.item + p[data-kind='note, draft']"), 1);
+        assert_eq!(matches("p.item ~ a:link:last-child"), 1);
+        assert_eq!(matches("main > p, a[href]"), 1);
+        assert_eq!(matches("p.item + a"), 0);
+        assert!(list("p,").is_none());
+    }
+
+    #[test]
+    fn matches_with_ancestor_backtracking() {
+        let nodes = parse(
+            "<main><section><article><section><p>hello</p></section></article></section></main>",
+        )
+        .unwrap();
+        let selectors = list("main > section p").unwrap();
+        let paragraph = nodes.iter().position(|node| node.name() == "p").unwrap();
+        assert!(selectors[0].matches(&nodes, paragraph));
+    }
+    #[test]
+    fn attribute_operators_and_case_flags() {
+        let nodes = parse("<a class='result featured' lang='en-US' href='https://example.org/path' data-title='Search Result'></a>").unwrap();
+        let a = nodes.iter().position(|node| node.name() == "a").unwrap();
+        for selector in [
+            "[class~=featured]",
+            "[lang|=en]",
+            "[href^='https:']",
+            "[href$='/path']",
+            "[href*='example']",
+            "[data-title='search result' i]",
+        ] {
+            assert!(list(selector).unwrap()[0].matches(&nodes, a), "{selector}");
+        }
+        for selector in [
+            "[class~=feature]",
+            "[lang|=e]",
+            "[href^='']",
+            "[data-title='search result' s]",
+        ] {
+            assert!(!list(selector).unwrap()[0].matches(&nodes, a), "{selector}");
+        }
+    }
+    #[test]
+    fn nth_child_counts_only_elements_and_supports_formulas() {
+        let nodes =
+            parse("<ul><li></li> text <li></li><span></span><li></li><li></li></ul>").unwrap();
+        let matches = |selector: &str| {
+            let selector = &list(selector).unwrap()[0];
+            nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| selector.matches(&nodes, *i))
+                .count()
+        };
+        assert_eq!(matches("li:nth-child(odd)"), 2);
+        assert_eq!(matches("li:nth-child(2n + 0)"), 2);
+        assert_eq!(matches("li:nth-child(-n+3)"), 2);
+        assert_eq!(matches("li:nth-child(4)"), 1);
+        assert_eq!(matches("li:nth-last-child(2)"), 1);
+        assert_eq!(matches("li:nth-child(0n+0)"), 0);
+        for invalid in [
+            "li:nth-child()",
+            "li:nth-child(2n 1)",
+            "li:nth-child(n+)",
+            "li:nth-child(2n of li)",
+        ] {
+            assert!(list(invalid).is_none(), "{invalid}");
+        }
+        assert!(
+            list("li:nth-child(2n)").unwrap()[0].specificity > list("li").unwrap()[0].specificity
+        );
+    }
+}

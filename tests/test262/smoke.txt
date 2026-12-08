@@ -1,0 +1,12 @@
+# Test262 b0f0d0972a66d8d35665c16edba725889faef15b
+# Selected sloppy script cases plus explicit strict and feature skips.
+language/expressions/assignment/id-arguments-strict.js
+language/expressions/assignment/member-expr-ident-name-default.js
+language/expressions/assignment/target-cover-id.js
+language/expressions/assignment/target-number.js
+language/expressions/logical-and/symbol-logical-and-evaluation.js
+language/expressions/typeof/boolean.js
+language/expressions/typeof/unresolvable-reference.js
+language/statements/const/global-use-before-initialization-in-declaration-statement.js
+language/statements/const/global-use-before-initialization-in-prior-statement.js
+language/statements/while/S12.6.2_A6_T3.js

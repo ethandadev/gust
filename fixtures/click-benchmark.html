@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ferry Alerts</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html { background: #f3f5ef; }
+    body { margin: 0; padding: 0; font-family: sans-serif; color: #21342c; }
+    header { padding: 16px 24px; background: #173d42; color: #ffffff; }
+    h1 { margin: 0; font-size: 30px; line-height: 40px; }
+    main { padding: 24px; }
+    button {
+      display: block; appearance: none; border: 0; outline: 0; box-sizing: content-box;
+      margin: 0; padding: 12px 16px; width: 210px; background: #dae6ea; color: #21342c;
+      font-family: sans-serif; font-size: 18px; font-weight: bold; line-height: 24px; text-align: left;
+    }
+    #status { margin: 16px 0 0; padding: 12px 16px; font-size: 18px; line-height: 24px; background: #f3dad5; }
+    #status.active { background: #d1e7d7; }
+  </style>
+</head>
+<body>
+  <header><h1>Ferry Alerts</h1></header>
+  <main>
+    <button id="toggle" type="button">Toggle alerts</button>
+    <p id="status">Alerts are muted.</p>
+  </main>
+  <script>
+    const toggle = document.getElementById("toggle");
+    const notice = document.getElementById("status");
+    let enabled = false;
+    toggle.addEventListener("click", function () {
+      enabled = !enabled;
+      notice.textContent = enabled ? "Alerts active for the next ferry." : "Alerts are muted.";
+      notice.className = enabled ? "active" : "";
+    });
+  </script>
+</body>
+</html>

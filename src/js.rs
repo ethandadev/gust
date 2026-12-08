@@ -1,0 +1,275 @@
+//! Gust's original ECMAScript interpreter and its browser-host boundary.
+
+mod lexer;
+mod parser;
+mod runtime;
+
+use std::cell::RefCell;
+use std::fmt::{self, Display, Formatter};
+use std::rc::Rc;
+
+pub use self::runtime::Realm;
+
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_NESTING: usize = 64;
+const MAX_STEPS: usize = 100_000;
+const MAX_STRING_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectId {
+    realm: u64,
+    index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Symbol(u64, Option<String>),
+    Object(ObjectId),
+    HostObject(u64),
+    HostFunction(u64),
+    /// Mutable float data shared with host calls.
+    Float32Array(Rc<RefCell<Vec<f32>>>),
+}
+
+impl Value {
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Self::Undefined | Self::Null => false,
+            Self::Bool(value) => *value,
+            Self::Number(value) => *value != 0.0 && !value.is_nan(),
+            Self::String(value) => !value.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Formats primitive values for text-based host bindings. Host objects and
+    /// script objects are represented by a generic label.
+    pub fn to_js_string(&self) -> String {
+        self.to_string()
+    }
+
+    fn number(&self) -> f64 {
+        match self {
+            Self::Null => 0.0,
+            Self::Bool(value) => f64::from(u8::from(*value)),
+            Self::Number(value) => *value,
+            Self::String(value) => string_number(value),
+            _ => f64::NAN,
+        }
+    }
+}
+
+impl Display for Value {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Undefined => f.write_str("undefined"),
+            Self::Null => f.write_str("null"),
+            Self::Bool(value) => value.fmt(f),
+            Self::Number(value) => f.write_str(&number_string(*value)),
+            Self::String(value) => f.write_str(value),
+            Self::Symbol(_, description) => {
+                write!(f, "Symbol({})", description.as_deref().unwrap_or(""))
+            }
+            Self::Object(_) | Self::HostObject(_) | Self::Float32Array(_) => {
+                f.write_str("[object Object]")
+            }
+            Self::HostFunction(_) => f.write_str("[object Function]"),
+        }
+    }
+}
+
+/// An embedder supplies named globals and the behavior of its opaque objects.
+/// IDs and any JavaScript callbacks retained by the host belong to this realm.
+pub trait Host {
+    /// Implements instance checks for host functions that act as constructors.
+    fn has_instance(&mut self, _constructor: u64, _value: &Value) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+    fn get_global(&mut self, _name: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    fn get(&mut self, _object: u64, _name: &str) -> Result<Value, String> {
+        Ok(Value::Undefined)
+    }
+
+    fn set(&mut self, _object: u64, _name: &str, _value: Value) -> Result<(), String> {
+        Err("this host property cannot be assigned".into())
+    }
+
+    /// Deletes a host property, returning whether the operation succeeded.
+    fn delete(&mut self, _object: u64, _name: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Reports whether a host property exists, including inherited properties.
+    fn has_property(&mut self, _object: u64, _name: &str) -> Result<bool, String> {
+        Err("host property existence is unavailable".into())
+    }
+
+    fn call(&mut self, _function: u64, _receiver: Value, _args: &[Value]) -> Result<Value, String> {
+        Err("this host function is unavailable".into())
+    }
+
+    /// Returns iterable values in order, or `None` when the object is not iterable.
+    fn iterable(&mut self, _object: u64) -> Result<Option<Vec<Value>>, String> {
+        Ok(None)
+    }
+
+    /// Exposes array methods on a dense host collection with length and indexed properties.
+    fn uses_array_methods(&self, _object: u64) -> bool {
+        false
+    }
+}
+
+impl Host for () {}
+
+#[derive(Debug)]
+pub struct Error {
+    kind: Failure,
+    message: String,
+}
+
+#[derive(Debug)]
+enum Failure {
+    Syntax,
+    Runtime(&'static str),
+    Limit,
+    Thrown(Value),
+}
+
+impl Error {
+    fn syntax(offset: usize, detail: impl Display) -> Self {
+        Self {
+            kind: Failure::Syntax,
+            message: format!(" at byte {offset}: {detail}"),
+        }
+    }
+
+    fn syntax_detail(detail: impl Display) -> Self {
+        Self {
+            kind: Failure::Syntax,
+            message: format!(": {detail}"),
+        }
+    }
+
+    fn type_error(detail: impl Display) -> Self {
+        Self::runtime("TypeError", detail)
+    }
+
+    fn reference(detail: impl Display) -> Self {
+        Self::runtime("ReferenceError", detail)
+    }
+
+    fn range(detail: impl Display) -> Self {
+        Self::runtime("RangeError", detail)
+    }
+
+    fn limit(detail: &str) -> Self {
+        Self {
+            kind: Failure::Limit,
+            message: detail.into(),
+        }
+    }
+
+    fn host(detail: String) -> Self {
+        Self::runtime("HostError", detail)
+    }
+
+    fn runtime(name: &'static str, detail: impl Display) -> Self {
+        Self {
+            kind: Failure::Runtime(name),
+            message: detail.to_string(),
+        }
+    }
+
+    fn thrown(value: Value, message: String) -> Self {
+        Self {
+            kind: Failure::Thrown(value),
+            message,
+        }
+    }
+
+    fn catchable(&self) -> bool {
+        matches!(&self.kind, Failure::Runtime(_) | Failure::Thrown(_))
+    }
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            Failure::Syntax => write!(f, "SyntaxError{}", self.message),
+            Failure::Runtime(name) => write!(f, "{name}: {}", self.message),
+            Failure::Limit => write!(f, "JavaScript resource limit exceeded: {}", self.message),
+            Failure::Thrown(_) => write!(f, "Uncaught {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn string_number(value: &str) -> f64 {
+    let text = value.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+    match text {
+        "" => return 0.0,
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+
+    let radix = match text.as_bytes().get(..2) {
+        Some(b"0x" | b"0X") => Some(16),
+        Some(b"0b" | b"0B") => Some(2),
+        Some(b"0o" | b"0O") => Some(8),
+        _ => None,
+    };
+    if let Some(radix) = radix {
+        if text.len() == 2 {
+            return f64::NAN;
+        }
+        return text[2..].chars().fold(0.0, |value, ch| {
+            value * f64::from(radix) + ch.to_digit(radix).map_or(f64::NAN, f64::from)
+        });
+    }
+
+    if text
+        .bytes()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, b'.' | b'+' | b'-' | b'e' | b'E'))
+    {
+        text.parse().unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
+    }
+}
+
+fn number_string(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    if value == f64::INFINITY {
+        return "Infinity".into();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-Infinity".into();
+    }
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if !(1e-6..1e21).contains(&value.abs()) {
+        let mut scientific = format!("{value:e}");
+        let exponent = scientific.find('e').expect("scientific notation");
+        if scientific.as_bytes()[exponent + 1] != b'-' {
+            scientific.insert(exponent + 1, '+');
+        }
+        return scientific;
+    }
+    value.to_string()
+}
+
+#[cfg(test)]
+mod tests;

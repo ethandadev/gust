@@ -1,0 +1,4312 @@
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::parser::{
+    self, collect_variables, ArrayItem, Binary, Bindings, Declaration, Expr, ExprKind,
+    ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function, Stmt, SwitchCase, Unary,
+};
+use super::{Error, Failure, Host, ObjectId, Value, MAX_SOURCE_BYTES, MAX_STEPS, MAX_STRING_BYTES};
+
+const MAX_ENVIRONMENTS: usize = 16_384;
+const MAX_OBJECTS: usize = 16_384;
+const MAX_PROPERTIES: usize = 4_096;
+const MAX_STORAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CALL_DEPTH: usize = 32;
+const MAX_EXECUTION_NESTING: usize = 128;
+
+static SYMBOL_REGISTRY: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+static NEXT_SYMBOL: AtomicU64 = AtomicU64::new(100);
+
+static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
+
+type EnvironmentId = usize;
+
+unsafe extern "C" {
+    fn gust_regex_match(
+        pattern: *const u8,
+        pattern_len: usize,
+        input: *const u8,
+        input_len: usize,
+        flags: u32,
+        start_utf16: usize,
+        match_start: *mut usize,
+        match_end: *mut usize,
+    ) -> i32;
+}
+
+fn regex_match(
+    source: &str,
+    flags: &str,
+    input: &str,
+    start: usize,
+) -> Result<Option<(usize, usize)>, Error> {
+    let options = u32::from(flags.contains('i'))
+        | (u32::from(flags.contains('m')) << 1)
+        | (u32::from(flags.contains('s')) << 2)
+        | (u32::from(flags.contains('y')) << 3);
+    let mut begin = 0;
+    let mut end = 0;
+    let result = unsafe {
+        gust_regex_match(
+            source.as_ptr(),
+            source.len(),
+            input.as_ptr(),
+            input.len(),
+            options,
+            start,
+            &mut begin,
+            &mut end,
+        )
+    };
+    match result {
+        1 => Ok(Some((begin, end))),
+        0 => Ok(None),
+        _ => Err(Error::syntax_detail(
+            "unsupported or invalid regular expression",
+        )),
+    }
+}
+
+pub struct Realm {
+    id: u64,
+    environments: Vec<Environment>,
+    objects: Vec<Object>,
+    stored_bytes: usize,
+}
+
+impl Default for Realm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Realm {
+    pub fn new() -> Self {
+        let mut global = Environment::new(None, 0);
+        for (name, value) in [
+            ("undefined", Value::Undefined),
+            ("NaN", Value::Number(f64::NAN)),
+            ("Infinity", Value::Number(f64::INFINITY)),
+        ] {
+            global.bindings.insert(
+                name.into(),
+                Binding {
+                    value: Some(value),
+                    mode: Declaration::Const,
+                },
+            );
+        }
+        let id = NEXT_REALM.fetch_add(1, AtomicOrdering::Relaxed);
+        global.bindings.insert(
+            "Object".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::Object as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "Float32Array".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::Float32Array as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "Symbol".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::Symbol as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "Array".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::Array as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "Date".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::Date as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "Math".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::Math as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "Set".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::Set as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "RegExp".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::RegExp as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        global.bindings.insert(
+            "Map".into(),
+            Binding {
+                value: Some(Value::Object(ObjectId {
+                    realm: id,
+                    index: Builtin::MapConstructor as usize,
+                })),
+                mode: Declaration::Var,
+            },
+        );
+        for (name, builtin) in [("WeakMap", Builtin::WeakMap), ("WeakSet", Builtin::WeakSet)] {
+            global.bindings.insert(
+                name.into(),
+                Binding {
+                    value: Some(Value::Object(ObjectId {
+                        realm: id,
+                        index: builtin as usize,
+                    })),
+                    mode: Declaration::Var,
+                },
+            );
+        }
+        for (name, builtin) in [
+            ("Error", Builtin::Error),
+            ("TypeError", Builtin::TypeError),
+            ("ReferenceError", Builtin::ReferenceError),
+            ("RangeError", Builtin::RangeError),
+            ("SyntaxError", Builtin::SyntaxError),
+            ("URIError", Builtin::URIError),
+            ("EvalError", Builtin::EvalError),
+        ] {
+            global.bindings.insert(
+                name.into(),
+                Binding {
+                    value: Some(Value::Object(ObjectId {
+                        realm: id,
+                        index: builtin as usize,
+                    })),
+                    mode: Declaration::Var,
+                },
+            );
+        }
+        let mut objects: Vec<Object> = Builtin::ALL
+            .into_iter()
+            .map(|builtin| Object::new(ObjectKind::Builtin(builtin)))
+            .collect();
+        objects[Builtin::Math as usize].kind = ObjectKind::Math;
+        let prototype = ObjectId {
+            realm: id,
+            index: objects.len(),
+        };
+        objects.push(Object::new(ObjectKind::Ordinary));
+        objects[prototype.index].properties.insert(
+            "hasOwnProperty".into(),
+            Value::Object(ObjectId {
+                realm: id,
+                index: Builtin::ObjectHasOwnProperty as usize,
+            }),
+        );
+        objects[prototype.index]
+            .property_order
+            .push("hasOwnProperty".into());
+        objects[prototype.index]
+            .non_enumerable
+            .insert("hasOwnProperty".into());
+        objects[Builtin::Object as usize]
+            .properties
+            .insert("prototype".into(), Value::Object(prototype));
+        let array_prototype = ObjectId {
+            realm: id,
+            index: objects.len(),
+        };
+        let mut array_proto = Object::new(ObjectKind::Array { length: 0 });
+        array_proto.prototype = Some(prototype);
+        array_proto.properties.insert(
+            "constructor".into(),
+            Value::Object(ObjectId {
+                realm: id,
+                index: Builtin::Array as usize,
+            }),
+        );
+        objects.push(array_proto);
+        objects[Builtin::Array as usize]
+            .properties
+            .insert("prototype".into(), Value::Object(array_prototype));
+        let mut error_prototype = prototype;
+        for (name, builtin) in [
+            ("Error", Builtin::Error),
+            ("TypeError", Builtin::TypeError),
+            ("ReferenceError", Builtin::ReferenceError),
+            ("RangeError", Builtin::RangeError),
+            ("SyntaxError", Builtin::SyntaxError),
+            ("URIError", Builtin::URIError),
+            ("EvalError", Builtin::EvalError),
+        ] {
+            let id = ObjectId {
+                realm: id,
+                index: objects.len(),
+            };
+            let mut error_proto = Object::new(ObjectKind::Ordinary);
+            error_proto.prototype = Some(error_prototype);
+            for (key, value) in [
+                ("name", Value::String(name.into())),
+                ("message", Value::String(String::new())),
+                (
+                    "constructor",
+                    Value::Object(ObjectId {
+                        realm: id.realm,
+                        index: builtin as usize,
+                    }),
+                ),
+            ] {
+                error_proto.properties.insert(key.into(), value);
+                error_proto.property_order.push(key.into());
+                error_proto.non_enumerable.insert(key.into());
+            }
+            if builtin == Builtin::Error {
+                error_proto.properties.insert(
+                    "toString".into(),
+                    Value::Object(ObjectId {
+                        realm: id.realm,
+                        index: Builtin::ErrorToString as usize,
+                    }),
+                );
+                error_proto.property_order.push("toString".into());
+                error_proto.non_enumerable.insert("toString".into());
+                error_prototype = id;
+            }
+            objects.push(error_proto);
+            objects[builtin as usize]
+                .properties
+                .insert("prototype".into(), Value::Object(id));
+        }
+        for (index, name) in [
+            "asyncIterator",
+            "hasInstance",
+            "isConcatSpreadable",
+            "iterator",
+            "match",
+            "matchAll",
+            "replace",
+            "search",
+            "species",
+            "split",
+            "toPrimitive",
+            "toStringTag",
+            "unscopables",
+        ]
+        .iter()
+        .enumerate()
+        {
+            objects[Builtin::Symbol as usize].properties.insert(
+                (*name).into(),
+                Value::Symbol(index as u64, Some(format!("Symbol.{name}"))),
+            );
+        }
+        Self {
+            id,
+            environments: vec![global],
+            objects,
+            stored_bytes: 0,
+        }
+    }
+
+    /// Evaluates one classic script in this persistent realm.
+    pub fn eval(&mut self, source: &str, host: &mut impl Host) -> Result<Value, Error> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(Error::limit("source size"));
+        }
+        let statements = parser::parse(source)?;
+        let mut evaluator = Evaluator::new(self, host);
+        let frame = Frame {
+            env: 0,
+            receiver: Value::Undefined,
+        };
+        evaluator.prepare_scope(&statements, &frame, true)?;
+        Ok(evaluator.statements(&statements, &frame)?.value())
+    }
+
+    /// Calls a live callback retained by the host within this realm.
+    pub fn call(
+        &mut self,
+        function: Value,
+        receiver: Value,
+        arguments: &[Value],
+        host: &mut impl Host,
+    ) -> Result<Value, Error> {
+        if arguments.len() > MAX_PROPERTIES {
+            return Err(Error::limit("call arguments"));
+        }
+        Evaluator::new(self, host).invoke(function, receiver, arguments)
+    }
+
+    fn environment(
+        &mut self,
+        parent: EnvironmentId,
+        variable_scope: bool,
+    ) -> Result<EnvironmentId, Error> {
+        if self.environments.len() >= MAX_ENVIRONMENTS {
+            return Err(Error::limit("scope count"));
+        }
+        let id = self.environments.len();
+        let variables = if variable_scope {
+            id
+        } else {
+            self.environments[parent].variables
+        };
+        self.environments
+            .push(Environment::new(Some(parent), variables));
+        Ok(id)
+    }
+
+    fn capture(&mut self, mut id: EnvironmentId) {
+        loop {
+            let environment = &mut self.environments[id];
+            if environment.captured {
+                return;
+            }
+            environment.captured = true;
+            let Some(parent) = environment.parent else {
+                return;
+            };
+            id = parent;
+        }
+    }
+
+    fn new_object(&mut self, kind: ObjectKind) -> Result<Value, Error> {
+        if self.objects.len() >= MAX_OBJECTS {
+            return Err(Error::limit("object count"));
+        }
+        let id = ObjectId {
+            realm: self.id,
+            index: self.objects.len(),
+        };
+        let is_array = matches!(kind, ObjectKind::Array { .. });
+        let mut object = Object::new(kind);
+        object.prototype = Some(ObjectId {
+            realm: self.id,
+            index: Builtin::ALL.len() + usize::from(is_array),
+        });
+        self.objects.push(object);
+        Ok(Value::Object(id))
+    }
+
+    fn check_object(&self, id: ObjectId) -> Result<usize, Error> {
+        if id.realm != self.id || id.index >= self.objects.len() {
+            return Err(Error::type_error("object belongs to a different realm"));
+        }
+        Ok(id.index)
+    }
+
+    fn builtin(&self, builtin: Builtin) -> Value {
+        Value::Object(ObjectId {
+            realm: self.id,
+            index: builtin as usize,
+        })
+    }
+
+    fn account_for(&mut self, key: &str, value: &Value) -> Result<(), Error> {
+        let bytes = match value {
+            Value::String(text) if text.len() > MAX_STRING_BYTES => {
+                return Err(Error::limit("string size"));
+            }
+            Value::String(text) => text.len(),
+            _ => 0,
+        };
+        let total = self
+            .stored_bytes
+            .saturating_add(key.len())
+            .saturating_add(bytes);
+        if total > MAX_STORAGE_BYTES {
+            return Err(Error::limit("stored values"));
+        }
+        self.stored_bytes = total;
+        Ok(())
+    }
+}
+
+struct Environment {
+    parent: Option<EnvironmentId>,
+    variables: EnvironmentId,
+    bindings: HashMap<String, Binding>,
+    captured: bool,
+}
+
+impl Environment {
+    fn new(parent: Option<EnvironmentId>, variables: EnvironmentId) -> Self {
+        Self {
+            parent,
+            variables,
+            bindings: HashMap::new(),
+            captured: false,
+        }
+    }
+}
+
+struct Binding {
+    value: Option<Value>,
+    mode: Declaration,
+}
+
+struct Object {
+    kind: ObjectKind,
+    properties: HashMap<String, Value>,
+    property_order: Vec<String>,
+    symbols: HashMap<u64, (Value, Value)>,
+    symbol_order: Vec<u64>,
+    non_enumerable: HashSet<String>,
+    non_configurable: HashSet<String>,
+    non_writable: HashSet<String>,
+    accessors: HashMap<String, (Value, Value)>,
+    prototype: Option<ObjectId>,
+}
+
+impl Object {
+    fn new(kind: ObjectKind) -> Self {
+        Self {
+            kind,
+            properties: HashMap::new(),
+            property_order: Vec::new(),
+            symbols: HashMap::new(),
+            symbol_order: Vec::new(),
+            non_enumerable: HashSet::new(),
+            non_configurable: HashSet::new(),
+            non_writable: HashSet::new(),
+            accessors: HashMap::new(),
+            prototype: None,
+        }
+    }
+}
+
+enum ObjectKind {
+    Ordinary,
+    Arguments {
+        env: EnvironmentId,
+        mapped: HashMap<String, String>,
+    },
+    Set {
+        values: Vec<Option<Value>>,
+    },
+    SetIterator {
+        set: ObjectId,
+        index: usize,
+    },
+    MapCollection {
+        entries: Vec<Option<(Value, Value)>>,
+    },
+    WeakCollection {
+        is_map: bool,
+        entries: Vec<(Value, Value)>,
+    },
+    MapIterator {
+        map: ObjectId,
+        index: usize,
+        mode: u8,
+    },
+    Math,
+    Regex {
+        source: String,
+        flags: String,
+    },
+    Array {
+        length: u32,
+    },
+    Function(Closure),
+    BoundFunction {
+        target: Value,
+        receiver: Value,
+        args: Vec<Value>,
+    },
+    Builtin(Builtin),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+    Error,
+    TypeError,
+    ReferenceError,
+    RangeError,
+    SyntaxError,
+    URIError,
+    EvalError,
+    ErrorToString,
+    WeakMap,
+    WeakSet,
+    WeakGet,
+    WeakSetEntry,
+    WeakAdd,
+    WeakHas,
+    WeakDelete,
+    MapConstructor,
+    MapSet,
+    MapGet,
+    MapHas,
+    MapDelete,
+    MapClear,
+    MapEntries,
+    MapKeys,
+    MapValues,
+    MapForEach,
+    MapIteratorNext,
+    RegExp,
+    RegExpTest,
+    Set,
+    SetAdd,
+    SetHas,
+    SetDelete,
+    SetClear,
+    SetValues,
+    SetForEach,
+    SetIteratorNext,
+    Push,
+    Pop,
+    Concat,
+    Some,
+    Every,
+    Filter,
+    Reduce,
+    Includes,
+    Find,
+    ForEach,
+    Map,
+    Split,
+    Object,
+    ObjectKeys,
+    ObjectAssign,
+    ObjectCreate,
+    ObjectGetPrototypeOf,
+    ObjectSetPrototypeOf,
+    Float32Array,
+    Symbol,
+    SymbolFor,
+    SymbolKeyFor,
+    ObjectGetOwnPropertySymbols,
+    Array,
+    ArrayIsArray,
+    ObjectDefineProperty,
+    ObjectGetOwnPropertyNames,
+    ObjectGetOwnPropertyDescriptor,
+    ObjectHasOwnProperty,
+    FunctionCall,
+    FunctionBind,
+    Date,
+    DateNow,
+    StringSlice,
+    StringTrim,
+    StringIndexOf,
+    StringToLowerCase,
+    StringToUpperCase,
+    NumberToString,
+    Math,
+    MathFloor,
+    MathClz32,
+    MathLog,
+    MathMin,
+    MathRandom,
+}
+
+impl Builtin {
+    const ALL: [Self; 81] = [
+        Self::Error,
+        Self::TypeError,
+        Self::ReferenceError,
+        Self::RangeError,
+        Self::SyntaxError,
+        Self::URIError,
+        Self::EvalError,
+        Self::ErrorToString,
+        Self::WeakMap,
+        Self::WeakSet,
+        Self::WeakGet,
+        Self::WeakSetEntry,
+        Self::WeakAdd,
+        Self::WeakHas,
+        Self::WeakDelete,
+        Self::MapConstructor,
+        Self::MapSet,
+        Self::MapGet,
+        Self::MapHas,
+        Self::MapDelete,
+        Self::MapClear,
+        Self::MapEntries,
+        Self::MapKeys,
+        Self::MapValues,
+        Self::MapForEach,
+        Self::MapIteratorNext,
+        Self::RegExp,
+        Self::RegExpTest,
+        Self::Set,
+        Self::SetAdd,
+        Self::SetHas,
+        Self::SetDelete,
+        Self::SetClear,
+        Self::SetValues,
+        Self::SetForEach,
+        Self::SetIteratorNext,
+        Self::Push,
+        Self::Pop,
+        Self::Concat,
+        Self::Some,
+        Self::Every,
+        Self::Filter,
+        Self::Reduce,
+        Self::Includes,
+        Self::Find,
+        Self::ForEach,
+        Self::Map,
+        Self::Split,
+        Self::Object,
+        Self::ObjectKeys,
+        Self::ObjectAssign,
+        Self::ObjectCreate,
+        Self::ObjectGetPrototypeOf,
+        Self::ObjectSetPrototypeOf,
+        Self::Float32Array,
+        Self::Symbol,
+        Self::SymbolFor,
+        Self::SymbolKeyFor,
+        Self::ObjectGetOwnPropertySymbols,
+        Self::Array,
+        Self::ArrayIsArray,
+        Self::ObjectDefineProperty,
+        Self::ObjectGetOwnPropertyNames,
+        Self::ObjectGetOwnPropertyDescriptor,
+        Self::ObjectHasOwnProperty,
+        Self::FunctionCall,
+        Self::FunctionBind,
+        Self::Date,
+        Self::DateNow,
+        Self::StringSlice,
+        Self::StringTrim,
+        Self::StringIndexOf,
+        Self::StringToLowerCase,
+        Self::StringToUpperCase,
+        Self::NumberToString,
+        Self::Math,
+        Self::MathFloor,
+        Self::MathClz32,
+        Self::MathLog,
+        Self::MathMin,
+        Self::MathRandom,
+    ];
+
+    fn for_array(key: &str) -> Option<Self> {
+        Some(match key {
+            "push" => Self::Push,
+            "pop" => Self::Pop,
+            "concat" => Self::Concat,
+            "some" => Self::Some,
+            "every" => Self::Every,
+            "filter" => Self::Filter,
+            "reduce" => Self::Reduce,
+            "includes" => Self::Includes,
+            "find" => Self::Find,
+            "forEach" => Self::ForEach,
+            "map" => Self::Map,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Closure {
+    function: Rc<Function>,
+    environment: EnvironmentId,
+    bound_receiver: Option<Value>,
+}
+
+struct Frame {
+    env: EnvironmentId,
+    receiver: Value,
+}
+
+enum Completion {
+    Normal(Option<Value>),
+    Return(Value),
+    Break(Option<String>, Option<Value>),
+    Continue(Option<String>, Option<Value>),
+}
+
+impl Completion {
+    fn value(self) -> Value {
+        match self {
+            Self::Normal(value) => value.unwrap_or(Value::Undefined),
+            Self::Return(value) => value,
+            Self::Break(..) | Self::Continue(..) => Value::Undefined,
+        }
+    }
+
+    fn with_default(self, default: Option<Value>) -> Self {
+        match self {
+            Self::Normal(value) => Self::Normal(value.or(default)),
+            Self::Break(label, value) => Self::Break(label, value.or(default)),
+            Self::Continue(label, value) => Self::Continue(label, value.or(default)),
+            Self::Return(_) => self,
+        }
+    }
+}
+
+enum Reference<'a> {
+    Binding(EnvironmentId, &'a str),
+    Unbound(&'a str),
+    Property(Value, Value),
+}
+
+#[derive(Clone, Copy)]
+enum ArrayReceiver {
+    Script(usize),
+    Host(u64),
+}
+
+struct Evaluator<'a, H> {
+    realm: &'a mut Realm,
+    host: &'a mut H,
+    steps: usize,
+    calls: usize,
+    nesting: usize,
+}
+
+impl<'a, H: Host> Evaluator<'a, H> {
+    fn new(realm: &'a mut Realm, host: &'a mut H) -> Self {
+        Self {
+            realm,
+            host,
+            steps: MAX_STEPS,
+            calls: 0,
+            nesting: 0,
+        }
+    }
+
+    fn step(&mut self) -> Result<(), Error> {
+        if self.steps == 0 {
+            return Err(Error::limit("execution steps"));
+        }
+        self.steps -= 1;
+        Ok(())
+    }
+
+    fn nested<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        if self.nesting >= MAX_EXECUTION_NESTING {
+            return Err(Error::limit("execution nesting"));
+        }
+        self.nesting += 1;
+        let result = run(self);
+        self.nesting -= 1;
+        result
+    }
+
+    fn binding_scope(&self, mut env: EnvironmentId, name: &str) -> Option<EnvironmentId> {
+        loop {
+            let scope = &self.realm.environments[env];
+            if scope.bindings.contains_key(name) {
+                return Some(env);
+            }
+            env = scope.parent?;
+        }
+    }
+
+    fn prepare_scope(
+        &mut self,
+        body: &[Stmt],
+        frame: &Frame,
+        variable_scope: bool,
+    ) -> Result<(), Error> {
+        let mut variables = HashSet::new();
+        collect_variables(body, &mut variables);
+        let mut lexical = HashMap::new();
+        for statement in body {
+            match statement {
+                Stmt::Declare(mode, names) if *mode != Declaration::Var => {
+                    for (name, _) in names {
+                        if lexical.insert(name.as_str(), *mode).is_some() {
+                            return Err(redeclaration(name));
+                        }
+                    }
+                }
+                Stmt::Destructure(mode, names, _) if *mode != Declaration::Var => {
+                    for name in names.iter().flatten() {
+                        if lexical.insert(name.as_str(), *mode).is_some() {
+                            return Err(redeclaration(name));
+                        }
+                    }
+                }
+                Stmt::Function(function) => {
+                    let name = function
+                        .name
+                        .as_deref()
+                        .expect("function declaration has a name");
+                    if variable_scope {
+                        variables.insert(name);
+                    } else if lexical.insert(name, Declaration::Let).is_some() {
+                        return Err(redeclaration(name));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let scope = &self.realm.environments[frame.env];
+        for name in lexical.keys() {
+            if variables.contains(name) || scope.bindings.contains_key(*name) {
+                return Err(redeclaration(name));
+            }
+        }
+        if variable_scope {
+            for name in &variables {
+                if scope
+                    .bindings
+                    .get(*name)
+                    .is_some_and(|binding| binding.mode != Declaration::Var)
+                {
+                    return Err(redeclaration(name));
+                }
+            }
+            for name in variables {
+                if !self.realm.environments[frame.env]
+                    .bindings
+                    .contains_key(name)
+                {
+                    self.define(frame.env, name, Declaration::Var, Some(Value::Undefined))?;
+                }
+            }
+        }
+        for (name, mode) in lexical {
+            self.define(frame.env, name, mode, None)?;
+        }
+        for statement in body {
+            if let Stmt::Function(function) = statement {
+                let name = function
+                    .name
+                    .as_deref()
+                    .expect("function declaration has a name");
+                let value = self.make_function(function, frame, false)?;
+                self.initialize(frame.env, name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn define(
+        &mut self,
+        env: EnvironmentId,
+        name: &str,
+        mode: Declaration,
+        value: Option<Value>,
+    ) -> Result<(), Error> {
+        self.realm
+            .account_for(name, value.as_ref().unwrap_or(&Value::Undefined))?;
+        self.realm.environments[env]
+            .bindings
+            .insert(name.into(), Binding { value, mode });
+        Ok(())
+    }
+
+    fn initialize(&mut self, env: EnvironmentId, name: &str, value: Value) -> Result<(), Error> {
+        self.realm.account_for("", &value)?;
+        let binding = self.realm.environments[env]
+            .bindings
+            .get_mut(name)
+            .ok_or_else(|| Error::reference(format_args!("{name} is not defined")))?;
+        binding.value = Some(value);
+        Ok(())
+    }
+
+    fn statements(&mut self, statements: &[Stmt], frame: &Frame) -> Result<Completion, Error> {
+        let mut value = None;
+        for statement in statements {
+            match self.statement(statement, frame)? {
+                Completion::Normal(Some(next)) => value = Some(next),
+                Completion::Normal(None) => {}
+                exit => return Ok(exit.with_default(value)),
+            }
+        }
+        Ok(Completion::Normal(value))
+    }
+
+    fn statement(&mut self, statement: &Stmt, frame: &Frame) -> Result<Completion, Error> {
+        self.step()?;
+        self.nested(|evaluator| evaluator.statement_inner(statement, frame))
+    }
+
+    fn statement_inner(&mut self, statement: &Stmt, frame: &Frame) -> Result<Completion, Error> {
+        Ok(match statement {
+            Stmt::Empty | Stmt::Function(_) => Completion::Normal(None),
+            Stmt::Expr(expr) => Completion::Normal(Some(self.expression(expr, frame)?)),
+            Stmt::Declare(mode, declarations) => {
+                self.declare(*mode, declarations, frame)?;
+                Completion::Normal(None)
+            }
+            Stmt::Destructure(mode, names, initializer) => {
+                let value = self.expression(initializer, frame)?;
+                let values = self.spread_values(value)?;
+                let target = if *mode == Declaration::Var {
+                    self.realm.environments[frame.env].variables
+                } else {
+                    frame.env
+                };
+                for (index, name) in names.iter().enumerate() {
+                    if let Some(name) = name {
+                        self.initialize(
+                            target,
+                            name,
+                            values.get(index).cloned().unwrap_or(Value::Undefined),
+                        )?;
+                    }
+                }
+                Completion::Normal(None)
+            }
+            Stmt::Block(statements) => return self.execute_block(statements, frame),
+            Stmt::Throw(expr) => {
+                let value = self.expression(expr, frame)?;
+                let message = if matches!(value, Value::Object(_)) {
+                    let name = self.get_property(&value, "name")?;
+                    let message = self.get_property(&value, "message")?;
+                    match (name, message) {
+                        (Value::String(name), Value::String(message)) => {
+                            format!("{name}: {message}")
+                        }
+                        (_, Value::String(message)) => message,
+                        _ => value.to_js_string(),
+                    }
+                } else {
+                    value.to_js_string()
+                };
+                return Err(Error::thrown(value, message));
+            }
+            Stmt::Try(body, handler, finalizer) => {
+                let mut result = self.execute_block(body, frame);
+                if let Err(error) = result {
+                    if !error.catchable() {
+                        return Err(error);
+                    }
+                    result = if let Some((binding, body)) = handler {
+                        let value = match error.kind {
+                            Failure::Thrown(value) => value,
+                            Failure::Runtime(name) => {
+                                let builtin = match name {
+                                    "TypeError" => Builtin::TypeError,
+                                    "ReferenceError" => Builtin::ReferenceError,
+                                    "RangeError" => Builtin::RangeError,
+                                    _ => Builtin::Error,
+                                };
+                                let object = self.call_builtin(builtin, Value::Undefined, &[])?;
+                                if name == "HostError" {
+                                    self.set_property(&object, "name", Value::String(name.into()))?;
+                                }
+                                self.set_property(
+                                    &object,
+                                    "message",
+                                    Value::String(error.message),
+                                )?;
+                                object
+                            }
+                            _ => unreachable!(),
+                        };
+                        let env = self.realm.environment(frame.env, false)?;
+                        let nested = Frame {
+                            env,
+                            receiver: frame.receiver.clone(),
+                        };
+                        if let Some(name) = binding {
+                            self.define(env, name, Declaration::Let, Some(value))?;
+                        }
+                        self.execute_block(body, &nested)
+                    } else {
+                        Err(error)
+                    };
+                }
+                if let Some(finalizer) = finalizer {
+                    if result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| !error.catchable())
+                    {
+                        return result;
+                    }
+                    match self.execute_block(finalizer, frame) {
+                        Ok(Completion::Normal(_)) => {}
+                        other => return other,
+                    }
+                }
+                return result;
+            }
+            Stmt::If(condition, yes, no) => {
+                let branch = if self.expression(condition, frame)?.is_truthy() {
+                    Some(yes)
+                } else {
+                    no.as_ref()
+                };
+                branch
+                    .map(|branch| self.statement(branch, frame))
+                    .transpose()?
+                    .unwrap_or(Completion::Normal(None))
+                    .with_default(Some(Value::Undefined))
+            }
+            Stmt::While(condition, statement) => {
+                return self.while_loop(condition, statement, frame, true, &[]);
+            }
+            Stmt::DoWhile(statement, condition) => {
+                return self.while_loop(condition, statement, frame, false, &[]);
+            }
+            Stmt::For(spec) => return self.for_loop(spec, frame, &[]),
+            Stmt::ForOf(spec) => return self.for_of(spec, frame, &[]),
+            Stmt::Switch(discriminant, cases) => {
+                return self.switch_statement(discriminant, cases, frame)
+            }
+            Stmt::Return(expr) => Completion::Return(
+                expr.as_ref()
+                    .map(|expr| self.expression(expr, frame))
+                    .transpose()?
+                    .unwrap_or(Value::Undefined),
+            ),
+            Stmt::Break(label) => Completion::Break(label.clone(), None),
+            Stmt::Continue(label) => Completion::Continue(label.clone(), None),
+            Stmt::Label(_, _) => return self.labelled_statement(statement, frame),
+        })
+    }
+
+    fn execute_block(&mut self, statements: &[Stmt], frame: &Frame) -> Result<Completion, Error> {
+        if !statements.iter().any(has_block_binding) {
+            return self.statements(statements, frame);
+        }
+        let env = self.realm.environment(frame.env, false)?;
+        let nested = Frame {
+            env,
+            receiver: frame.receiver.clone(),
+        };
+        self.prepare_scope(statements, &nested, false)?;
+        self.statements(statements, &nested)
+    }
+
+    fn labelled_statement(
+        &mut self,
+        mut statement: &Stmt,
+        frame: &Frame,
+    ) -> Result<Completion, Error> {
+        let mut labels = Vec::new();
+        while let Stmt::Label(name, body) = statement {
+            self.step()?;
+            labels.push(name.as_str());
+            statement = body;
+        }
+        let completion = match statement {
+            Stmt::While(condition, body) => {
+                self.while_loop(condition, body, frame, true, &labels)?
+            }
+            Stmt::DoWhile(body, condition) => {
+                self.while_loop(condition, body, frame, false, &labels)?
+            }
+            Stmt::For(spec) => self.for_loop(spec, frame, &labels)?,
+            Stmt::ForOf(spec) => self.for_of(spec, frame, &labels)?,
+            _ => self.statement(statement, frame)?,
+        };
+        Ok(match completion {
+            Completion::Break(Some(label), value) if labels.contains(&label.as_str()) => {
+                Completion::Normal(value)
+            }
+            other => other,
+        })
+    }
+
+    fn switch_statement(
+        &mut self,
+        discriminant: &Expr,
+        cases: &[SwitchCase],
+        outer: &Frame,
+    ) -> Result<Completion, Error> {
+        let value = self.expression(discriminant, outer)?;
+        let env = self.realm.environment(outer.env, false)?;
+        let frame = Frame {
+            env,
+            receiver: outer.receiver.clone(),
+        };
+        let mut variables = HashSet::new();
+        let mut lexical = HashMap::new();
+        for case in cases {
+            collect_variables(&case.body, &mut variables);
+            for stmt in &case.body {
+                match stmt {
+                    Stmt::Declare(mode, names) if *mode != Declaration::Var => {
+                        for (name, _) in names {
+                            if lexical.insert(name.as_str(), *mode).is_some() {
+                                return Err(redeclaration(name));
+                            }
+                        }
+                    }
+                    Stmt::Destructure(mode, names, _) if *mode != Declaration::Var => {
+                        for name in names.iter().flatten() {
+                            if lexical.insert(name.as_str(), *mode).is_some() {
+                                return Err(redeclaration(name));
+                            }
+                        }
+                    }
+                    Stmt::Function(function) => {
+                        let name = function.name.as_deref().expect("function name");
+                        if lexical.insert(name, Declaration::Let).is_some() {
+                            return Err(redeclaration(name));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (name, mode) in lexical {
+            if variables.contains(name) {
+                return Err(redeclaration(name));
+            }
+            self.define(env, name, mode, None)?;
+        }
+        for case in cases {
+            for stmt in &case.body {
+                if let Stmt::Function(function) = stmt {
+                    let value = self.make_function(function, &frame, false)?;
+                    self.initialize(env, function.name.as_deref().expect("function name"), value)?;
+                }
+            }
+        }
+        let mut start = None;
+        let mut default = None;
+        for (index, case) in cases.iter().enumerate() {
+            if let Some(test) = &case.test {
+                if strict_equal(&value, &self.expression(test, &frame)?) {
+                    start = Some(index);
+                    break;
+                }
+            } else {
+                default = Some(index);
+            }
+        }
+        let mut result = None;
+        if let Some(start) = start.or(default) {
+            for case in &cases[start..] {
+                match self.statements(&case.body, &frame)? {
+                    Completion::Normal(value) => {
+                        if value.is_some() {
+                            result = value;
+                        }
+                    }
+                    Completion::Break(None, value) => {
+                        return Ok(Completion::Normal(value.or(result)))
+                    }
+                    other => return Ok(other.with_default(result)),
+                }
+            }
+        }
+        Ok(Completion::Normal(result.or(Some(Value::Undefined))))
+    }
+
+    fn declare(
+        &mut self,
+        mode: Declaration,
+        bindings: &Bindings,
+        frame: &Frame,
+    ) -> Result<(), Error> {
+        let target = if mode == Declaration::Var {
+            self.realm.environments[frame.env].variables
+        } else {
+            frame.env
+        };
+        for (name, initializer) in bindings {
+            let value = match initializer {
+                Some(initializer) => self.expression(initializer, frame)?,
+                None if mode == Declaration::Var => continue,
+                None => Value::Undefined,
+            };
+            self.initialize(target, name, value)?;
+        }
+        Ok(())
+    }
+
+    fn while_loop(
+        &mut self,
+        condition: &Expr,
+        body: &Stmt,
+        frame: &Frame,
+        mut test_first: bool,
+        labels: &[&str],
+    ) -> Result<Completion, Error> {
+        let mut value = Value::Undefined;
+        loop {
+            if test_first && !self.expression(condition, frame)?.is_truthy() {
+                return Ok(Completion::Normal(Some(value)));
+            }
+            if let Some(completion) = self.loop_iteration(body, frame, &mut value, labels)? {
+                return Ok(completion);
+            }
+            test_first = true;
+        }
+    }
+
+    fn for_loop(
+        &mut self,
+        spec: &ForLoop,
+        outer: &Frame,
+        labels: &[&str],
+    ) -> Result<Completion, Error> {
+        let mut frame = Frame {
+            env: outer.env,
+            receiver: outer.receiver.clone(),
+        };
+        let iteration_bindings = match &spec.initializer {
+            Some(ForInitializer::Declare(mode, bindings)) => {
+                if *mode != Declaration::Var {
+                    frame.env = self.realm.environment(outer.env, false)?;
+                    for (name, _) in bindings {
+                        self.define(frame.env, name, *mode, None)?;
+                    }
+                }
+                self.declare(*mode, bindings, &frame)?;
+                if *mode == Declaration::Let {
+                    Some(bindings)
+                } else {
+                    None
+                }
+            }
+            Some(ForInitializer::Expression(initializer)) => {
+                self.expression(initializer, &frame)?;
+                None
+            }
+            None => None,
+        };
+
+        if let Some(bindings) = iteration_bindings {
+            frame.env = self.copy_iteration_bindings(outer.env, frame.env, bindings)?;
+        }
+
+        let mut value = Value::Undefined;
+        loop {
+            if let Some(condition) = &spec.condition {
+                if !self.expression(condition, &frame)?.is_truthy() {
+                    return Ok(Completion::Normal(Some(value)));
+                }
+            }
+            if let Some(completion) = self.loop_iteration(&spec.body, &frame, &mut value, labels)? {
+                return Ok(completion);
+            }
+            if let Some(bindings) = iteration_bindings {
+                frame.env = self.copy_iteration_bindings(outer.env, frame.env, bindings)?;
+            }
+            if let Some(update) = &spec.update {
+                self.expression(update, &frame)?;
+            }
+        }
+    }
+
+    fn for_of(
+        &mut self,
+        spec: &ForOfLoop,
+        outer: &Frame,
+        labels: &[&str],
+    ) -> Result<Completion, Error> {
+        let lexical = match &spec.target {
+            ForOfTarget::Declare(mode @ (Declaration::Let | Declaration::Const), name) => {
+                Some((*mode, name))
+            }
+            _ => None,
+        };
+        let mut frame = Frame {
+            env: outer.env,
+            receiver: outer.receiver.clone(),
+        };
+        if let Some((mode, name)) = lexical {
+            frame.env = self.realm.environment(outer.env, false)?;
+            self.define(frame.env, name, mode, None)?;
+        }
+        let iterable = self.expression(&spec.iterable, &frame)?;
+        let array = if !spec.enumerate {
+            if let Value::Object(id) = &iterable {
+                let index = self.realm.check_object(*id)?;
+                matches!(self.realm.objects[index].kind, ObjectKind::Array { .. }).then_some(index)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let set = if !spec.enumerate {
+            if let Value::Object(id) = &iterable {
+                let index = self.realm.check_object(*id)?;
+                matches!(self.realm.objects[index].kind, ObjectKind::Set { .. }).then_some(index)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let map = if !spec.enumerate {
+            if let Value::Object(id) = &iterable {
+                let index = self.realm.check_object(*id)?;
+                matches!(
+                    self.realm.objects[index].kind,
+                    ObjectKind::MapCollection { .. }
+                )
+                .then_some(index)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let values = if spec.enumerate {
+            if matches!(iterable, Value::Null | Value::Undefined) {
+                Vec::new()
+            } else {
+                self.own_keys(&iterable)?
+                    .into_iter()
+                    .map(Value::String)
+                    .collect()
+            }
+        } else if array.is_some() || set.is_some() || map.is_some() {
+            Vec::new()
+        } else {
+            self.spread_values(iterable)?
+        };
+        let mut index = 0usize;
+        let mut completion_value = Value::Undefined;
+        loop {
+            self.step()?;
+            let item = if let Some(array) = array {
+                let ObjectKind::Array { length } = self.realm.objects[array].kind else {
+                    unreachable!()
+                };
+                if index >= length as usize {
+                    break;
+                }
+                self.realm.objects[array]
+                    .properties
+                    .get(&index.to_string())
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+            } else if let Some(set) = set {
+                let ObjectKind::Set { values } = &self.realm.objects[set].kind else {
+                    unreachable!()
+                };
+                let Some((position, item)) = values
+                    .iter()
+                    .enumerate()
+                    .skip(index)
+                    .find_map(|(i, v)| v.clone().map(|v| (i, v)))
+                else {
+                    break;
+                };
+                index = position;
+                item
+            } else if let Some(map) = map {
+                let ObjectKind::MapCollection { entries } = &self.realm.objects[map].kind else {
+                    unreachable!()
+                };
+                let Some((position, (key, value))) = entries
+                    .iter()
+                    .enumerate()
+                    .skip(index)
+                    .find_map(|(i, entry)| entry.clone().map(|entry| (i, entry)))
+                else {
+                    break;
+                };
+                index = position;
+                self.map_pair(key, value)?
+            } else if let Some(item) = values.get(index) {
+                item.clone()
+            } else {
+                break;
+            };
+            index += 1;
+            match &spec.target {
+                ForOfTarget::Declare(mode, name) if *mode != Declaration::Var => {
+                    if self.realm.environments[frame.env].captured {
+                        frame.env = self.realm.environment(outer.env, false)?;
+                        self.define(frame.env, name, *mode, None)?;
+                    }
+                    self.initialize(frame.env, name, item)?;
+                }
+                ForOfTarget::Declare(_, name) => {
+                    let env = self.realm.environments[frame.env].variables;
+                    self.initialize(env, name, item)?;
+                }
+                ForOfTarget::Expression(target) => {
+                    let reference = self.reference(target, &frame)?;
+                    self.write(&reference, item)?;
+                }
+            }
+            if let Some(completion) =
+                self.loop_iteration(&spec.body, &frame, &mut completion_value, labels)?
+            {
+                return Ok(completion);
+            }
+        }
+        Ok(Completion::Normal(Some(completion_value)))
+    }
+
+    fn copy_iteration_bindings(
+        &mut self,
+        outer: EnvironmentId,
+        previous: EnvironmentId,
+        bindings: &Bindings,
+    ) -> Result<EnvironmentId, Error> {
+        // Reuse a scope when no closure can observe its earlier bindings.
+        if !self.realm.environments[previous].captured {
+            return Ok(previous);
+        }
+        let next = self.realm.environment(outer, false)?;
+        for (name, _) in bindings {
+            let value = self.realm.environments[previous].bindings[name]
+                .value
+                .clone();
+            self.define(next, name, Declaration::Let, value)?;
+        }
+        Ok(next)
+    }
+
+    fn loop_iteration(
+        &mut self,
+        body: &Stmt,
+        frame: &Frame,
+        value: &mut Value,
+        labels: &[&str],
+    ) -> Result<Option<Completion>, Error> {
+        Ok(match self.statement(body, frame)? {
+            Completion::Normal(Some(next)) | Completion::Continue(None, Some(next)) => {
+                *value = next;
+                None
+            }
+            Completion::Normal(None) | Completion::Continue(None, None) => None,
+            Completion::Continue(Some(label), next) if labels.contains(&label.as_str()) => {
+                if let Some(next) = next {
+                    *value = next;
+                }
+                None
+            }
+            Completion::Break(label, broken)
+                if label.as_deref().is_none_or(|label| labels.contains(&label)) =>
+            {
+                Some(Completion::Normal(broken.or_else(|| Some(value.clone()))))
+            }
+            other => Some(other),
+        })
+    }
+
+    fn expression(&mut self, expr: &Expr, frame: &Frame) -> Result<Value, Error> {
+        self.step()?;
+        self.nested(|evaluator| evaluator.expression_inner(expr, frame))
+    }
+
+    fn expression_inner(&mut self, expr: &Expr, frame: &Frame) -> Result<Value, Error> {
+        match &expr.kind {
+            ExprKind::Literal(value) => Ok(value.clone()),
+            ExprKind::Regex(source, flags) => self.new_regex(source.clone(), flags.clone()),
+            ExprKind::Template(parts, tail) => {
+                let mut output = String::new();
+                for (text, expr) in parts {
+                    let value = self.expression(expr, frame)?.to_js_string();
+                    if output
+                        .len()
+                        .saturating_add(text.len())
+                        .saturating_add(value.len())
+                        > MAX_STRING_BYTES
+                    {
+                        return Err(Error::limit("string size"));
+                    }
+                    output.push_str(text);
+                    output.push_str(&value);
+                }
+                if output.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
+                    return Err(Error::limit("string size"));
+                }
+                output.push_str(tail);
+                Ok(Value::String(output))
+            }
+            ExprKind::Variable(_) | ExprKind::Member(..) => {
+                let reference = self.reference(expr, frame)?;
+                self.read(&reference)
+            }
+            ExprKind::This => Ok(frame.receiver.clone()),
+            ExprKind::Array(items) => self.array_literal(items, frame),
+            ExprKind::Object(fields) => {
+                let object = self.realm.new_object(ObjectKind::Ordinary)?;
+                for (name, field) in fields {
+                    let value = self.expression(field, frame)?;
+                    self.set_property(&object, name, value)?;
+                }
+                Ok(object)
+            }
+            ExprKind::Function(function) => self.make_function(function, frame, true),
+            ExprKind::Unary(op, operand) => self.unary(*op, operand, frame),
+            ExprKind::Binary(op, left, right) => {
+                let left = self.expression(left, frame)?;
+                match op {
+                    Binary::And if !left.is_truthy() => return Ok(left),
+                    Binary::Or if left.is_truthy() => return Ok(left),
+                    Binary::Nullish if !matches!(left, Value::Null | Value::Undefined) => {
+                        return Ok(left)
+                    }
+                    _ => {}
+                }
+                let right = self.expression(right, frame)?;
+                if matches!(op, Binary::In) {
+                    return Ok(Value::Bool(self.has_key(&right, &left)?));
+                }
+                if matches!(op, Binary::Instanceof) {
+                    return self.instanceof(left, right);
+                }
+                binary(*op, left, right)
+            }
+            ExprKind::Assign(operator, left, right) => {
+                let reference = self.reference(left, frame)?;
+                let value = if let Some(operator) = operator {
+                    let old = self.read(&reference)?;
+                    let right = self.expression(right, frame)?;
+                    binary(*operator, old, right)?
+                } else {
+                    self.expression(right, frame)?
+                };
+                self.write(&reference, value.clone())?;
+                Ok(value)
+            }
+            ExprKind::Update(step, prefix, operand) => {
+                let reference = self.reference(operand, frame)?;
+                let before = self.read(&reference)?.number();
+                let after = before + f64::from(*step);
+                self.write(&reference, Value::Number(after))?;
+                Ok(Value::Number(if *prefix { after } else { before }))
+            }
+            ExprKind::Conditional(condition, yes, no) => {
+                let choice = if self.expression(condition, frame)?.is_truthy() {
+                    yes
+                } else {
+                    no
+                };
+                self.expression(choice, frame)
+            }
+            ExprKind::Sequence(expressions) => {
+                let mut value = Value::Undefined;
+                for expression in expressions {
+                    value = self.expression(expression, frame)?;
+                }
+                Ok(value)
+            }
+            ExprKind::Chain(inner) => Ok(self
+                .chain(inner, frame)?
+                .map_or(Value::Undefined, |(value, _)| value)),
+            ExprKind::OptionalMember(..) | ExprKind::OptionalCall(..) => {
+                unreachable!("optional expression outside chain")
+            }
+            ExprKind::New(callee, arguments) => {
+                let function = self.expression(callee, frame)?;
+                let values = arguments
+                    .iter()
+                    .map(|arg| self.expression(arg, frame))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.construct(function, &values)
+            }
+            ExprKind::Call(callee, arguments) => {
+                let (function, receiver) = if matches!(callee.kind, ExprKind::Member(..)) {
+                    let reference = self.reference(callee, frame)?;
+                    let function = self.read(&reference)?;
+                    let Reference::Property(receiver, _) = reference else {
+                        unreachable!()
+                    };
+                    (function, receiver)
+                } else {
+                    (self.expression(callee, frame)?, Value::Undefined)
+                };
+                let values = arguments
+                    .iter()
+                    .map(|argument| self.expression(argument, frame))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.invoke(function, receiver, &values)
+            }
+        }
+    }
+
+    fn chain(&mut self, expr: &Expr, frame: &Frame) -> Result<Option<(Value, Value)>, Error> {
+        match &expr.kind {
+            ExprKind::Member(base, key) | ExprKind::OptionalMember(base, key) => {
+                let Some((base, _)) = self.chain(base, frame)? else {
+                    return Ok(None);
+                };
+                if matches!(expr.kind, ExprKind::OptionalMember(..))
+                    && matches!(base, Value::Null | Value::Undefined)
+                {
+                    return Ok(None);
+                }
+                let key = self.expression(key, frame)?;
+                let value = self.get_key(&base, &key)?;
+                Ok(Some((value, base)))
+            }
+            ExprKind::Call(callee, args) | ExprKind::OptionalCall(callee, args) => {
+                let Some((function, receiver)) = self.chain(callee, frame)? else {
+                    return Ok(None);
+                };
+                if matches!(expr.kind, ExprKind::OptionalCall(..))
+                    && matches!(function, Value::Null | Value::Undefined)
+                {
+                    return Ok(None);
+                }
+                let values = args
+                    .iter()
+                    .map(|arg| self.expression(arg, frame))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some((
+                    self.invoke(function, receiver, &values)?,
+                    Value::Undefined,
+                )))
+            }
+            _ => Ok(Some((self.expression(expr, frame)?, Value::Undefined))),
+        }
+    }
+
+    fn unary(&mut self, op: Unary, operand: &Expr, frame: &Frame) -> Result<Value, Error> {
+        if matches!(op, Unary::Delete) {
+            return match &operand.kind {
+                ExprKind::Variable(_) | ExprKind::Member(..) => {
+                    let reference = self.reference(operand, frame)?;
+                    Ok(Value::Bool(match reference {
+                        Reference::Binding(..) => false,
+                        Reference::Unbound(..) => true,
+                        Reference::Property(base, key) => self.delete_key(&base, &key)?,
+                    }))
+                }
+                _ => {
+                    self.expression(operand, frame)?;
+                    Ok(Value::Bool(true))
+                }
+            };
+        }
+        let value = if let (Unary::Typeof, ExprKind::Variable(name)) = (op, &operand.kind) {
+            if self.binding_scope(frame.env, name).is_none() {
+                self.host
+                    .get_global(name)
+                    .map_err(Error::host)?
+                    .unwrap_or(Value::Undefined)
+            } else {
+                self.expression(operand, frame)?
+            }
+        } else {
+            self.expression(operand, frame)?
+        };
+        Ok(match op {
+            Unary::Not => Value::Bool(!value.is_truthy()),
+            Unary::Plus => Value::Number(value.number()),
+            Unary::Minus => Value::Number(-value.number()),
+            Unary::BitNot => Value::Number(f64::from(!(to_uint32(value.number()) as i32))),
+            Unary::Typeof => Value::String(self.type_name(&value)?.into()),
+            Unary::Void => Value::Undefined,
+            Unary::Delete => unreachable!(),
+        })
+    }
+
+    fn type_name(&self, value: &Value) -> Result<&'static str, Error> {
+        Ok(match value {
+            Value::Undefined => "undefined",
+            Value::Null | Value::HostObject(_) | Value::Float32Array(_) => "object",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Symbol(..) => "symbol",
+            Value::HostFunction(_) => "function",
+            Value::Object(id) => {
+                let object = &self.realm.objects[self.realm.check_object(*id)?];
+                if matches!(
+                    object.kind,
+                    ObjectKind::Function(_)
+                        | ObjectKind::BoundFunction { .. }
+                        | ObjectKind::Builtin(_)
+                ) {
+                    "function"
+                } else {
+                    "object"
+                }
+            }
+        })
+    }
+
+    fn reference<'expr>(
+        &mut self,
+        expr: &'expr Expr,
+        frame: &Frame,
+    ) -> Result<Reference<'expr>, Error> {
+        match &expr.kind {
+            ExprKind::Variable(name) => Ok(match self.binding_scope(frame.env, name) {
+                Some(env) => Reference::Binding(env, name),
+                None => Reference::Unbound(name),
+            }),
+            ExprKind::Member(base, key) => {
+                let base = self.expression(base, frame)?;
+                let key = self.expression(key, frame)?;
+                Ok(Reference::Property(base, key))
+            }
+            _ => Err(Error::reference("invalid assignment target")),
+        }
+    }
+
+    fn read(&mut self, reference: &Reference<'_>) -> Result<Value, Error> {
+        match reference {
+            Reference::Binding(env, name) => self.realm.environments[*env].bindings[*name]
+                .value
+                .clone()
+                .ok_or_else(|| Error::reference(format_args!("{name} used before initialization"))),
+            Reference::Unbound(name) => self
+                .host
+                .get_global(name)
+                .map_err(Error::host)?
+                .ok_or_else(|| Error::reference(format_args!("{name} is not defined")))
+                .and_then(check_size),
+            Reference::Property(base, key) => self.get_key(base, key),
+        }
+    }
+
+    fn write(&mut self, reference: &Reference<'_>, value: Value) -> Result<(), Error> {
+        match reference {
+            Reference::Binding(env, name) => {
+                let binding = &self.realm.environments[*env].bindings[*name];
+                if binding.value.is_none() {
+                    return Err(Error::reference(format_args!(
+                        "{name} used before initialization"
+                    )));
+                }
+                if binding.mode == Declaration::Const {
+                    return Err(Error::type_error(format_args!("cannot assign to {name}")));
+                }
+                self.initialize(*env, name, value)
+            }
+            Reference::Unbound(name) => {
+                Err(Error::reference(format_args!("{name} is not defined")))
+            }
+            Reference::Property(base, key) => self.set_key(base, key, value),
+        }
+    }
+
+    fn set_prototype(&mut self, target: &Value, prototype: &Value) -> Result<(), Error> {
+        let Value::Object(id) = target else {
+            return Err(Error::type_error("expected object"));
+        };
+        let index = self.realm.check_object(*id)?;
+        let proto = match prototype {
+            Value::Null => None,
+            Value::Object(id) => {
+                self.realm.check_object(*id)?;
+                Some(*id)
+            }
+            _ => return Err(Error::type_error("prototype must be an object or null")),
+        };
+        let mut cursor = proto;
+        while let Some(current) = cursor {
+            if current == *id {
+                return Err(Error::type_error("cyclic prototype"));
+            }
+            cursor = self.realm.objects[self.realm.check_object(current)?].prototype;
+        }
+        self.realm.objects[index].prototype = proto;
+        Ok(())
+    }
+
+    fn map_pair(&mut self, key: Value, value: Value) -> Result<Value, Error> {
+        let pair = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+        self.set_property(&pair, "0", key)?;
+        self.set_property(&pair, "1", value)?;
+        Ok(pair)
+    }
+
+    fn new_regex(&mut self, source: String, flags: String) -> Result<Value, Error> {
+        if flags
+            .chars()
+            .any(|c| !"gimsy".contains(c) || flags.chars().filter(|x| *x == c).count() != 1)
+        {
+            return Err(Error::syntax_detail(
+                "unsupported or invalid regular expression flags",
+            ));
+        }
+        regex_match(&source, &flags, "", 0)?;
+        let object = self.realm.new_object(ObjectKind::Regex { source, flags })?;
+        self.set_property(&object, "lastIndex", Value::Number(0.0))?;
+        Ok(object)
+    }
+
+    fn construct(&mut self, function: Value, args: &[Value]) -> Result<Value, Error> {
+        let Value::Object(id) = function else {
+            return Err(Error::type_error("value is not a constructor"));
+        };
+        let index = self.realm.check_object(id)?;
+        if let ObjectKind::BoundFunction {
+            target,
+            args: bound_args,
+            ..
+        } = &self.realm.objects[index].kind
+        {
+            let target = target.clone();
+            let mut combined = bound_args.clone();
+            if combined.len().saturating_add(args.len()) > MAX_PROPERTIES {
+                return Err(Error::limit("call arguments"));
+            }
+            combined.extend_from_slice(args);
+            return self.construct(target, &combined);
+        }
+        match &self.realm.objects[index].kind {
+            ObjectKind::Builtin(
+                Builtin::Object
+                | Builtin::Float32Array
+                | Builtin::Array
+                | Builtin::Set
+                | Builtin::RegExp
+                | Builtin::MapConstructor
+                | Builtin::WeakMap
+                | Builtin::WeakSet
+                | Builtin::Error
+                | Builtin::TypeError
+                | Builtin::ReferenceError
+                | Builtin::RangeError
+                | Builtin::SyntaxError
+                | Builtin::URIError
+                | Builtin::EvalError,
+            ) => return self.invoke(Value::Object(id), Value::Undefined, args),
+            ObjectKind::Function(closure) if !closure.function.arrow => {}
+            _ => return Err(Error::type_error("value is not a constructor")),
+        }
+        let prototype = self.get_property(&Value::Object(id), "prototype")?;
+        let instance = self.realm.new_object(ObjectKind::Ordinary)?;
+        if matches!(prototype, Value::Object(_)) {
+            self.set_prototype(&instance, &prototype)?;
+        }
+        let result = self.invoke(Value::Object(id), instance.clone(), args)?;
+        Ok(
+            if matches!(
+                result,
+                Value::Object(_) | Value::HostObject(_) | Value::Float32Array(_)
+            ) {
+                result
+            } else {
+                instance
+            },
+        )
+    }
+
+    fn instanceof(&mut self, value: Value, constructor: Value) -> Result<Value, Error> {
+        if let Value::HostFunction(id) = constructor {
+            return self
+                .host
+                .has_instance(id, &value)
+                .map_err(Error::host)?
+                .map(Value::Bool)
+                .ok_or_else(|| {
+                    Error::type_error("right operand of instanceof is not a constructor")
+                });
+        }
+        let Value::Object(id) = constructor else {
+            return Err(Error::type_error(
+                "right operand of instanceof is not callable",
+            ));
+        };
+        let index = self.realm.check_object(id)?;
+        if !matches!(
+            self.realm.objects[index].kind,
+            ObjectKind::Function(_) | ObjectKind::BoundFunction { .. } | ObjectKind::Builtin(_)
+        ) {
+            return Err(Error::type_error(
+                "right operand of instanceof is not callable",
+            ));
+        }
+        let Value::Object(mut current) = value else {
+            return Ok(Value::Bool(false));
+        };
+        let Value::Object(prototype) = self.get_property(&Value::Object(id), "prototype")? else {
+            return Err(Error::type_error("constructor prototype is not an object"));
+        };
+        loop {
+            let index = self.realm.check_object(current)?;
+            match self.realm.objects[index].prototype {
+                Some(next) if next == prototype => return Ok(Value::Bool(true)),
+                Some(next) => current = next,
+                None => return Ok(Value::Bool(false)),
+            }
+        }
+    }
+
+    fn get_key(&mut self, base: &Value, key: &Value) -> Result<Value, Error> {
+        let Value::Symbol(id, _) = key else {
+            return self.get_property(base, &key.to_js_string());
+        };
+        match base {
+            Value::Object(object) => {
+                let mut index = self.realm.check_object(*object)?;
+                if *id == 3
+                    && matches!(
+                        self.realm.objects[index].kind,
+                        ObjectKind::MapCollection { .. }
+                    )
+                {
+                    return Ok(self.realm.builtin(Builtin::MapEntries));
+                }
+                if *id == 3 && matches!(self.realm.objects[index].kind, ObjectKind::Set { .. }) {
+                    return Ok(self.realm.builtin(Builtin::SetValues));
+                }
+                loop {
+                    let object = &self.realm.objects[index];
+                    if let Some((_, value)) = object.symbols.get(id) {
+                        return Ok(value.clone());
+                    }
+                    match object.prototype {
+                        Some(proto) => index = self.realm.check_object(proto)?,
+                        None => return Ok(Value::Undefined),
+                    }
+                }
+            }
+            Value::Null | Value::Undefined => Err(Error::type_error(
+                "cannot read property of null or undefined",
+            )),
+            _ => Ok(Value::Undefined),
+        }
+    }
+    fn set_key(&mut self, base: &Value, key: &Value, value: Value) -> Result<(), Error> {
+        let Value::Symbol(symbol, _) = key else {
+            return self.set_property(base, &key.to_js_string(), value);
+        };
+        let Value::Object(id) = base else {
+            return Err(Error::type_error("cannot assign symbol property"));
+        };
+        let index = self.realm.check_object(*id)?;
+        if self.realm.objects[index].symbols.len() + self.realm.objects[index].properties.len()
+            >= MAX_PROPERTIES
+            && !self.realm.objects[index].symbols.contains_key(symbol)
+        {
+            return Err(Error::limit("object properties"));
+        }
+        self.realm.account_for("", &value)?;
+        let object = &mut self.realm.objects[index];
+        if !object.symbols.contains_key(symbol) {
+            object.symbol_order.push(*symbol);
+        }
+        object.symbols.insert(*symbol, (key.clone(), value));
+        Ok(())
+    }
+    fn delete_key(&mut self, base: &Value, key: &Value) -> Result<bool, Error> {
+        let Value::Symbol(symbol, _) = key else {
+            return self.delete_property(base, &key.to_js_string());
+        };
+        match base {
+            Value::Object(id) => {
+                let index = self.realm.check_object(*id)?;
+                let object = &mut self.realm.objects[index];
+                object.symbols.remove(symbol);
+                object.symbol_order.retain(|id| id != symbol);
+                Ok(true)
+            }
+            Value::Null | Value::Undefined => Err(Error::type_error(
+                "cannot delete property of null or undefined",
+            )),
+            _ => Ok(true),
+        }
+    }
+    fn has_key(&mut self, base: &Value, key: &Value) -> Result<bool, Error> {
+        let Value::Symbol(symbol, _) = key else {
+            return self.has_property(base, &key.to_js_string());
+        };
+        let Value::Object(id) = base else {
+            return Err(Error::type_error("right operand of in must be an object"));
+        };
+        let mut index = self.realm.check_object(*id)?;
+        loop {
+            let object = &self.realm.objects[index];
+            if object.symbols.contains_key(symbol) {
+                return Ok(true);
+            }
+            match object.prototype {
+                Some(proto) => index = self.realm.check_object(proto)?,
+                None => return Ok(false),
+            }
+        }
+    }
+    fn get_property(&mut self, base: &Value, key: &str) -> Result<Value, Error> {
+        match base {
+            Value::Float32Array(data) => {
+                let data = data.borrow();
+                Ok(match key {
+                    "length" => Value::Number(data.len() as f64),
+                    "byteLength" => Value::Number((data.len() * 4) as f64),
+                    "byteOffset" => Value::Number(0.0),
+                    _ => array_index(key)
+                        .and_then(|i| data.get(i as usize))
+                        .map_or(Value::Undefined, |v| Value::Number(*v as f64)),
+                })
+            }
+            Value::HostObject(id) => {
+                let value = self
+                    .host
+                    .get(*id, key)
+                    .map_err(Error::host)
+                    .and_then(check_size)?;
+                if value == Value::Undefined && self.host.uses_array_methods(*id) {
+                    if let Some(builtin) = Builtin::for_array(key) {
+                        return Ok(self.realm.builtin(builtin));
+                    }
+                }
+                Ok(value)
+            }
+            Value::Null | Value::Undefined => Err(Error::type_error(format_args!(
+                "cannot read {key} from {base}"
+            ))),
+            Value::String(text) => {
+                if key == "toLowerCase" {
+                    return Ok(self.realm.builtin(Builtin::StringToLowerCase));
+                }
+                if key == "toUpperCase" {
+                    return Ok(self.realm.builtin(Builtin::StringToUpperCase));
+                }
+                if key == "length" {
+                    return Ok(Value::Number(text.encode_utf16().count() as f64));
+                }
+                if key == "trim" {
+                    return Ok(self.realm.builtin(Builtin::StringTrim));
+                }
+                if key == "indexOf" {
+                    return Ok(self.realm.builtin(Builtin::StringIndexOf));
+                }
+                if key == "slice" {
+                    return Ok(self.realm.builtin(Builtin::StringSlice));
+                }
+                if key == "split" {
+                    return Ok(self.realm.builtin(Builtin::Split));
+                }
+                let unit =
+                    array_index(key).and_then(|index| text.encode_utf16().nth(index as usize));
+                Ok(unit
+                    .and_then(|unit| char::from_u32(u32::from(unit)))
+                    .map_or(Value::Undefined, |ch| Value::String(ch.to_string())))
+            }
+            Value::Number(_) if key == "toString" => {
+                Ok(self.realm.builtin(Builtin::NumberToString))
+            }
+            Value::Object(id) => {
+                let mut index = self.realm.check_object(*id)?;
+                loop {
+                    let object = &self.realm.objects[index];
+                    if let Some((getter, _)) = object.accessors.get(key) {
+                        let getter = getter.clone();
+                        return if getter == Value::Undefined {
+                            Ok(Value::Undefined)
+                        } else {
+                            self.invoke(getter, base.clone(), &[])
+                        };
+                    }
+                    if let ObjectKind::Arguments { env, mapped } = &object.kind {
+                        if let Some(name) = mapped.get(key) {
+                            return Ok(self.realm.environments[*env].bindings[name]
+                                .value
+                                .clone()
+                                .unwrap_or(Value::Undefined));
+                        }
+                    }
+                    if let Some(value) = object.properties.get(key) {
+                        return Ok(value.clone());
+                    }
+                    let special = match (&object.kind, key) {
+                        (ObjectKind::Regex { .. }, "test") => {
+                            self.realm.builtin(Builtin::RegExpTest)
+                        }
+                        (ObjectKind::Regex { source, .. }, "source") => {
+                            Value::String(if source.is_empty() {
+                                "(?:)".into()
+                            } else {
+                                source.clone()
+                            })
+                        }
+                        (ObjectKind::Regex { flags, .. }, "flags") => Value::String(
+                            "dgimsuvy"
+                                .chars()
+                                .filter(|ch| flags.contains(*ch))
+                                .collect(),
+                        ),
+                        (ObjectKind::Builtin(Builtin::Object), "getOwnPropertyNames") => {
+                            self.realm.builtin(Builtin::ObjectGetOwnPropertyNames)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "getOwnPropertyDescriptor") => {
+                            self.realm.builtin(Builtin::ObjectGetOwnPropertyDescriptor)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "defineProperty") => {
+                            self.realm.builtin(Builtin::ObjectDefineProperty)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "create") => {
+                            self.realm.builtin(Builtin::ObjectCreate)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "getPrototypeOf") => {
+                            self.realm.builtin(Builtin::ObjectGetPrototypeOf)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "setPrototypeOf") => {
+                            self.realm.builtin(Builtin::ObjectSetPrototypeOf)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "keys") => {
+                            self.realm.builtin(Builtin::ObjectKeys)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "getOwnPropertySymbols") => {
+                            self.realm.builtin(Builtin::ObjectGetOwnPropertySymbols)
+                        }
+                        (ObjectKind::Math, "floor") => self.realm.builtin(Builtin::MathFloor),
+                        (ObjectKind::Math, "clz32") => self.realm.builtin(Builtin::MathClz32),
+                        (ObjectKind::Math, "log") => self.realm.builtin(Builtin::MathLog),
+                        (ObjectKind::Math, "min") => self.realm.builtin(Builtin::MathMin),
+                        (ObjectKind::Math, "random") => self.realm.builtin(Builtin::MathRandom),
+                        (ObjectKind::Math, "LN2") => Value::Number(std::f64::consts::LN_2),
+                        (ObjectKind::Builtin(Builtin::Date), "now") => {
+                            self.realm.builtin(Builtin::DateNow)
+                        }
+                        (ObjectKind::Builtin(Builtin::Array), "isArray") => {
+                            self.realm.builtin(Builtin::ArrayIsArray)
+                        }
+                        (ObjectKind::Builtin(Builtin::Symbol), "for") => {
+                            self.realm.builtin(Builtin::SymbolFor)
+                        }
+                        (ObjectKind::Builtin(Builtin::Symbol), "keyFor") => {
+                            self.realm.builtin(Builtin::SymbolKeyFor)
+                        }
+                        (ObjectKind::Builtin(Builtin::Object), "assign") => {
+                            self.realm.builtin(Builtin::ObjectAssign)
+                        }
+                        (ObjectKind::WeakCollection { is_map: true, .. }, "get") => {
+                            self.realm.builtin(Builtin::WeakGet)
+                        }
+                        (ObjectKind::WeakCollection { is_map: true, .. }, "set") => {
+                            self.realm.builtin(Builtin::WeakSetEntry)
+                        }
+                        (ObjectKind::WeakCollection { is_map: false, .. }, "add") => {
+                            self.realm.builtin(Builtin::WeakAdd)
+                        }
+                        (ObjectKind::WeakCollection { .. }, "has") => {
+                            self.realm.builtin(Builtin::WeakHas)
+                        }
+                        (ObjectKind::WeakCollection { .. }, "delete") => {
+                            self.realm.builtin(Builtin::WeakDelete)
+                        }
+                        (ObjectKind::MapIterator { .. }, "next") => {
+                            self.realm.builtin(Builtin::MapIteratorNext)
+                        }
+                        (ObjectKind::MapCollection { entries }, "size") => {
+                            Value::Number(entries.iter().flatten().count() as f64)
+                        }
+                        (ObjectKind::MapCollection { .. }, "set") => {
+                            self.realm.builtin(Builtin::MapSet)
+                        }
+                        (ObjectKind::MapCollection { .. }, "get") => {
+                            self.realm.builtin(Builtin::MapGet)
+                        }
+                        (ObjectKind::MapCollection { .. }, "has") => {
+                            self.realm.builtin(Builtin::MapHas)
+                        }
+                        (ObjectKind::MapCollection { .. }, "delete") => {
+                            self.realm.builtin(Builtin::MapDelete)
+                        }
+                        (ObjectKind::MapCollection { .. }, "clear") => {
+                            self.realm.builtin(Builtin::MapClear)
+                        }
+                        (ObjectKind::MapCollection { .. }, "entries") => {
+                            self.realm.builtin(Builtin::MapEntries)
+                        }
+                        (ObjectKind::MapCollection { .. }, "keys") => {
+                            self.realm.builtin(Builtin::MapKeys)
+                        }
+                        (ObjectKind::MapCollection { .. }, "values") => {
+                            self.realm.builtin(Builtin::MapValues)
+                        }
+                        (ObjectKind::MapCollection { .. }, "forEach") => {
+                            self.realm.builtin(Builtin::MapForEach)
+                        }
+                        (ObjectKind::SetIterator { .. }, "next") => {
+                            self.realm.builtin(Builtin::SetIteratorNext)
+                        }
+                        (ObjectKind::Set { values }, "size") => {
+                            Value::Number(values.iter().flatten().count() as f64)
+                        }
+                        (ObjectKind::Set { .. }, "forEach") => {
+                            self.realm.builtin(Builtin::SetForEach)
+                        }
+                        (ObjectKind::Set { .. }, "add") => self.realm.builtin(Builtin::SetAdd),
+                        (ObjectKind::Set { .. }, "has") => self.realm.builtin(Builtin::SetHas),
+                        (ObjectKind::Set { .. }, "delete") => {
+                            self.realm.builtin(Builtin::SetDelete)
+                        }
+                        (ObjectKind::Set { .. }, "clear") => self.realm.builtin(Builtin::SetClear),
+                        (ObjectKind::Set { .. }, "values" | "keys") => {
+                            self.realm.builtin(Builtin::SetValues)
+                        }
+                        (ObjectKind::Array { length }, "length") => {
+                            Value::Number(f64::from(*length))
+                        }
+                        (ObjectKind::Array { .. }, _) => Builtin::for_array(key)
+                            .map_or(Value::Undefined, |builtin| self.realm.builtin(builtin)),
+                        (
+                            ObjectKind::Function(_)
+                            | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::Builtin(_),
+                            "bind",
+                        ) => self.realm.builtin(Builtin::FunctionBind),
+                        (
+                            ObjectKind::Function(_)
+                            | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::Builtin(_),
+                            "call",
+                        ) => self.realm.builtin(Builtin::FunctionCall),
+                        (ObjectKind::Function(closure), "length") => {
+                            Value::Number(closure.function.params.len() as f64)
+                        }
+                        (ObjectKind::Function(closure), "name") => {
+                            Value::String(closure.function.name.clone().unwrap_or_default())
+                        }
+                        _ => Value::Undefined,
+                    };
+                    if special != Value::Undefined {
+                        return Ok(special);
+                    }
+                    match object.prototype {
+                        Some(id) => index = self.realm.check_object(id)?,
+                        None => return Ok(Value::Undefined),
+                    }
+                }
+            }
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    fn delete_property(&mut self, base: &Value, key: &str) -> Result<bool, Error> {
+        match base {
+            Value::Null | Value::Undefined => Err(Error::type_error(
+                "cannot delete a property of null or undefined",
+            )),
+            Value::HostObject(id) => self.host.delete(*id, key).map_err(Error::host),
+            Value::Float32Array(data) => {
+                Ok(array_index(key).is_none_or(|index| (index as usize) >= data.borrow().len()))
+            }
+            Value::String(text) => Ok(key != "length"
+                && array_index(key)
+                    .is_none_or(|index| (index as usize) >= text.encode_utf16().count())),
+            Value::Object(id) => {
+                let index = self.realm.check_object(*id)?;
+                let object = &mut self.realm.objects[index];
+                if object.non_configurable.contains(key) {
+                    return Ok(false);
+                }
+                if matches!(object.kind, ObjectKind::Array { .. }) && key == "length" {
+                    return Ok(false);
+                }
+                if object.properties.remove(key).is_some() {
+                    if let ObjectKind::Arguments { mapped, .. } = &mut object.kind {
+                        mapped.remove(key);
+                    }
+                    object.property_order.retain(|name| name != key);
+                    object.non_enumerable.remove(key);
+                    object.non_writable.remove(key);
+                    object.accessors.remove(key);
+                }
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    fn has_property(&mut self, base: &Value, key: &str) -> Result<bool, Error> {
+        match base {
+            Value::HostObject(id) => self.host.has_property(*id, key).map_err(Error::host),
+            Value::Float32Array(data) => Ok(matches!(key, "length" | "byteLength" | "byteOffset")
+                || array_index(key).is_some_and(|i| (i as usize) < data.borrow().len())),
+            Value::Object(id) => {
+                let mut index = self.realm.check_object(*id)?;
+                loop {
+                    let object = &self.realm.objects[index];
+                    let found = object.properties.contains_key(key)
+                        || match &object.kind {
+                            ObjectKind::Array { .. } => {
+                                key == "length" || Builtin::for_array(key).is_some()
+                            }
+                            ObjectKind::Function(_) => matches!(key, "length" | "name"),
+                            ObjectKind::Regex { .. } => matches!(key, "source" | "flags"),
+                            ObjectKind::Builtin(Builtin::Object) => {
+                                matches!(key, "keys" | "assign")
+                            }
+                            _ => false,
+                        };
+                    if found {
+                        return Ok(true);
+                    }
+                    match object.prototype {
+                        Some(id) => index = self.realm.check_object(id)?,
+                        None => return Ok(false),
+                    }
+                }
+            }
+            _ => Err(Error::type_error("right operand of in must be an object")),
+        }
+    }
+
+    fn set_property(&mut self, base: &Value, key: &str, value: Value) -> Result<(), Error> {
+        match base {
+            Value::Float32Array(data) => {
+                if let Some(index) = array_index(key) {
+                    if let Some(slot) = data.borrow_mut().get_mut(index as usize) {
+                        *slot = value.number() as f32;
+                    }
+                }
+                Ok(())
+            }
+            Value::HostObject(id) => self.host.set(*id, key, value).map_err(Error::host),
+            Value::Object(id) => {
+                let index = self.realm.check_object(*id)?;
+                let mut current = Some(*id);
+                while let Some(proto) = current {
+                    let obj = &self.realm.objects[self.realm.check_object(proto)?];
+                    if let Some((_, setter)) = obj.accessors.get(key) {
+                        let setter = setter.clone();
+                        if setter != Value::Undefined {
+                            self.invoke(setter, base.clone(), &[value])?;
+                        }
+                        return Ok(());
+                    }
+                    if obj.non_writable.contains(key) {
+                        return Ok(());
+                    }
+                    if obj.properties.contains_key(key) {
+                        break;
+                    }
+                    current = obj.prototype;
+                }
+                let mapping = match &self.realm.objects[index].kind {
+                    ObjectKind::Arguments { env, mapped } => {
+                        mapped.get(key).map(|name| (*env, name.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((env, name)) = mapping {
+                    self.initialize(env, &name, value.clone())?;
+                }
+                let object = &mut self.realm.objects[index];
+                if key == "length" {
+                    if let ObjectKind::Array { length } = &mut object.kind {
+                        let new_length = value.number();
+                        if !(0.0..=f64::from(u32::MAX)).contains(&new_length)
+                            || new_length.fract() != 0.0
+                        {
+                            return Err(Error::range("invalid array length"));
+                        }
+                        let new_length = new_length as u32;
+                        if new_length < *length {
+                            object.properties.retain(|key, _| {
+                                array_index(key).is_none_or(|entry| entry < new_length)
+                            });
+                            object
+                                .property_order
+                                .retain(|key| object.properties.contains_key(key));
+                        }
+                        *length = new_length;
+                        return Ok(());
+                    }
+                }
+                if object.properties.len() >= MAX_PROPERTIES && !object.properties.contains_key(key)
+                {
+                    return Err(Error::limit("object properties"));
+                }
+                self.realm.account_for(key, &value)?;
+                let object = &mut self.realm.objects[index];
+                if let (ObjectKind::Array { length }, Some(index)) =
+                    (&mut object.kind, array_index(key))
+                {
+                    *length = (*length).max(index + 1);
+                }
+                if !object.properties.contains_key(key) {
+                    object.property_order.push(key.into());
+                }
+                object.properties.insert(key.into(), value);
+                Ok(())
+            }
+            _ => Err(Error::type_error(format_args!(
+                "cannot assign {key} on {base}"
+            ))),
+        }
+    }
+
+    fn make_function(
+        &mut self,
+        function: &Rc<Function>,
+        frame: &Frame,
+        expression: bool,
+    ) -> Result<Value, Error> {
+        let mut environment = frame.env;
+        if expression && function.name.is_some() {
+            environment = self.realm.environment(frame.env, false)?;
+        }
+        self.realm.capture(environment);
+        let closure = Closure {
+            function: Rc::clone(function),
+            environment,
+            bound_receiver: function.arrow.then(|| frame.receiver.clone()),
+        };
+        let value = self.realm.new_object(ObjectKind::Function(closure))?;
+        if !function.arrow {
+            let prototype = self.realm.new_object(ObjectKind::Ordinary)?;
+            self.set_property(&prototype, "constructor", value.clone())?;
+            let Value::Object(proto_id) = prototype else {
+                unreachable!()
+            };
+            self.realm.objects[proto_id.index]
+                .non_enumerable
+                .insert("constructor".into());
+            self.set_property(&value, "prototype", Value::Object(proto_id))?;
+            let Value::Object(function_id) = value else {
+                unreachable!()
+            };
+            self.realm.objects[function_id.index]
+                .non_enumerable
+                .insert("prototype".into());
+        }
+        if expression {
+            if let Some(name) = &function.name {
+                self.define(environment, name, Declaration::Const, Some(value.clone()))?;
+            }
+        }
+        Ok(value)
+    }
+
+    fn invoke(&mut self, function: Value, receiver: Value, args: &[Value]) -> Result<Value, Error> {
+        self.step()?;
+        if let Value::HostFunction(id) = function {
+            return self
+                .host
+                .call(id, receiver, args)
+                .map_err(Error::host)
+                .and_then(check_size);
+        }
+        let Value::Object(id) = function else {
+            return Err(Error::type_error("value is not callable"));
+        };
+        let index = self.realm.check_object(id)?;
+        if let ObjectKind::BoundFunction {
+            target,
+            receiver: bound_receiver,
+            args: bound_args,
+        } = &self.realm.objects[index].kind
+        {
+            let target = target.clone();
+            let bound_receiver = bound_receiver.clone();
+            let mut combined = bound_args.clone();
+            if combined.len().saturating_add(args.len()) > MAX_PROPERTIES {
+                return Err(Error::limit("call arguments"));
+            }
+            combined.extend_from_slice(args);
+            return self.invoke(target, bound_receiver, &combined);
+        }
+        let closure = match &self.realm.objects[index].kind {
+            ObjectKind::Builtin(builtin) => return self.call_builtin(*builtin, receiver, args),
+            ObjectKind::Function(closure) => closure.clone(),
+            _ => return Err(Error::type_error("value is not callable")),
+        };
+        if self.calls >= MAX_CALL_DEPTH {
+            return Err(Error::limit("call depth"));
+        }
+        self.calls += 1;
+        let result = self.call_function(closure, receiver, args);
+        self.calls -= 1;
+        result
+    }
+
+    fn call_function(
+        &mut self,
+        closure: Closure,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        let env = self.realm.environment(closure.environment, true)?;
+        for (index, name) in closure.function.params.iter().enumerate() {
+            let value = args.get(index).cloned().unwrap_or(Value::Undefined);
+            self.define(env, name, Declaration::Var, Some(value))?;
+        }
+        if !closure.function.arrow
+            && !closure
+                .function
+                .params
+                .iter()
+                .any(|name| name == "arguments")
+        {
+            let arguments = self.realm.new_object(ObjectKind::Ordinary)?;
+            for (index, value) in args.iter().enumerate() {
+                self.set_property(&arguments, &index.to_string(), value.clone())?;
+            }
+            self.set_property(&arguments, "length", Value::Number(args.len() as f64))?;
+            let Value::Object(id) = arguments else {
+                unreachable!()
+            };
+            let object_index = self.realm.check_object(id)?;
+            self.realm.objects[object_index]
+                .non_enumerable
+                .insert("length".into());
+            let strict = closure.function.body.iter().take_while(|stmt| matches!(stmt, Stmt::Expr(Expr { kind: ExprKind::Literal(Value::String(_)), .. }))).any(|stmt| matches!(stmt, Stmt::Expr(Expr { kind: ExprKind::Literal(Value::String(text)), .. }) if text == "use strict"));
+            let mut mapped = HashMap::new();
+            if !strict {
+                let mut seen = HashSet::new();
+                for (index, name) in closure.function.params.iter().enumerate().rev() {
+                    if seen.insert(name) && index < args.len() {
+                        mapped.insert(index.to_string(), name.clone());
+                    }
+                }
+            }
+            self.realm.objects[object_index].kind = ObjectKind::Arguments { env, mapped };
+            self.realm.capture(env);
+            self.define(env, "arguments", Declaration::Var, Some(Value::Object(id)))?;
+        }
+        let frame = Frame {
+            env,
+            receiver: closure.bound_receiver.unwrap_or(receiver),
+        };
+        self.prepare_scope(&closure.function.body, &frame, true)?;
+        match self.statements(&closure.function.body, &frame)? {
+            Completion::Return(value) => Ok(value),
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    fn push_array(&mut self, receiver: Value, args: &[Value]) -> Result<Value, Error> {
+        let (array, length) = self.array_receiver(&receiver)?;
+        if matches!(array, ArrayReceiver::Host(_)) {
+            return Err(Error::type_error("host arrays cannot be changed with push"));
+        }
+        let new_length = length
+            .checked_add(args.len() as u32)
+            .ok_or_else(|| Error::range("invalid array length"))?;
+        for (offset, value) in args.iter().enumerate() {
+            self.step()?;
+            self.set_property(
+                &receiver,
+                &(length + offset as u32).to_string(),
+                value.clone(),
+            )?;
+        }
+        Ok(Value::Number(f64::from(new_length)))
+    }
+
+    fn array_literal(&mut self, items: &[ArrayItem], frame: &Frame) -> Result<Value, Error> {
+        let array = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+        let mut index = 0;
+        for item in items {
+            match item {
+                ArrayItem::Hole => index += 1,
+                ArrayItem::Value(expr) => {
+                    let value = self.expression(expr, frame)?;
+                    self.set_property(&array, &index.to_string(), value)?;
+                    index += 1;
+                }
+                ArrayItem::Spread(expr) => {
+                    let iterable = self.expression(expr, frame)?;
+                    for value in self.spread_values(iterable)? {
+                        self.step()?;
+                        self.set_property(&array, &index.to_string(), value)?;
+                        index += 1;
+                    }
+                }
+            }
+        }
+        self.set_property(&array, "length", Value::Number(f64::from(index)))?;
+        Ok(array)
+    }
+
+    fn spread_values(&mut self, iterable: Value) -> Result<Vec<Value>, Error> {
+        match iterable {
+            Value::Float32Array(data) => Ok(data
+                .borrow()
+                .iter()
+                .map(|v| Value::Number(*v as f64))
+                .collect()),
+            Value::String(text) => {
+                let mut values = Vec::new();
+                for ch in text.chars() {
+                    if values.len() == MAX_PROPERTIES {
+                        return Err(Error::limit("iterable items"));
+                    }
+                    values.push(Value::String(ch.to_string()));
+                }
+                Ok(values)
+            }
+            Value::HostObject(id) => {
+                let values = self
+                    .host
+                    .iterable(id)
+                    .map_err(Error::host)?
+                    .ok_or_else(|| Error::type_error("value is not iterable"))?;
+                if values.len() > MAX_PROPERTIES {
+                    return Err(Error::limit("iterable items"));
+                }
+                Ok(values)
+            }
+            Value::Object(id) => {
+                let object = &self.realm.objects[self.realm.check_object(id)?];
+                if let ObjectKind::Set { values } = &object.kind {
+                    return Ok(values.iter().flatten().cloned().collect());
+                }
+                if let ObjectKind::MapCollection { entries } = &object.kind {
+                    let entries: Vec<_> = entries.iter().flatten().cloned().collect();
+                    return entries
+                        .into_iter()
+                        .map(|(key, value)| self.map_pair(key, value))
+                        .collect();
+                }
+                let ObjectKind::Array { length } = object.kind else {
+                    return Err(Error::type_error("value is not iterable"));
+                };
+                if length as usize > MAX_PROPERTIES {
+                    return Err(Error::limit("iterable items"));
+                }
+                Ok((0..length)
+                    .map(|index| {
+                        object
+                            .properties
+                            .get(&index.to_string())
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                    })
+                    .collect())
+            }
+            _ => Err(Error::type_error("value is not iterable")),
+        }
+    }
+
+    fn array_receiver(&mut self, value: &Value) -> Result<(ArrayReceiver, u32), Error> {
+        if let Value::Object(id) = value {
+            let index = self.realm.check_object(*id)?;
+            if let ObjectKind::Array { length } = self.realm.objects[index].kind {
+                return Ok((ArrayReceiver::Script(index), length));
+            }
+        }
+        if let Value::HostObject(id) = value {
+            if self.host.uses_array_methods(*id) {
+                let length = self.host.get(*id, "length").map_err(Error::host)?.number() as u32;
+                return Ok((ArrayReceiver::Host(*id), length));
+            }
+        }
+        Err(Error::type_error("array method requires an array receiver"))
+    }
+
+    fn call_builtin(
+        &mut self,
+        builtin: Builtin,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        match builtin {
+            Builtin::Pop => {
+                let (_, length) = self.array_receiver(&receiver)?;
+                if length == 0 {
+                    return Ok(Value::Undefined);
+                }
+                let key = (length - 1).to_string();
+                let value = self.get_property(&receiver, &key)?;
+                if !self.delete_property(&receiver, &key)? {
+                    return Err(Error::type_error("cannot delete array element"));
+                }
+                self.set_property(&receiver, "length", Value::Number(f64::from(length - 1)))?;
+                Ok(value)
+            }
+            Builtin::StringTrim => {
+                if matches!(receiver, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error("String.trim receiver"));
+                }
+                let text = receiver.to_js_string();
+                let trimmed = text.trim_matches(|c| matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'));
+                Ok(Value::String(trimmed.into()))
+            }
+            Builtin::StringIndexOf => {
+                if matches!(receiver, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error("String.indexOf receiver"));
+                }
+                let text: Vec<u16> = receiver.to_js_string().encode_utf16().collect();
+                let needle: Vec<u16> = args
+                    .first()
+                    .unwrap_or(&Value::Undefined)
+                    .to_js_string()
+                    .encode_utf16()
+                    .collect();
+                let raw = args.get(1).map_or(0.0, Value::number);
+                let start = if raw.is_nan() {
+                    0
+                } else {
+                    raw.max(0.0).min(text.len() as f64) as usize
+                };
+                let found = if needle.is_empty() {
+                    Some(start)
+                } else if needle.len() > text.len().saturating_sub(start) {
+                    None
+                } else {
+                    let mut found = None;
+                    for pos in start..=text.len() - needle.len() {
+                        let mut matched = true;
+                        for (offset, unit) in needle.iter().enumerate() {
+                            self.step()?;
+                            if text[pos + offset] != *unit {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if matched {
+                            found = Some(pos);
+                            break;
+                        }
+                    }
+                    found
+                };
+                Ok(Value::Number(found.map_or(-1.0, |index| index as f64)))
+            }
+            Builtin::Concat => {
+                let output = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+                let mut position = 0u32;
+                for value in std::iter::once(&receiver).chain(args.iter()) {
+                    let is_array = if let Value::Object(id) = value {
+                        let index = self.realm.check_object(*id)?;
+                        matches!(self.realm.objects[index].kind, ObjectKind::Array { .. })
+                    } else {
+                        false
+                    };
+                    if is_array {
+                        let (_, length) = self.array_receiver(value)?;
+                        if (position as usize).saturating_add(length as usize) > MAX_PROPERTIES {
+                            return Err(Error::limit("array elements"));
+                        }
+                        for index in 0..length {
+                            self.step()?;
+                            let key = index.to_string();
+                            if self.has_property(value, &key)? {
+                                let item = self.get_property(value, &key)?;
+                                self.set_property(&output, &position.to_string(), item)?;
+                            }
+                            position += 1;
+                        }
+                    } else {
+                        if position as usize >= MAX_PROPERTIES {
+                            return Err(Error::limit("array elements"));
+                        }
+                        self.set_property(&output, &position.to_string(), value.clone())?;
+                        position += 1;
+                    }
+                }
+                self.set_property(&output, "length", Value::Number(f64::from(position)))?;
+                Ok(output)
+            }
+            Builtin::Error
+            | Builtin::TypeError
+            | Builtin::ReferenceError
+            | Builtin::RangeError
+            | Builtin::SyntaxError
+            | Builtin::URIError
+            | Builtin::EvalError => {
+                let object = self.realm.new_object(ObjectKind::Ordinary)?;
+                let prototype = self.get_property(&self.realm.builtin(builtin), "prototype")?;
+                self.set_prototype(&object, &prototype)?;
+                if let Some(message) = args.first().filter(|v| **v != Value::Undefined) {
+                    self.set_property(&object, "message", Value::String(message.to_js_string()))?;
+                    if let Value::Object(id) = object {
+                        let i = self.realm.check_object(id)?;
+                        self.realm.objects[i]
+                            .non_enumerable
+                            .insert("message".into());
+                    }
+                }
+                Ok(object)
+            }
+            Builtin::ErrorToString => {
+                if !matches!(receiver, Value::Object(_) | Value::HostObject(_)) {
+                    return Err(Error::type_error("Error.toString requires an object"));
+                }
+                let name = self.get_property(&receiver, "name")?;
+                let message = self.get_property(&receiver, "message")?;
+                let name = if name == Value::Undefined {
+                    "Error".into()
+                } else {
+                    name.to_js_string()
+                };
+                let message = if message == Value::Undefined {
+                    String::new()
+                } else {
+                    message.to_js_string()
+                };
+                check_size(Value::String(if name.is_empty() {
+                    message
+                } else if message.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {message}")
+                }))
+            }
+            Builtin::WeakMap | Builtin::WeakSet => {
+                let is_map = builtin == Builtin::WeakMap;
+                let collection = self.realm.new_object(ObjectKind::WeakCollection {
+                    is_map,
+                    entries: Vec::new(),
+                })?;
+                if let Some(iterable) = args
+                    .first()
+                    .filter(|v| !matches!(v, Value::Null | Value::Undefined))
+                {
+                    for item in self.spread_values(iterable.clone())? {
+                        if is_map {
+                            if !matches!(item, Value::Object(_) | Value::HostObject(_)) {
+                                return Err(Error::type_error("WeakMap entry must be an object"));
+                            }
+                            let key = self.get_property(&item, "0")?;
+                            let value = self.get_property(&item, "1")?;
+                            self.call_builtin(
+                                Builtin::WeakSetEntry,
+                                collection.clone(),
+                                &[key, value],
+                            )?;
+                        } else {
+                            self.call_builtin(Builtin::WeakAdd, collection.clone(), &[item])?;
+                        }
+                    }
+                }
+                Ok(collection)
+            }
+            Builtin::WeakGet
+            | Builtin::WeakSetEntry
+            | Builtin::WeakAdd
+            | Builtin::WeakHas
+            | Builtin::WeakDelete => {
+                let Value::Object(id) = receiver else {
+                    return Err(Error::type_error("invalid weak collection receiver"));
+                };
+                let index = self.realm.check_object(id)?;
+                let ObjectKind::WeakCollection { is_map, entries } =
+                    &self.realm.objects[index].kind
+                else {
+                    return Err(Error::type_error("invalid weak collection receiver"));
+                };
+                if (builtin == Builtin::WeakGet || builtin == Builtin::WeakSetEntry) && !is_map
+                    || builtin == Builtin::WeakAdd && *is_map
+                {
+                    return Err(Error::type_error("invalid weak collection receiver"));
+                }
+                let key = args.first().cloned().unwrap_or(Value::Undefined);
+                let valid = matches!(
+                    key,
+                    Value::Object(_)
+                        | Value::HostObject(_)
+                        | Value::HostFunction(_)
+                        | Value::Float32Array(_)
+                );
+                let found = entries
+                    .iter()
+                    .position(|(stored, _)| strict_equal(stored, &key));
+                match builtin {
+                    Builtin::WeakGet => {
+                        Ok(found.map_or(Value::Undefined, |i| entries[i].1.clone()))
+                    }
+                    Builtin::WeakHas => Ok(Value::Bool(found.is_some())),
+                    Builtin::WeakDelete => {
+                        if let Some(i) = found {
+                            let ObjectKind::WeakCollection { entries, .. } =
+                                &mut self.realm.objects[index].kind
+                            else {
+                                unreachable!()
+                            };
+                            entries.remove(i);
+                        }
+                        Ok(Value::Bool(found.is_some()))
+                    }
+                    Builtin::WeakSetEntry | Builtin::WeakAdd => {
+                        if !valid {
+                            return Err(Error::type_error("weak collection key must be an object"));
+                        }
+                        let value = if builtin == Builtin::WeakSetEntry {
+                            args.get(1).cloned().unwrap_or(Value::Undefined)
+                        } else {
+                            Value::Undefined
+                        };
+                        if found.is_none() && entries.len() >= MAX_PROPERTIES {
+                            return Err(Error::limit("weak collection entries"));
+                        }
+                        self.realm.account_for("", &value)?;
+                        let ObjectKind::WeakCollection { entries, .. } =
+                            &mut self.realm.objects[index].kind
+                        else {
+                            unreachable!()
+                        };
+                        if let Some(i) = found {
+                            entries[i].1 = value;
+                        } else {
+                            entries.push((key, value));
+                        }
+                        Ok(Value::Object(id))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Builtin::MapConstructor => {
+                let map = self.realm.new_object(ObjectKind::MapCollection {
+                    entries: Vec::new(),
+                })?;
+                if let Some(iterable) = args
+                    .first()
+                    .filter(|v| !matches!(v, Value::Null | Value::Undefined))
+                {
+                    for pair in self.spread_values(iterable.clone())? {
+                        if !matches!(pair, Value::Object(_) | Value::HostObject(_)) {
+                            return Err(Error::type_error("Map entry must be an object"));
+                        }
+                        let key = self.get_property(&pair, "0")?;
+                        let value = self.get_property(&pair, "1")?;
+                        self.call_builtin(Builtin::MapSet, map.clone(), &[key, value])?;
+                    }
+                }
+                Ok(map)
+            }
+            Builtin::MapIteratorNext => {
+                let Value::Object(id) = receiver else {
+                    return Err(Error::type_error("invalid Map iterator"));
+                };
+                let index = self.realm.check_object(id)?;
+                let ObjectKind::MapIterator {
+                    map,
+                    index: position,
+                    mode,
+                } = self.realm.objects[index].kind
+                else {
+                    return Err(Error::type_error("invalid Map iterator"));
+                };
+                let map_index = self.realm.check_object(map)?;
+                let ObjectKind::MapCollection { entries } = &self.realm.objects[map_index].kind
+                else {
+                    unreachable!()
+                };
+                let next = entries
+                    .iter()
+                    .enumerate()
+                    .skip(position)
+                    .find_map(|(i, entry)| entry.clone().map(|entry| (i, entry)));
+                let done = next.is_none();
+                let value = if let Some((position, (key, value))) = next {
+                    if let ObjectKind::MapIterator { index, .. } =
+                        &mut self.realm.objects[index].kind
+                    {
+                        *index = position + 1;
+                    }
+                    match mode {
+                        1 => key,
+                        2 => value,
+                        _ => self.map_pair(key, value)?,
+                    }
+                } else {
+                    Value::Undefined
+                };
+                let result = self.realm.new_object(ObjectKind::Ordinary)?;
+                self.set_property(&result, "done", Value::Bool(done))?;
+                self.set_property(&result, "value", value)?;
+                Ok(result)
+            }
+            Builtin::MapSet
+            | Builtin::MapGet
+            | Builtin::MapHas
+            | Builtin::MapDelete
+            | Builtin::MapClear
+            | Builtin::MapEntries
+            | Builtin::MapKeys
+            | Builtin::MapValues
+            | Builtin::MapForEach => {
+                let Value::Object(id) = receiver else {
+                    return Err(Error::type_error("Map method requires Map"));
+                };
+                let index = self.realm.check_object(id)?;
+                let ObjectKind::MapCollection { entries } = &self.realm.objects[index].kind else {
+                    return Err(Error::type_error("Map method requires Map"));
+                };
+                let key = args.first().cloned().unwrap_or(Value::Undefined);
+                let found = entries.iter().position(|entry| {
+                    entry
+                        .as_ref()
+                        .is_some_and(|(k, _)| same_value_zero(k, &key))
+                });
+                match builtin {
+                    Builtin::MapGet => Ok(found
+                        .and_then(|i| entries[i].as_ref().map(|(_, v)| v.clone()))
+                        .unwrap_or(Value::Undefined)),
+                    Builtin::MapHas => Ok(Value::Bool(found.is_some())),
+                    Builtin::MapSet => {
+                        let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+                        if found.is_none() && entries.len() >= MAX_PROPERTIES {
+                            return Err(Error::limit("Map entries"));
+                        }
+                        self.realm.account_for("", &key)?;
+                        self.realm.account_for("", &value)?;
+                        let ObjectKind::MapCollection { entries } =
+                            &mut self.realm.objects[index].kind
+                        else {
+                            unreachable!()
+                        };
+                        if let Some(i) = found {
+                            entries[i].as_mut().unwrap().1 = value;
+                        } else {
+                            entries.push(Some((
+                                if matches!(key, Value::Number(n) if n == 0.0) {
+                                    Value::Number(0.0)
+                                } else {
+                                    key
+                                },
+                                value,
+                            )));
+                        }
+                        Ok(Value::Object(id))
+                    }
+                    Builtin::MapDelete => {
+                        if let Some(i) = found {
+                            let ObjectKind::MapCollection { entries } =
+                                &mut self.realm.objects[index].kind
+                            else {
+                                unreachable!()
+                            };
+                            entries[i] = None;
+                        }
+                        Ok(Value::Bool(found.is_some()))
+                    }
+                    Builtin::MapClear => {
+                        let ObjectKind::MapCollection { entries } =
+                            &mut self.realm.objects[index].kind
+                        else {
+                            unreachable!()
+                        };
+                        for entry in entries {
+                            *entry = None;
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    Builtin::MapEntries | Builtin::MapKeys | Builtin::MapValues => {
+                        self.realm.new_object(ObjectKind::MapIterator {
+                            map: id,
+                            index: 0,
+                            mode: if builtin == Builtin::MapKeys {
+                                1
+                            } else if builtin == Builtin::MapValues {
+                                2
+                            } else {
+                                0
+                            },
+                        })
+                    }
+                    Builtin::MapForEach => {
+                        let callback = args.first().cloned().unwrap_or(Value::Undefined);
+                        let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+                        let mut cursor = 0;
+                        loop {
+                            self.step()?;
+                            let ObjectKind::MapCollection { entries } =
+                                &self.realm.objects[index].kind
+                            else {
+                                unreachable!()
+                            };
+                            let Some((i, (key, value))) = entries
+                                .iter()
+                                .enumerate()
+                                .skip(cursor)
+                                .find_map(|(i, entry)| entry.clone().map(|e| (i, e)))
+                            else {
+                                break;
+                            };
+                            cursor = i + 1;
+                            self.invoke(
+                                callback.clone(),
+                                this_arg.clone(),
+                                &[value, key, Value::Object(id)],
+                            )?;
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Builtin::RegExp => {
+                let pattern = args.first().unwrap_or(&Value::Undefined);
+                let (source, old_flags) = if let Value::Object(id) = pattern {
+                    let index = self.realm.check_object(*id)?;
+                    if let ObjectKind::Regex { source, flags } = &self.realm.objects[index].kind {
+                        (source.clone(), flags.clone())
+                    } else {
+                        (pattern.to_js_string(), String::new())
+                    }
+                } else if matches!(pattern, Value::Undefined) {
+                    (String::new(), String::new())
+                } else {
+                    (pattern.to_js_string(), String::new())
+                };
+                let flags = args
+                    .get(1)
+                    .filter(|v| **v != Value::Undefined)
+                    .map_or(old_flags, Value::to_js_string);
+                self.new_regex(source, flags)
+            }
+            Builtin::RegExpTest => {
+                let Value::Object(id) = receiver else {
+                    return Err(Error::type_error("RegExp test receiver"));
+                };
+                let index = self.realm.check_object(id)?;
+                let ObjectKind::Regex { source, flags } = &self.realm.objects[index].kind else {
+                    return Err(Error::type_error("RegExp test receiver"));
+                };
+                let source = source.clone();
+                let flags = flags.clone();
+                let input = args.first().unwrap_or(&Value::Undefined).to_js_string();
+                let stateful = flags.contains('g') || flags.contains('y');
+                let start = if stateful {
+                    self.get_property(&Value::Object(id), "lastIndex")?
+                        .number()
+                        .max(0.0) as usize
+                } else {
+                    0
+                };
+                let found = regex_match(&source, &flags, &input, start)?;
+                if stateful {
+                    self.set_property(
+                        &Value::Object(id),
+                        "lastIndex",
+                        Value::Number(found.map_or(0, |(_, end)| end) as f64),
+                    )?;
+                }
+                Ok(Value::Bool(found.is_some()))
+            }
+            Builtin::SetForEach => {
+                let Value::Object(id) = receiver else {
+                    return Err(Error::type_error("Set method requires a Set receiver"));
+                };
+                let index = self.realm.check_object(id)?;
+                if !matches!(self.realm.objects[index].kind, ObjectKind::Set { .. }) {
+                    return Err(Error::type_error("Set method requires a Set receiver"));
+                }
+                let callback = args.first().cloned().unwrap_or(Value::Undefined);
+                let callable = match callback {
+                    Value::HostFunction(_) => true,
+                    Value::Object(id) => matches!(
+                        self.realm.objects[self.realm.check_object(id)?].kind,
+                        ObjectKind::Function(_)
+                            | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::Builtin(_)
+                    ),
+                    _ => false,
+                };
+                if !callable {
+                    return Err(Error::type_error("Set forEach callback is not callable"));
+                }
+                let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let mut cursor = 0;
+                loop {
+                    self.step()?;
+                    let ObjectKind::Set { values } = &self.realm.objects[index].kind else {
+                        unreachable!()
+                    };
+                    let Some((position, value)) = values
+                        .iter()
+                        .enumerate()
+                        .skip(cursor)
+                        .find_map(|(i, v)| v.clone().map(|v| (i, v)))
+                    else {
+                        break;
+                    };
+                    cursor = position + 1;
+                    self.invoke(
+                        callback.clone(),
+                        this_arg.clone(),
+                        &[value.clone(), value, Value::Object(id)],
+                    )?;
+                }
+                Ok(Value::Undefined)
+            }
+            Builtin::SetIteratorNext => {
+                let Value::Object(id) = receiver else {
+                    return Err(Error::type_error("invalid Set iterator"));
+                };
+                let index = self.realm.check_object(id)?;
+                let ObjectKind::SetIterator {
+                    set,
+                    index: position,
+                } = self.realm.objects[index].kind
+                else {
+                    return Err(Error::type_error("invalid Set iterator"));
+                };
+                let set_index = self.realm.check_object(set)?;
+                let ObjectKind::Set { values } = &self.realm.objects[set_index].kind else {
+                    unreachable!()
+                };
+                let next = values
+                    .iter()
+                    .enumerate()
+                    .skip(position)
+                    .find_map(|(i, v)| v.clone().map(|v| (i, v)));
+                let value = next.as_ref().map(|(_, v)| v.clone());
+                if value.is_some() {
+                    if let ObjectKind::SetIterator { index, .. } =
+                        &mut self.realm.objects[index].kind
+                    {
+                        *index = next.unwrap().0 + 1;
+                    }
+                }
+                let result = self.realm.new_object(ObjectKind::Ordinary)?;
+                self.set_property(&result, "done", Value::Bool(value.is_none()))?;
+                self.set_property(&result, "value", value.unwrap_or(Value::Undefined))?;
+                Ok(result)
+            }
+            Builtin::Set => {
+                let set = self
+                    .realm
+                    .new_object(ObjectKind::Set { values: Vec::new() })?;
+                if let Some(value) = args.first() {
+                    if !matches!(value, Value::Null | Value::Undefined) {
+                        for item in self.spread_values(value.clone())? {
+                            self.step()?;
+                            self.call_builtin(Builtin::SetAdd, set.clone(), &[item])?;
+                        }
+                    }
+                }
+                Ok(set)
+            }
+            Builtin::SetAdd
+            | Builtin::SetHas
+            | Builtin::SetDelete
+            | Builtin::SetClear
+            | Builtin::SetValues => {
+                let Value::Object(id) = receiver else {
+                    return Err(Error::type_error("Set method requires a Set receiver"));
+                };
+                let index = self.realm.check_object(id)?;
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                let ObjectKind::Set { values } = &self.realm.objects[index].kind else {
+                    return Err(Error::type_error("Set method requires a Set receiver"));
+                };
+                let found = values
+                    .iter()
+                    .position(|v| v.as_ref().is_some_and(|v| same_value_zero(v, &value)));
+                match builtin {
+                    Builtin::SetHas => Ok(Value::Bool(found.is_some())),
+                    Builtin::SetAdd => {
+                        if found.is_none() {
+                            if values.len() >= MAX_PROPERTIES {
+                                return Err(Error::limit("Set items"));
+                            }
+                            self.realm.account_for("", &value)?;
+                            let ObjectKind::Set { values } = &mut self.realm.objects[index].kind
+                            else {
+                                unreachable!()
+                            };
+                            values.push(Some(if matches!(value, Value::Number(n) if n == 0.0) {
+                                Value::Number(0.0)
+                            } else {
+                                value
+                            }));
+                        }
+                        Ok(Value::Object(id))
+                    }
+                    Builtin::SetDelete => {
+                        if let Some(pos) = found {
+                            let ObjectKind::Set { values } = &mut self.realm.objects[index].kind
+                            else {
+                                unreachable!()
+                            };
+                            values[pos] = None;
+                        }
+                        Ok(Value::Bool(found.is_some()))
+                    }
+                    Builtin::SetClear => {
+                        let ObjectKind::Set { values } = &mut self.realm.objects[index].kind else {
+                            unreachable!()
+                        };
+                        for value in values {
+                            *value = None;
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    Builtin::SetValues => self
+                        .realm
+                        .new_object(ObjectKind::SetIterator { set: id, index: 0 }),
+                    _ => unreachable!(),
+                }
+            }
+            Builtin::FunctionBind => {
+                let callable = match &receiver {
+                    Value::HostFunction(_) => true,
+                    Value::Object(id) => matches!(
+                        self.realm.objects[self.realm.check_object(*id)?].kind,
+                        ObjectKind::Function(_)
+                            | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::Builtin(_)
+                    ),
+                    _ => false,
+                };
+                if !callable {
+                    return Err(Error::type_error("bind receiver is not callable"));
+                }
+                let bound_receiver = args.first().cloned().unwrap_or(Value::Undefined);
+                let bound_args = args.get(1..).unwrap_or(&[]).to_vec();
+                for value in &bound_args {
+                    self.realm.account_for("", value)?;
+                }
+                self.realm.new_object(ObjectKind::BoundFunction {
+                    target: receiver,
+                    receiver: bound_receiver,
+                    args: bound_args,
+                })
+            }
+            Builtin::FunctionCall => {
+                let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
+                self.invoke(receiver, this_arg, args.get(1..).unwrap_or(&[]))
+            }
+            Builtin::ObjectHasOwnProperty => {
+                let key = args.first().unwrap_or(&Value::Undefined);
+                let found = match &receiver {
+                    Value::Null | Value::Undefined => {
+                        return Err(Error::type_error(
+                            "cannot convert null or undefined to object",
+                        ))
+                    }
+                    Value::Object(id) => {
+                        let object = &self.realm.objects[self.realm.check_object(*id)?];
+                        if let Value::Symbol(id, _) = key {
+                            object.symbols.contains_key(id)
+                        } else {
+                            let key = key.to_js_string();
+                            object.properties.contains_key(&key)
+                                || matches!(object.kind, ObjectKind::Array { .. })
+                                    && key == "length"
+                                || matches!(object.kind, ObjectKind::Function(_))
+                                    && matches!(key.as_str(), "length" | "name")
+                        }
+                    }
+                    Value::String(text) => {
+                        if matches!(key, Value::Symbol(..)) {
+                            false
+                        } else {
+                            let key = key.to_js_string();
+                            key == "length"
+                                || array_index(&key)
+                                    .is_some_and(|i| (i as usize) < text.encode_utf16().count())
+                        }
+                    }
+                    _ => false,
+                };
+                Ok(Value::Bool(found))
+            }
+            Builtin::ObjectGetOwnPropertyNames => {
+                let value = args.first().unwrap_or(&Value::Undefined);
+                let keys = self.own_property_names(value)?;
+                let result = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+                for (index, key) in keys.into_iter().enumerate() {
+                    self.set_property(&result, &index.to_string(), Value::String(key))?;
+                }
+                Ok(result)
+            }
+            Builtin::StringToUpperCase => {
+                if matches!(receiver, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error("String.toUpperCase receiver"));
+                }
+                check_size(Value::String(receiver.to_js_string().to_uppercase()))
+            }
+            Builtin::StringToLowerCase => {
+                if matches!(receiver, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error("String.toLowerCase receiver"));
+                }
+                check_size(Value::String(receiver.to_js_string().to_lowercase()))
+            }
+            Builtin::StringSlice => {
+                let Value::String(text) = receiver else {
+                    return Err(Error::type_error("String.slice receiver must be a string"));
+                };
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let len = units.len() as f64;
+                let index = |value: &Value| {
+                    let number = value.number();
+                    let n = if number.is_nan() { 0.0 } else { number.trunc() };
+                    if n < 0.0 {
+                        (len + n).max(0.0) as usize
+                    } else {
+                        n.min(len) as usize
+                    }
+                };
+                let start = args.first().map_or(0, index);
+                let end = args
+                    .get(1)
+                    .filter(|v| **v != Value::Undefined)
+                    .map_or(units.len(), index)
+                    .max(start);
+                Ok(Value::String(String::from_utf16_lossy(&units[start..end])))
+            }
+            Builtin::NumberToString => {
+                let Value::Number(number) = receiver else {
+                    return Err(Error::type_error(
+                        "Number.toString receiver must be a number",
+                    ));
+                };
+                let radix = args
+                    .first()
+                    .filter(|v| **v != Value::Undefined)
+                    .map_or(10.0, Value::number);
+                let radix = if radix.is_nan() { 0.0 } else { radix.trunc() };
+                if !(2.0..=36.0).contains(&radix) {
+                    return Err(Error::range("invalid radix"));
+                }
+                if radix == 10.0 || !number.is_finite() || number == 0.0 {
+                    return Ok(Value::String(Value::Number(number).to_js_string()));
+                }
+                Ok(Value::String(crate::radix::number_to_radix(
+                    number,
+                    radix as u32,
+                )))
+            }
+            Builtin::MathFloor | Builtin::MathClz32 | Builtin::MathLog | Builtin::MathMin => {
+                if args.iter().any(|value| matches!(value, Value::Symbol(..))) {
+                    return Err(Error::type_error("cannot convert symbol to number"));
+                }
+                let number = args.first().unwrap_or(&Value::Undefined).number();
+                let result = match builtin {
+                    Builtin::MathFloor => number.floor(),
+                    Builtin::MathClz32 => f64::from(to_uint32(number).leading_zeros()),
+                    Builtin::MathLog => number.ln(),
+                    Builtin::MathMin => {
+                        args.iter().map(Value::number).fold(f64::INFINITY, |a, b| {
+                            if a.is_nan() || b.is_nan() {
+                                f64::NAN
+                            } else if a == 0.0 && b == 0.0 {
+                                if a.is_sign_negative() || b.is_sign_negative() {
+                                    -0.0
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                a.min(b)
+                            }
+                        })
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(Value::Number(result))
+            }
+            Builtin::MathRandom => {
+                let mut bytes = [0u8; 8];
+                std::fs::File::open("/dev/urandom")
+                    .and_then(|mut file| file.read_exact(&mut bytes))
+                    .map_err(|_| Error::type_error("random source unavailable"))?;
+                Ok(Value::Number(
+                    (u64::from_ne_bytes(bytes) >> 11) as f64 / 9007199254740992.0,
+                ))
+            }
+            Builtin::Math => Err(Error::type_error("Math is not callable")),
+            Builtin::DateNow => {
+                let milliseconds = match SystemTime::now().duration_since(UNIX_EPOCH) {
+                    Ok(duration) => duration.as_millis() as f64,
+                    Err(error) => -(error.duration().as_millis() as f64),
+                };
+                Ok(Value::Number(milliseconds))
+            }
+            Builtin::Date => Err(Error::type_error("Date construction is not supported")),
+            Builtin::ObjectGetOwnPropertyDescriptor => {
+                let target = args.first().unwrap_or(&Value::Undefined);
+                let key = args.get(1).unwrap_or(&Value::Undefined);
+                let descriptor = match target {
+                    Value::Null | Value::Undefined => {
+                        return Err(Error::type_error(
+                            "cannot convert null or undefined to object",
+                        ))
+                    }
+                    Value::Object(id) => {
+                        let object = &self.realm.objects[self.realm.check_object(*id)?];
+                        if let Value::Symbol(symbol, _) = key {
+                            object
+                                .symbols
+                                .get(symbol)
+                                .map(|(_, value)| (Some(value.clone()), None, true, true, true))
+                        } else {
+                            let name = key.to_js_string();
+                            if let Some(value) = object.properties.get(&name) {
+                                let accessor = object.accessors.get(&name).cloned();
+                                Some((
+                                    if accessor.is_some() {
+                                        None
+                                    } else {
+                                        Some(value.clone())
+                                    },
+                                    accessor,
+                                    !object.non_writable.contains(&name),
+                                    !object.non_enumerable.contains(&name),
+                                    !object.non_configurable.contains(&name),
+                                ))
+                            } else if let (ObjectKind::Array { length }, "length") =
+                                (&object.kind, name.as_str())
+                            {
+                                Some((
+                                    Some(Value::Number(f64::from(*length))),
+                                    None,
+                                    true,
+                                    false,
+                                    false,
+                                ))
+                            } else if let ObjectKind::Function(closure) = &object.kind {
+                                match name.as_str() {
+                                    "length" => Some((
+                                        Some(Value::Number(closure.function.params.len() as f64)),
+                                        None,
+                                        false,
+                                        false,
+                                        true,
+                                    )),
+                                    "name" => Some((
+                                        Some(Value::String(
+                                            closure.function.name.clone().unwrap_or_default(),
+                                        )),
+                                        None,
+                                        false,
+                                        false,
+                                        true,
+                                    )),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    Value::String(text) if !matches!(key, Value::Symbol(..)) => {
+                        let name = key.to_js_string();
+                        if name == "length" {
+                            Some((
+                                Some(Value::Number(text.encode_utf16().count() as f64)),
+                                None,
+                                false,
+                                false,
+                                false,
+                            ))
+                        } else {
+                            array_index(&name)
+                                .and_then(|i| text.encode_utf16().nth(i as usize))
+                                .and_then(|unit| char::from_u32(u32::from(unit)))
+                                .map(|ch| {
+                                    (
+                                        Some(Value::String(ch.to_string())),
+                                        None,
+                                        false,
+                                        true,
+                                        false,
+                                    )
+                                })
+                        }
+                    }
+                    _ => None,
+                };
+                let Some((value, accessor, writable, enumerable, configurable)) = descriptor else {
+                    return Ok(Value::Undefined);
+                };
+                let result = self.realm.new_object(ObjectKind::Ordinary)?;
+                if let Some(value) = value {
+                    self.set_property(&result, "value", value)?;
+                    self.set_property(&result, "writable", Value::Bool(writable))?;
+                } else if let Some((getter, setter)) = accessor {
+                    self.set_property(&result, "get", getter)?;
+                    self.set_property(&result, "set", setter)?;
+                }
+                self.set_property(&result, "enumerable", Value::Bool(enumerable))?;
+                self.set_property(&result, "configurable", Value::Bool(configurable))?;
+                Ok(result)
+            }
+            Builtin::ObjectDefineProperty => {
+                let Some(Value::Object(target)) = args.first() else {
+                    return Err(Error::type_error(
+                        "Object.defineProperty target must be an object",
+                    ));
+                };
+                let key = args.get(1).unwrap_or(&Value::Undefined);
+                if matches!(key, Value::Symbol(..)) {
+                    return Err(Error::type_error(
+                        "symbol property descriptors are not supported",
+                    ));
+                }
+                let key = key.to_js_string();
+                let descriptor = args.get(2).unwrap_or(&Value::Undefined);
+                if !matches!(descriptor, Value::Object(_)) {
+                    return Err(Error::type_error("property descriptor must be an object"));
+                }
+                let has_value = self.has_property(descriptor, "value")?;
+                let has_writable = self.has_property(descriptor, "writable")?;
+                let has_get = self.has_property(descriptor, "get")?;
+                let has_set = self.has_property(descriptor, "set")?;
+                if (has_value || has_writable) && (has_get || has_set) {
+                    return Err(Error::type_error("invalid property descriptor"));
+                }
+                let enumerable = if self.has_property(descriptor, "enumerable")? {
+                    Some(self.get_property(descriptor, "enumerable")?.is_truthy())
+                } else {
+                    None
+                };
+                let configurable = if self.has_property(descriptor, "configurable")? {
+                    Some(self.get_property(descriptor, "configurable")?.is_truthy())
+                } else {
+                    None
+                };
+                let writable = if has_writable {
+                    Some(self.get_property(descriptor, "writable")?.is_truthy())
+                } else {
+                    None
+                };
+                let value = if has_value {
+                    Some(self.get_property(descriptor, "value")?)
+                } else {
+                    None
+                };
+                let getter = if has_get {
+                    Some(self.get_property(descriptor, "get")?)
+                } else {
+                    None
+                };
+                let setter = if has_set {
+                    Some(self.get_property(descriptor, "set")?)
+                } else {
+                    None
+                };
+                for function in getter.iter().chain(setter.iter()) {
+                    if *function != Value::Undefined
+                        && !matches!(function, Value::HostFunction(_) | Value::Object(_))
+                    {
+                        return Err(Error::type_error("accessor must be callable"));
+                    }
+                    if let Value::Object(id) = function {
+                        if !matches!(
+                            self.realm.objects[self.realm.check_object(*id)?].kind,
+                            ObjectKind::Function(_)
+                                | ObjectKind::BoundFunction { .. }
+                                | ObjectKind::Builtin(_)
+                        ) {
+                            return Err(Error::type_error("accessor must be callable"));
+                        }
+                    }
+                }
+                let index = self.realm.check_object(*target)?;
+                let object = &self.realm.objects[index];
+                let exists = object.properties.contains_key(&key);
+                if object.non_configurable.contains(&key) {
+                    return Err(Error::type_error(
+                        "cannot redefine non-configurable property",
+                    ));
+                }
+                if !exists && object.properties.len() >= MAX_PROPERTIES {
+                    return Err(Error::limit("object properties"));
+                }
+                if let Some(value) = &value {
+                    self.realm.account_for(&key, value)?;
+                }
+                let object = &mut self.realm.objects[index];
+                if !exists {
+                    object.property_order.push(key.clone());
+                    object.properties.insert(key.clone(), Value::Undefined);
+                }
+                if has_get || has_set {
+                    let old = object
+                        .accessors
+                        .remove(&key)
+                        .unwrap_or((Value::Undefined, Value::Undefined));
+                    object.accessors.insert(
+                        key.clone(),
+                        (getter.unwrap_or(old.0), setter.unwrap_or(old.1)),
+                    );
+                } else if has_value || has_writable {
+                    object.accessors.remove(&key);
+                    if let Some(value) = value {
+                        object.properties.insert(key.clone(), value);
+                    }
+                }
+                if !exists || enumerable.is_some() {
+                    if enumerable.unwrap_or(false) {
+                        object.non_enumerable.remove(&key);
+                    } else {
+                        object.non_enumerable.insert(key.clone());
+                    }
+                }
+                if !exists || configurable.is_some() {
+                    if configurable.unwrap_or(false) {
+                        object.non_configurable.remove(&key);
+                    } else {
+                        object.non_configurable.insert(key.clone());
+                    }
+                }
+                if !exists || writable.is_some() {
+                    if writable.unwrap_or(false) {
+                        object.non_writable.remove(&key);
+                    } else {
+                        object.non_writable.insert(key.clone());
+                    }
+                }
+                Ok(Value::Object(*target))
+            }
+            Builtin::Array => {
+                let length = if let [Value::Number(length)] = args {
+                    if !length.is_finite()
+                        || *length < 0.0
+                        || *length > f64::from(u32::MAX)
+                        || length.fract() != 0.0
+                    {
+                        return Err(Error::range("invalid array length"));
+                    }
+                    *length as u32
+                } else {
+                    args.len() as u32
+                };
+                let array = self.realm.new_object(ObjectKind::Array { length })?;
+                if !matches!(args, [Value::Number(_)]) {
+                    for (index, value) in args.iter().enumerate() {
+                        self.set_property(&array, &index.to_string(), value.clone())?;
+                    }
+                }
+                Ok(array)
+            }
+            Builtin::ArrayIsArray => {
+                let result = if let Some(Value::Object(id)) = args.first() {
+                    matches!(
+                        self.realm.objects[self.realm.check_object(*id)?].kind,
+                        ObjectKind::Array { .. }
+                    )
+                } else {
+                    false
+                };
+                Ok(Value::Bool(result))
+            }
+            Builtin::Symbol => {
+                let description = match args.first() {
+                    None | Some(Value::Undefined) => None,
+                    Some(Value::Symbol(..)) => {
+                        return Err(Error::type_error("cannot convert symbol to string"))
+                    }
+                    Some(value) => Some(value.to_js_string()),
+                };
+                Ok(Value::Symbol(
+                    NEXT_SYMBOL.fetch_add(1, AtomicOrdering::Relaxed),
+                    description,
+                ))
+            }
+            Builtin::SymbolFor => {
+                let key = args.first().unwrap_or(&Value::Undefined);
+                if matches!(key, Value::Symbol(..)) {
+                    return Err(Error::type_error("cannot convert symbol to string"));
+                }
+                let key = key.to_js_string();
+                let id = *SYMBOL_REGISTRY
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .map_err(|_| Error::type_error("symbol registry unavailable"))?
+                    .entry(key.clone())
+                    .or_insert_with(|| NEXT_SYMBOL.fetch_add(1, AtomicOrdering::Relaxed));
+                Ok(Value::Symbol(id, Some(key)))
+            }
+            Builtin::SymbolKeyFor => {
+                let Some(Value::Symbol(value, _)) = args.first() else {
+                    return Err(Error::type_error("Symbol.keyFor requires a symbol"));
+                };
+                Ok(SYMBOL_REGISTRY
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .map_err(|_| Error::type_error("symbol registry unavailable"))?
+                    .iter()
+                    .find_map(|(key, symbol)| (value == symbol).then(|| Value::String(key.clone())))
+                    .unwrap_or(Value::Undefined))
+            }
+            Builtin::ObjectGetOwnPropertySymbols => {
+                let arg = args.first().unwrap_or(&Value::Undefined);
+                if matches!(arg, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error(
+                        "cannot convert null or undefined to object",
+                    ));
+                }
+                let symbols = if let Value::Object(id) = arg {
+                    let object = &self.realm.objects[self.realm.check_object(*id)?];
+                    object
+                        .symbol_order
+                        .iter()
+                        .filter_map(|key| object.symbols.get(key).map(|(symbol, _)| symbol.clone()))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let result = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+                for (index, symbol) in symbols.into_iter().enumerate() {
+                    self.set_property(&result, &index.to_string(), symbol)?;
+                }
+                Ok(result)
+            }
+            Builtin::Float32Array => {
+                let values = match args.first() {
+                    None | Some(Value::Undefined) => Vec::new(),
+                    Some(Value::Number(length)) => {
+                        if !length.is_finite() || *length < 0.0 || *length > MAX_PROPERTIES as f64 {
+                            return Err(Error::range("invalid typed array length"));
+                        }
+                        vec![0.0; *length as usize]
+                    }
+                    Some(value) => self
+                        .spread_values(value.clone())?
+                        .iter()
+                        .map(|v| v.number() as f32)
+                        .collect(),
+                };
+                let bytes = values.len() * std::mem::size_of::<f32>();
+                if self.realm.stored_bytes.saturating_add(bytes) > MAX_STORAGE_BYTES {
+                    return Err(Error::limit("stored values"));
+                }
+                self.realm.stored_bytes += bytes;
+                Ok(Value::Float32Array(Rc::new(RefCell::new(values))))
+            }
+            Builtin::Object => match args.first() {
+                None | Some(Value::Null | Value::Undefined) => {
+                    self.realm.new_object(ObjectKind::Ordinary)
+                }
+                Some(value @ Value::Object(_)) => Ok(value.clone()),
+                _ => Err(Error::type_error(
+                    "primitive Object wrappers are not supported",
+                )),
+            },
+            Builtin::ObjectCreate => {
+                let prototype = args.first().cloned().unwrap_or(Value::Undefined);
+                let result = self.realm.new_object(ObjectKind::Ordinary)?;
+                self.set_prototype(&result, &prototype)?;
+                Ok(result)
+            }
+            Builtin::ObjectGetPrototypeOf => {
+                let Some(Value::Object(id)) = args.first() else {
+                    return Err(Error::type_error("expected object"));
+                };
+                let index = self.realm.check_object(*id)?;
+                Ok(self.realm.objects[index]
+                    .prototype
+                    .map_or(Value::Null, Value::Object))
+            }
+            Builtin::ObjectSetPrototypeOf => {
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                self.set_prototype(&target, args.get(1).unwrap_or(&Value::Undefined))?;
+                Ok(target)
+            }
+            Builtin::ObjectKeys => {
+                let value = args.first().unwrap_or(&Value::Undefined);
+                let keys = self.own_keys(value)?;
+                let result = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+                for (index, key) in keys.into_iter().enumerate() {
+                    self.set_property(&result, &index.to_string(), Value::String(key))?;
+                }
+                Ok(result)
+            }
+            Builtin::ObjectAssign => {
+                let target = args.first().cloned().unwrap_or(Value::Undefined);
+                if !matches!(target, Value::Object(_) | Value::HostObject(_)) {
+                    return Err(Error::type_error("Object.assign target must be an object"));
+                }
+                for source in args.iter().skip(1) {
+                    if matches!(source, Value::Null | Value::Undefined) {
+                        continue;
+                    }
+                    for key in self.own_keys(source)? {
+                        let value = self.get_property(source, &key)?;
+                        self.set_property(&target, &key, value)?;
+                    }
+                    if let Value::Object(id) = source {
+                        let object = &self.realm.objects[self.realm.check_object(*id)?];
+                        let symbols = object
+                            .symbol_order
+                            .iter()
+                            .filter_map(|id| object.symbols.get(id).cloned())
+                            .collect::<Vec<_>>();
+                        for (key, value) in symbols {
+                            self.set_key(&target, &key, value)?;
+                        }
+                    }
+                }
+                Ok(target)
+            }
+            Builtin::Push => self.push_array(receiver, args),
+            Builtin::Split => self.split_string(receiver, args),
+            Builtin::Reduce => self.reduce_array(receiver, args),
+            Builtin::Includes => self.includes_array(receiver, args),
+            _ => self.array_callback(builtin, receiver, args),
+        }
+    }
+
+    fn own_property_names(&self, value: &Value) -> Result<Vec<String>, Error> {
+        match value {
+            Value::Object(id) => {
+                let object = &self.realm.objects[self.realm.check_object(*id)?];
+                let mut indices: Vec<_> = object
+                    .property_order
+                    .iter()
+                    .filter_map(|key| array_index(key).map(|index| (index, key.clone())))
+                    .collect();
+                indices.sort_by_key(|(index, _)| *index);
+                let mut keys: Vec<_> = indices.into_iter().map(|(_, key)| key).collect();
+                if matches!(object.kind, ObjectKind::Array { .. }) {
+                    keys.push("length".into());
+                }
+                keys.extend(
+                    object
+                        .property_order
+                        .iter()
+                        .filter(|key| array_index(key).is_none())
+                        .cloned(),
+                );
+                Ok(keys)
+            }
+            Value::String(text) => {
+                let mut keys = (0..text.encode_utf16().count())
+                    .map(|index| index.to_string())
+                    .collect::<Vec<_>>();
+                keys.push("length".into());
+                Ok(keys)
+            }
+            _ => self.own_keys(value),
+        }
+    }
+
+    fn own_keys(&self, value: &Value) -> Result<Vec<String>, Error> {
+        match value {
+            Value::Object(id) => {
+                let object = &self.realm.objects[self.realm.check_object(*id)?];
+                let mut indices: Vec<_> = object
+                    .property_order
+                    .iter()
+                    .filter(|key| !object.non_enumerable.contains(*key))
+                    .filter_map(|key| array_index(key).map(|index| (index, key.clone())))
+                    .collect();
+                indices.sort_by_key(|(index, _)| *index);
+                let mut keys: Vec<_> = indices.into_iter().map(|(_, key)| key).collect();
+                keys.extend(
+                    object
+                        .property_order
+                        .iter()
+                        .filter(|key| {
+                            array_index(key).is_none() && !object.non_enumerable.contains(*key)
+                        })
+                        .cloned(),
+                );
+                Ok(keys)
+            }
+            Value::Null | Value::Undefined => Err(Error::type_error(
+                "cannot convert null or undefined to object",
+            )),
+            Value::Bool(_) | Value::Number(_) | Value::Symbol(..) => Ok(Vec::new()),
+            Value::String(text) => Ok((0..text.encode_utf16().count())
+                .map(|index| index.to_string())
+                .collect()),
+            Value::Float32Array(data) => Ok((0..data.borrow().len())
+                .map(|index| index.to_string())
+                .collect()),
+            _ => Err(Error::type_error("cannot enumerate host object")),
+        }
+    }
+
+    fn array_callback(
+        &mut self,
+        method: Builtin,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
+        let (array, length) = self.array_receiver(&receiver)?;
+        let callback = args.first().cloned().unwrap_or(Value::Undefined);
+        if self.type_name(&callback)? != "function" {
+            return Err(Error::type_error("array callback is not callable"));
+        }
+        let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+        let output = match method {
+            Builtin::Map => self.realm.new_object(ObjectKind::Array { length })?,
+            Builtin::Some => Value::Bool(false),
+            Builtin::Every => Value::Bool(true),
+            Builtin::Filter => self.realm.new_object(ObjectKind::Array { length: 0 })?,
+            _ => Value::Undefined,
+        };
+        let mut output_index = 0;
+        for index in 0..length {
+            self.step()?;
+            let key = index.to_string();
+            let value = match array {
+                ArrayReceiver::Script(array) => {
+                    self.realm.objects[array].properties.get(&key).cloned()
+                }
+                ArrayReceiver::Host(id) => Some(
+                    self.host
+                        .get(id, &key)
+                        .map_err(Error::host)
+                        .and_then(check_size)?,
+                ),
+            };
+            if value.is_none() && method != Builtin::Find {
+                continue;
+            }
+            let value = value.unwrap_or(Value::Undefined);
+            let mapped = self.invoke(
+                callback.clone(),
+                this_arg.clone(),
+                &[
+                    value.clone(),
+                    Value::Number(f64::from(index)),
+                    receiver.clone(),
+                ],
+            )?;
+            match method {
+                Builtin::Some if mapped.is_truthy() => return Ok(Value::Bool(true)),
+                Builtin::Every if !mapped.is_truthy() => return Ok(Value::Bool(false)),
+                Builtin::Filter if mapped.is_truthy() => {
+                    self.set_property(&output, &output_index.to_string(), value)?;
+                    output_index += 1;
+                }
+                Builtin::Find if mapped.is_truthy() => return Ok(value),
+                Builtin::Map => self.set_property(&output, &key, mapped)?,
+                _ => {}
+            }
+        }
+        Ok(output)
+    }
+
+    fn array_element(&mut self, array: ArrayReceiver, index: u32) -> Result<Option<Value>, Error> {
+        let key = index.to_string();
+        match array {
+            ArrayReceiver::Script(id) => Ok(self.realm.objects[id].properties.get(&key).cloned()),
+            ArrayReceiver::Host(id) => self
+                .host
+                .get(id, &key)
+                .map(Some)
+                .map_err(Error::host)
+                .and_then(|value| value.map_or(Ok(None), |value| check_size(value).map(Some))),
+        }
+    }
+
+    fn reduce_array(&mut self, receiver: Value, args: &[Value]) -> Result<Value, Error> {
+        let (array, length) = self.array_receiver(&receiver)?;
+        let callback = args.first().cloned().unwrap_or(Value::Undefined);
+        if self.type_name(&callback)? != "function" {
+            return Err(Error::type_error("array callback is not callable"));
+        }
+        let mut accumulator = args.get(1).cloned();
+        for index in 0..length {
+            self.step()?;
+            let Some(value) = self.array_element(array, index)? else {
+                continue;
+            };
+            accumulator = Some(if let Some(previous) = accumulator {
+                self.invoke(
+                    callback.clone(),
+                    Value::Undefined,
+                    &[
+                        previous,
+                        value,
+                        Value::Number(f64::from(index)),
+                        receiver.clone(),
+                    ],
+                )?
+            } else {
+                value
+            });
+        }
+        accumulator.ok_or_else(|| Error::type_error("reduce of empty array with no initial value"))
+    }
+
+    fn includes_array(&mut self, receiver: Value, args: &[Value]) -> Result<Value, Error> {
+        let (array, length) = self.array_receiver(&receiver)?;
+        let search = args.first().cloned().unwrap_or(Value::Undefined);
+        let from = args.get(1).map_or(0.0, Value::number);
+        let from = if from.is_nan() { 0.0 } else { from.trunc() };
+        let start = if from < 0.0 {
+            (f64::from(length) + from).max(0.0)
+        } else {
+            from
+        };
+        for index in (start.min(f64::from(length)) as u32)..length {
+            self.step()?;
+            let value = self
+                .array_element(array, index)?
+                .unwrap_or(Value::Undefined);
+            if value == search
+                || matches!((&value, &search), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
+            {
+                return Ok(Value::Bool(true));
+            }
+        }
+        Ok(Value::Bool(false))
+    }
+
+    fn split_string(&mut self, receiver: Value, args: &[Value]) -> Result<Value, Error> {
+        let Value::String(text) = receiver else {
+            return Err(Error::type_error("split requires a string receiver"));
+        };
+        let limit = args
+            .get(1)
+            .filter(|value| **value != Value::Undefined)
+            .map_or(u32::MAX as usize, |value| {
+                to_uint32(value.number()) as usize
+            });
+        let result = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+        if limit == 0 {
+            return Ok(result);
+        }
+        let separator = args.first().filter(|value| **value != Value::Undefined);
+        let Some(separator) = separator else {
+            self.set_property(&result, "0", Value::String(text))?;
+            return Ok(result);
+        };
+        let separator = separator.to_js_string();
+        if separator.is_empty() {
+            for (index, ch) in text.chars().take(limit).enumerate() {
+                self.step()?;
+                if ch.len_utf16() != 1 {
+                    return Err(Error::type_error(
+                        "split into unpaired UTF-16 surrogates is unsupported",
+                    ));
+                }
+                self.set_property(&result, &index.to_string(), Value::String(ch.to_string()))?;
+            }
+        } else {
+            for (index, piece) in text.split(&separator).take(limit).enumerate() {
+                self.step()?;
+                self.set_property(&result, &index.to_string(), Value::String(piece.into()))?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn to_uint32(number: f64) -> u32 {
+    number.trunc().rem_euclid(f64::from(u32::MAX) + 1.0) as u32
+}
+
+fn has_block_binding(statement: &Stmt) -> bool {
+    matches!(
+        statement,
+        Stmt::Declare(Declaration::Const | Declaration::Let, _)
+            | Stmt::Destructure(Declaration::Const | Declaration::Let, _, _)
+            | Stmt::Function(_)
+    )
+}
+
+fn redeclaration(name: &str) -> Error {
+    Error::syntax_detail(format_args!("identifier {name} has already been declared"))
+}
+
+fn array_index(key: &str) -> Option<u32> {
+    if key.is_empty()
+        || !key.bytes().all(|ch| ch.is_ascii_digit())
+        || (key.len() > 1 && key.starts_with('0'))
+    {
+        return None;
+    }
+    key.parse().ok().filter(|index| *index != u32::MAX)
+}
+
+fn check_size(value: Value) -> Result<Value, Error> {
+    if matches!(&value, Value::String(text) if text.len() > MAX_STRING_BYTES) {
+        Err(Error::limit("string size"))
+    } else {
+        Ok(value)
+    }
+}
+
+fn same_value_zero(left: &Value, right: &Value) -> bool {
+    matches!((left, right), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
+        || strict_equal(left, right)
+}
+
+fn strict_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Float32Array(a), Value::Float32Array(b)) => Rc::ptr_eq(a, b),
+        _ => left == right,
+    }
+}
+
+fn binary(op: Binary, left: Value, right: Value) -> Result<Value, Error> {
+    Ok(match op {
+        Binary::Add if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) => {
+            let mut text = left.to_js_string();
+            let tail = right.to_js_string();
+            if text.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
+                return Err(Error::limit("string size"));
+            }
+            text.push_str(&tail);
+            Value::String(text)
+        }
+        Binary::Add => Value::Number(left.number() + right.number()),
+        Binary::Subtract => Value::Number(left.number() - right.number()),
+        Binary::Multiply => Value::Number(left.number() * right.number()),
+        Binary::Divide => Value::Number(left.number() / right.number()),
+        Binary::Remainder => Value::Number(left.number() % right.number()),
+        Binary::BitAnd => Value::Number(f64::from(
+            (to_uint32(left.number()) & to_uint32(right.number())) as i32,
+        )),
+        Binary::BitOr => Value::Number(f64::from(
+            (to_uint32(left.number()) | to_uint32(right.number())) as i32,
+        )),
+        Binary::BitXor => Value::Number(f64::from(
+            (to_uint32(left.number()) ^ to_uint32(right.number())) as i32,
+        )),
+        Binary::LeftShift => Value::Number(f64::from(
+            (to_uint32(left.number()) as i32).wrapping_shl(to_uint32(right.number()) & 31),
+        )),
+        Binary::RightShift => Value::Number(f64::from(
+            (to_uint32(left.number()) as i32) >> (to_uint32(right.number()) & 31),
+        )),
+        Binary::UnsignedRightShift => Value::Number(f64::from(
+            to_uint32(left.number()) >> (to_uint32(right.number()) & 31),
+        )),
+        Binary::StrictEqual => Value::Bool(strict_equal(&left, &right)),
+        Binary::StrictNotEqual => Value::Bool(!strict_equal(&left, &right)),
+        Binary::Equal => Value::Bool(loose_equal(&left, &right)),
+        Binary::NotEqual => Value::Bool(!loose_equal(&left, &right)),
+        Binary::Less => Value::Bool(compare(&left, &right) == Some(Ordering::Less)),
+        Binary::LessEqual => Value::Bool(matches!(
+            compare(&left, &right),
+            Some(Ordering::Less | Ordering::Equal)
+        )),
+        Binary::Greater => Value::Bool(compare(&left, &right) == Some(Ordering::Greater)),
+        Binary::GreaterEqual => Value::Bool(matches!(
+            compare(&left, &right),
+            Some(Ordering::Greater | Ordering::Equal)
+        )),
+        Binary::And | Binary::Or | Binary::Nullish => right,
+        Binary::In | Binary::Instanceof => unreachable!(),
+    })
+}
+
+fn loose_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Undefined, Value::Null) | (Value::Null, Value::Undefined) => true,
+        (Value::Number(_), Value::String(_) | Value::Bool(_))
+        | (Value::String(_) | Value::Bool(_), Value::Number(_))
+        | (Value::String(_), Value::Bool(_))
+        | (Value::Bool(_), Value::String(_)) => left.number() == right.number(),
+        _ => strict_equal(left, right),
+    }
+}
+
+fn compare(left: &Value, right: &Value) -> Option<Ordering> {
+    if let (Value::String(left), Value::String(right)) = (left, right) {
+        return Some(left.encode_utf16().cmp(right.encode_utf16()));
+    }
+    left.number().partial_cmp(&right.number())
+}
