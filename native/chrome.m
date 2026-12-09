@@ -512,6 +512,138 @@ static GustToolButton *MakeToolButton(NSString *symbol, NSString *label, NSStrin
 }
 @end
 
+#pragma mark - Page form field overlay
+
+static const CGFloat kPageFieldInset = 8;
+
+static NSRect PageFieldRect(NSTextFieldCell *cell, NSRect rect) {
+    rect = NSInsetRect(rect, kPageFieldInset, 0);
+    CGFloat height = MIN(rect.size.height, ceil([cell cellSizeForBounds:rect].height));
+    return NSMakeRect(rect.origin.x, rect.origin.y + floor((rect.size.height - height) / 2),
+                      rect.size.width, height);
+}
+static void StylePageFieldEditor(NSText *text) {
+    if (![text isKindOfClass:NSTextView.class]) return;
+    NSTextView *view = (NSTextView *)text;
+    view.insertionPointColor = NSColor.controlAccentColor;
+    view.selectedTextAttributes = @{
+        NSBackgroundColorAttributeName: [NSColor.controlAccentColor colorWithAlphaComponent:0.28],
+        NSForegroundColorAttributeName: NSColor.blackColor,
+    };
+    view.drawsBackground = NO;
+}
+
+@interface GustPageFieldCell : NSTextFieldCell
+@end
+@implementation GustPageFieldCell
+- (void)editWithFrame:(NSRect)rect inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate event:(NSEvent *)event {
+    [super editWithFrame:PageFieldRect(self, rect) inView:view editor:editor delegate:delegate event:event];
+}
+- (void)selectWithFrame:(NSRect)rect inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate
+                  start:(NSInteger)start length:(NSInteger)length {
+    [super selectWithFrame:PageFieldRect(self, rect) inView:view editor:editor delegate:delegate start:start length:length];
+}
+- (NSRect)drawingRectForBounds:(NSRect)rect { return PageFieldRect(self, [super drawingRectForBounds:rect]); }
+- (NSRect)titleRectForBounds:(NSRect)rect { return PageFieldRect(self, [super titleRectForBounds:rect]); }
+- (NSText *)setUpFieldEditorAttributes:(NSText *)text {
+    text = [super setUpFieldEditorAttributes:text];
+    StylePageFieldEditor(text);
+    return text;
+}
+@end
+
+@interface GustPageSecureFieldCell : NSSecureTextFieldCell
+@end
+@implementation GustPageSecureFieldCell
+- (void)editWithFrame:(NSRect)rect inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate event:(NSEvent *)event {
+    [super editWithFrame:PageFieldRect(self, rect) inView:view editor:editor delegate:delegate event:event];
+}
+- (void)selectWithFrame:(NSRect)rect inView:(NSView *)view editor:(NSText *)editor delegate:(id)delegate
+                  start:(NSInteger)start length:(NSInteger)length {
+    [super selectWithFrame:PageFieldRect(self, rect) inView:view editor:editor delegate:delegate start:start length:length];
+}
+- (NSRect)drawingRectForBounds:(NSRect)rect { return PageFieldRect(self, [super drawingRectForBounds:rect]); }
+- (NSRect)titleRectForBounds:(NSRect)rect { return PageFieldRect(self, [super titleRectForBounds:rect]); }
+- (NSText *)setUpFieldEditorAttributes:(NSText *)text {
+    text = [super setUpFieldEditorAttributes:text];
+    StylePageFieldEditor(text);
+    return text;
+}
+@end
+
+// Focus ring layer shared by both page field classes.
+static CALayer *AttachPageFieldRing(NSView *field) {
+    field.wantsLayer = YES;
+    CALayer *ring = [CALayer layer];
+    ring.borderWidth = 2;
+    ring.cornerRadius = 4;
+    ring.opacity = 0;
+    ring.frame = field.bounds;
+    [field.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        ring.borderColor = NSColor.controlAccentColor.CGColor;
+    }];
+    [field.layer addSublayer:ring];
+    return ring;
+}
+static void FadeInPageFieldRing(CALayer *ring) {
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0;
+    fade.toValue = @1;
+    fade.duration = Dur(0.16);
+    fade.timingFunction = EaseOut();
+    ring.opacity = 1;
+    [ring addAnimation:fade forKey:@"fade"];
+}
+static void ResizePageFieldRing(CALayer *ring, NSView *field) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    ring.frame = field.bounds;
+    [CATransaction commit];
+}
+
+@interface GustPageTextField : NSTextField
+@end
+@implementation GustPageTextField {
+    CALayer *_ring;
+}
++ (Class)cellClass { return GustPageFieldCell.class; }
+- (void)setFrame:(NSRect)frame { [super setFrame:frame]; if (_ring) ResizePageFieldRing(_ring, self); }
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window && !_ring) { _ring = AttachPageFieldRing(self); FadeInPageFieldRing(_ring); }
+}
+@end
+
+@interface GustPageSecureTextField : NSSecureTextField
+@end
+@implementation GustPageSecureTextField {
+    CALayer *_ring;
+}
++ (Class)cellClass { return GustPageSecureFieldCell.class; }
+- (void)setFrame:(NSRect)frame { [super setFrame:frame]; if (_ring) ResizePageFieldRing(_ring, self); }
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window && !_ring) { _ring = AttachPageFieldRing(self); FadeInPageFieldRing(_ring); }
+}
+@end
+
+NSTextField *GustMakePageFieldEditor(BOOL password) {
+    NSTextField *field = password ? [[GustPageSecureTextField alloc] initWithFrame:NSZeroRect]
+                                  : [[GustPageTextField alloc] initWithFrame:NSZeroRect];
+    field.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    field.bordered = NO;
+    field.bezeled = NO;
+    field.drawsBackground = NO;
+    field.focusRingType = NSFocusRingTypeNone;
+    field.font = [NSFont systemFontOfSize:16];
+    field.textColor = NSColor.blackColor;
+    field.lineBreakMode = NSLineBreakByClipping;
+    field.cell.usesSingleLineMode = YES;
+    field.cell.scrollable = YES;
+    field.placeholderAttributedString = nil;
+    return field;
+}
+
 #pragma mark - Pill field
 
 @implementation GustPillField {

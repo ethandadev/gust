@@ -1590,11 +1590,8 @@ static NSRect inlineVideoRect(NSArray *entry) {
 
 - (void)editFormNode:(NSNumber *)node value:(NSString *)value password:(BOOL)password {
     if (self.window.firstResponder != self.canvas) return;
-    NSTextField *editor = password ? [[NSSecureTextField alloc] initWithFrame:NSZeroRect]
-                                   : [[NSTextField alloc] initWithFrame:NSZeroRect];
+    NSTextField *editor = GustMakePageFieldEditor(password);
     editor.delegate = self;
-    editor.font = [NSFont systemFontOfSize:13];
-    editor.cell.usesSingleLineMode = YES;
     editor.stringValue = value;
     self.formEditor = editor;
     self.formNode = node;

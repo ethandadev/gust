@@ -55,6 +55,13 @@ typedef NS_ENUM(NSInteger, GustTabAction) {
 @property(nonatomic, copy) NSString *placeholder;
 @end
 
+// The overlay editor shown on top of a web page's text or password input. It
+// is transparent and borderless, with 16px system text and 8px side padding to
+// line up with the page-painted control, accent caret and selection, and an
+// accent focus ring that fades in. Always rendered in the light appearance
+// because page controls are painted white. Size it to the control's rect.
+NSTextField *GustMakePageFieldEditor(BOOL password);
+
 #pragma mark - Downloads
 
 typedef NS_ENUM(NSInteger, GustDownloadState) {
