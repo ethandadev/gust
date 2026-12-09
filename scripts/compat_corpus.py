@@ -564,6 +564,10 @@ def render_markdown(meta, summary, records):
         lines += ["", "## Not fetched", ""]
         for r in unreachable:
             lines.append(f"- `{r['url']}`: {md_cell(r['fetch'].get('error', r['fetch']['status']), 120)}")
+    robots = [r for r in records if r["verdict"] == "robots"]
+    if robots:
+        lines += ["", "## Skipped (robots.txt disallows the URL)", ""]
+        lines += [f"- `{r['url']}`" for r in robots]
     erroring = sorted((r for r in records if r.get("render", {}).get("js_error_count")),
                       key=lambda r: -r["render"]["js_error_count"])
     if erroring:
