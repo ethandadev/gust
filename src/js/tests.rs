@@ -1820,3 +1820,133 @@ out.join('|')
         Value::String("1000|255|2|15|10.55|10000000000|0.55|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|15|19|8.5|use strict|9|90|SyntaxError|0.51".into())
     );
 }
+
+/// Runs `source` and returns whether it finished (value or error) without panicking.
+fn survives(source: &str) -> bool {
+    std::panic::catch_unwind(|| {
+        let _ = Realm::new().eval(source, &mut ());
+    })
+    .is_ok()
+}
+
+#[test]
+fn hostile_inputs_fail_cleanly_within_bounded_time() {
+    let started = std::time::Instant::now();
+    let deep_parens = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
+    let deep_array = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    let deep_blocks = format!("{}{}", "{".repeat(100_000), "}".repeat(100_000));
+    let deep_json = format!(
+        "JSON.parse('{}1{}')",
+        "[".repeat(200_000),
+        "]".repeat(200_000)
+    );
+    let many_alternations = format!("new RegExp('{}x', 'g').test('y'.repeat(10000))", "(a|".repeat(5_000) + &")".repeat(5_000));
+    let cases: Vec<String> = vec![
+        deep_parens,
+        deep_array,
+        deep_blocks,
+        deep_json,
+        many_alternations,
+        "var s = 'x'; for (var i = 0; i < 40; i++) s += s; s.length".into(),
+        "new Array(4294967295).join('x')".into(),
+        "'a'.repeat(2**31)".into(),
+        "'a'.padStart(2**30, 'bc')".into(),
+        "var a = []; a[4294967294] = 1; a.length".into(),
+        "var a = []; a.length = 4294967295; a.push(1)".into(),
+        "[].concat.apply([], new Array(100000).fill([1,2,3,4,5,6,7,8,9,10]))".into(),
+        "(function f() { return f(); })()".into(),
+        "(function* g() { yield* g(); })().next()".into(),
+        "async function f() { await f(); } f()".into(),
+        "var o = {}; o.o = o; JSON.stringify(o)".into(),
+        "var o = {}; for (var i = 0; i < 100000; i++) o['k' + i] = i; Object.keys(o).length".into(),
+        "/(a*)*b/.test('a'.repeat(100))".into(),
+        "/(?:a+)+$/.test('a'.repeat(60) + '!')".into(),
+        "'x'.replace(/x/g, '$'.repeat(100000))".into(),
+        "'abc'.split(/(?:)/u, 4294967295).length".into(),
+        "new Date(8.64e15 + 1).getTime()".into(),
+        "new Date(NaN).toISOString()".into(),
+        "String.fromCodePoint(1114112)".into(),
+        "new RegExp('[', 'u')".into(),
+        "new RegExp('(?<a>x)(?<a>y)')".into(),
+        "'\\u{110000}'".into(),
+        "var \\u{110000} = 1".into(),
+        "`${`${`${`".into(),
+        "class A extends A {}".into(),
+        "class A { static { return } }".into(),
+        "function f(a = b, b) {} f()".into(),
+        "for (const x of (function* () { while (true) yield 1; })()) ;".into(),
+        "Array.from({ length: 2 ** 32 })".into(),
+        "Array.prototype.fill.call({ length: 2 ** 53 - 1 }, 0)".into(),
+        "label: label: ;".into(),
+        "0b2 + 0xg + 1__0 + 08n".into(),
+        "'\\u00'".into(),
+        "/(?<=a)+/.test('a')".into(),
+        "/\\p{Lu}/u.test('A') + /\\p{Nope}/u".into(),
+    ];
+    for case in &cases {
+        let shown: String = case.chars().take(60).collect();
+        assert!(survives(case), "panicked on {shown}");
+    }
+    assert!(started.elapsed().as_secs() < 60, "hostile inputs took {:?}", started.elapsed());
+}
+
+#[test]
+fn mutated_programs_never_panic_the_parser_or_runtime() {
+    const SEEDS: &[&str] = &[
+        "class A { #p = 1; static s = 2; get g() { return this.#p; } set g(v) { this.#p = v; } *gen() { yield 1; } async am() { await 1; } }",
+        "const { a, b: [c, ...d], ...e } = { a: 1, b: [2, 3, 4], f: 5 }; let [x = 1, , y] = [undefined, 2, 3];",
+        "function* g() { const r = yield 1; try { yield r; } finally { yield 3; } } for (const v of g()) v;",
+        "async function f() { for await (const x of [1, Promise.resolve(2)]) await x; } f().then(() => 1, () => 2);",
+        "label: for (var i = 0; i < 3; i++) { switch (i) { case 1: continue label; default: break label; } }",
+        "const m = new Map([[1, 2]]); const s = new Set([1, 2]); [...m, ...s].map((q) => q).filter(Boolean).reduce((p, q) => p + q, 0);",
+        "'aXbxc'.replace(/(?<n>x)/gi, '[$<n>$1$&]').split(/(x)/i).join(',').match(/\\w+/g);",
+        "new Date(2020, 1, 29, 12).toISOString() + new Date('2020-02-30').getTime() + Date.UTC(2000, 0);",
+        "JSON.stringify({ a: [1, { b: 2 }], c: 'x' }, null, 2) + JSON.parse('{\"k\":[1,2,{\"z\":null}]}').k.length;",
+        "var o = { get a() { return 1; }, set a(v) {}, ['c' + 1]: 2, __proto__: null, async *ag() {} }; Object.entries(o);",
+        "`t${1 + 1}u${[1, 2].map((v) => `<${v}>`).join('')}`; String.raw`a\\n${1}`;",
+        "try { null.x; } catch ({ message }) { message; } finally { 1; } throw new TypeError('x', { cause: 1 });",
+        "var s = Symbol('d'); var o = { [s]: 1, [Symbol.iterator]: function* () { yield 1; } }; [...o]; Object.getOwnPropertySymbols(o);",
+        "0x1f + 0b101 + 0o17 + 1_000 + .5e-3 + 017 + 08.5; a?.b?.[c]?.(d) ?? e; x ||= 1; y &&= 2; z ??= 3; 2 ** 3 ** 2;",
+        "\\u0061bc = 1; var \\u{62}\\u0063 = 2; ({ \\u0069f: 1 }).if;",
+    ];
+    const SNIPPETS: &[&str] = &[
+        "(", ")", "{", "}", "[", "]", ";", ",", "=>", "...", "?.", "??", "`", "${", "'", "\"", "/", "/(",
+        "\\u", "\\", "#", "@", "yield", "await", "async", "function", "class", "super", "new.target",
+        "import(", "x => x", "let ", "var ", "const ", "delete ", "typeof ", "in ", "of ", "static ",
+        "get ", "set ", "*", "**", "<<", ">>>", "0x", "1e", "1_", ".5", "08", "\u{2028}", "\u{feff}",
+        "\0", "\u{1f600}", "é", "\u{d7ff}", "/*", "*/", "//", "<!--", "-->",
+    ];
+    // xorshift: deterministic so a failure reproduces.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let started = std::time::Instant::now();
+    for round in 0..600 {
+        let mut text: String = SEEDS[next(SEEDS.len())].to_owned();
+        for _ in 0..1 + next(4) {
+            let chars: Vec<char> = text.chars().collect();
+            let at = next(chars.len() + 1);
+            match next(4) {
+                0 => text = chars[..at].iter().collect(),
+                1 => {
+                    let end = (at + 1 + next(8)).min(chars.len());
+                    text = chars[..at].iter().chain(chars[end..].iter()).collect();
+                }
+                2 => {
+                    let snippet = SNIPPETS[next(SNIPPETS.len())];
+                    text = chars[..at].iter().collect::<String>() + snippet + &chars[at..].iter().collect::<String>();
+                }
+                _ => {
+                    let other = SEEDS[next(SEEDS.len())];
+                    text = chars[..at].iter().collect::<String>() + other;
+                }
+            }
+        }
+        assert!(survives(&text), "round {round} panicked on {text:?}");
+    }
+    assert!(started.elapsed().as_secs() < 120, "fuzzing took {:?}", started.elapsed());
+}
