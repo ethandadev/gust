@@ -4,7 +4,9 @@
 #import <dispatch/dispatch.h>
 #import "downloads.h"
 #import "test-hooks.h"
+#include <arpa/inet.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 
 typedef struct {
@@ -60,13 +62,17 @@ enum {
 };
 
 static const NSUInteger maxBodyBytes = 32 * 1024 * 1024;
-static const NSUInteger maxSubresourceBodyBytes = 256 * 1024;
+// Per body, measured after decompression. A page needs several scripts; YouTube's mobile player
+// script alone is about 2 MiB and the desktop one about 10 MiB. The renderer enforces a smaller
+// total per document, and the JavaScript engine its own limit on one source.
+static const NSUInteger maxScriptBodyBytes = 16 * 1024 * 1024;
+static const NSUInteger maxStylesheetBodyBytes = 2 * 1024 * 1024;
 static const NSUInteger maxURLBytes = 32 * 1024;
 static const NSUInteger maxRedirects = 10;
 static const NSTimeInterval idleTimeout = 10;
 static const NSTimeInterval resourceTimeout = 30;
-// Subresources are small, and a page may request several in a row.
-static const NSTimeInterval subresourceDeadline = 10;
+// A page may request several subresources in a row, and a script can be megabytes.
+static const NSTimeInterval subresourceDeadline = 20;
 // Fixture requests exist only in tests, which exercise the timeouts on purpose.
 static const NSTimeInterval fixtureIdleTimeout = 3;
 static const NSTimeInterval fixtureDeadline = 6;
@@ -121,6 +127,52 @@ static BOOL SharesHTTPSOrigin(NSURL *url, NSURL *origin) {
     // NSURL.host is the decoded, IDNA-mapped (punycode) form that the connection uses, so
     // "münchen.de" and "xn--mnchen-3ya.de" are one origin. A trailing dot stays distinct.
     return [url.host caseInsensitiveCompare:origin.host] == NSOrderedSame;
+}
+
+// Whether a host names the local machine or a private network: loopback, link-local, RFC 1918 and
+// unique-local addresses, `localhost`, and names that can only resolve inside a network (single
+// label, `.local`, `.internal`, `.home.arpa`). Only the literal host is examined, so a public
+// name that resolves to a private address (DNS rebinding) is not caught here.
+static BOOL IsPrivateNetworkHost(NSString *host) {
+    NSString *name = host.lowercaseString;
+    if ([name hasPrefix:@"["] && [name hasSuffix:@"]"]) {
+        name = [name substringWithRange:NSMakeRange(1, name.length - 2)];
+    }
+    if ([name hasSuffix:@"."]) {
+        name = [name substringToIndex:name.length - 1];
+    }
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, name.UTF8String, &v4) == 1) {
+        uint32_t a = ntohl(v4.s_addr);
+        return (a >> 24) == 0 || (a >> 24) == 10 || (a >> 24) == 127 || (a >> 16) == 0xa9fe ||
+               (a >> 20) == 0xac1 || (a >> 16) == 0xc0a8 || (a >> 22) == 0x191;
+    }
+    if (inet_pton(AF_INET6, name.UTF8String, &v6) == 1) {
+        const uint8_t *b = v6.s6_addr;
+        static const uint8_t zero[10] = {0};
+        BOOL mapped = memcmp(b, zero, 10) == 0 && b[10] == 0xff && b[11] == 0xff;
+        BOOL unspecified = memcmp(b, zero, 10) == 0 && b[10] == 0 && b[11] == 0 && b[12] == 0 && b[13] == 0 &&
+                           b[14] == 0 && (b[15] == 0 || b[15] == 1);
+        if (mapped) {
+            return b[12] == 0 || b[12] == 10 || b[12] == 127 || (b[12] == 169 && b[13] == 254) ||
+                   (b[12] == 172 && (b[13] & 0xf0) == 16) || (b[12] == 192 && b[13] == 168);
+        }
+        return unspecified || (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80);
+    }
+    return [name isEqualToString:@"localhost"] || [name hasSuffix:@".localhost"] || [name hasSuffix:@".local"] ||
+           [name hasSuffix:@".internal"] || [name hasSuffix:@".home.arpa"] || [name rangeOfString:@"."].location == NSNotFound;
+}
+
+// Where a document's script or stylesheet may come from. Any HTTPS origin is allowed, the way
+// <script src> works everywhere, but a page on the public internet may not aim the browser at the
+// user's own machine or network: that would turn every page into a probe of the local network
+// (and a script served by a local service would run with the page's authority).
+static BOOL AllowsSubresourceTarget(NSURL *target, NSURL *document) {
+    if (!IsHTTPSURL(target) || !IsHTTPSURL(document)) {
+        return NO;
+    }
+    return !IsPrivateNetworkHost(target.host) || IsPrivateNetworkHost(document.host);
 }
 
 static NSString *ContentTypeEssence(NSString *contentType) {
@@ -178,7 +230,7 @@ static NSURL *ParseURL(RustwebBytes bytes, NSURL *base) {
 
 static BOOL IsLoopbackHost(NSString *host) {
     NSString *name = host.lowercaseString;
-    return [name isEqualToString:@"localhost"] ||
+    return [name isEqualToString:@"localhost"] || [name hasSuffix:@".localhost"] ||
            [name isEqualToString:@"127.0.0.1"] ||
            [name isEqualToString:@"::1"] ||
            [name isEqualToString:@"[::1]"];
@@ -563,9 +615,15 @@ void rustweb_clear_cache(void) {
     return self.loadsStylesheet ? @"stylesheet" : @"script";
 }
 
+- (NSUInteger)bodyLimit {
+    if (self.origin == nil) return maxBodyBytes;
+    return self.loadsStylesheet ? maxStylesheetBodyBytes : maxScriptBodyBytes;
+}
+
 - (NSString *)bodyLimitError {
     return self.origin == nil ? @"response body exceeds 32 MiB" :
-        [NSString stringWithFormat:@"%@ response body exceeds 256 KiB", self.subresourceName];
+        [NSString stringWithFormat:@"%@ response body exceeds %@", self.subresourceName,
+                                   self.loadsStylesheet ? @"2 MiB" : @"16 MiB"];
 }
 
 // The first failure wins, because later callbacks only report that the task was cancelled.
@@ -582,9 +640,10 @@ void rustweb_clear_cache(void) {
     if (self.origin != nil) {
         NSString *essence = ContentTypeEssence([http valueForHTTPHeaderField:@"Content-Type"]);
         BOOL validType = self.loadsStylesheet ? [essence isEqualToString:@"text/css"] : IsJavaScriptContentType(essence);
-        if (!SharesHTTPSOrigin(http.URL, self.origin)) {
+        if (!AllowsSubresourceTarget(http.URL, self.origin)) {
             [self fail:RustwebErrorBlocked
-               message:[NSString stringWithFormat:@"%@ response did not come from the document's HTTPS origin",
+               message:[NSString stringWithFormat:@"%@ response did not come from an allowed HTTPS location "
+                                                   "(a public page may not load from a private network address)",
                                                   self.subresourceName]];
         } else if (http.statusCode < 200 || http.statusCode >= 300) {
             [self fail:RustwebErrorBadResponse
@@ -594,12 +653,12 @@ void rustweb_clear_cache(void) {
             [self fail:RustwebErrorBlocked
                message:self.loadsStylesheet ? @"stylesheet response must have a text/css Content-Type" :
                                               @"script response must have a JavaScript Content-Type"];
-        } else if (knownLength > (int64_t)maxSubresourceBodyBytes) {
+        } else if (knownLength > (int64_t)self.bodyLimit) {
             [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
         } else {
             NSString *encoding = [http valueForHTTPHeaderField:@"Content-Encoding"];
             BOOL identity = encoding.length == 0 || [encoding caseInsensitiveCompare:@"identity"] == NSOrderedSame;
-            if (identity && http.expectedContentLength > (int64_t)maxSubresourceBodyBytes) {
+            if (identity && http.expectedContentLength > (int64_t)self.bodyLimit) {
                 [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
             }
         }
@@ -625,9 +684,9 @@ void rustweb_clear_cache(void) {
     } else if (self.formOrigin != nil && ![request.HTTPMethod isEqualToString:@"GET"] &&
                !SharesHTTPSOrigin(request.URL, self.formOrigin)) {
         [self fail:RustwebErrorBlocked message:@"form redirect would send the request body to another origin"];
-    } else if (self.origin != nil && !SharesHTTPSOrigin(request.URL, self.origin)) {
+    } else if (self.origin != nil && !AllowsSubresourceTarget(request.URL, self.origin)) {
         [self fail:RustwebErrorBlocked
-           message:[NSString stringWithFormat:@"%@ redirect must stay on the document's HTTPS origin",
+           message:[NSString stringWithFormat:@"%@ redirect must not lead to a private network address",
                                               self.subresourceName]];
     } else if (self.fixtureRoot != nil && !IsLoopbackHost(request.URL.host)) {
         [self fail:RustwebErrorRedirectBlocked message:@"fixture requests may only redirect to a loopback host"];
@@ -697,7 +756,7 @@ void rustweb_clear_cache(void) {
 
     // NSURLSession has already inflated gzip, deflate and brotli, so this also bounds a
     // decompression bomb by the size of the decoded body.
-    NSUInteger limit = self.origin == nil ? maxBodyBytes : maxSubresourceBodyBytes;
+    NSUInteger limit = self.bodyLimit;
     if (data.length > limit - self.body.length) {
         [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
         [task cancel];
@@ -1046,10 +1105,17 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
         }
 
         NSURL *url = ParseURL(rawURL, documentURL);
-        if (documentURL != nil && !SharesHTTPSOrigin(url, documentURL)) {
-            NSString *resource = isFormPost ? @"form action" : loadsStylesheet ? @"stylesheet" : @"script";
+        if (documentURL != nil && isFormPost && !SharesHTTPSOrigin(url, documentURL)) {
             WriteFailure(out, RustwebErrorBlocked,
-                         [NSString stringWithFormat:@"%@ URL must share the document's HTTPS origin without credentials", resource]);
+                         @"form action URL must share the document's HTTPS origin without credentials");
+            return;
+        }
+        if (documentURL != nil && !isFormPost && IsHTTPSURL(url) && !AllowsSubresourceTarget(url, documentURL)) {
+            NSString *resource = loadsStylesheet ? @"stylesheet" : @"script";
+            WriteFailure(out, RustwebErrorBlocked,
+                         [NSString stringWithFormat:@"%@ URL must be an HTTPS location the page may load "
+                                                     "(a public page may not load from a private network address)",
+                                                    resource]);
             return;
         }
         if (!IsHTTPSURL(url)) {

@@ -6,6 +6,13 @@ use std::panic::catch_unwind;
 use std::slice;
 use std::time::{Duration, Instant};
 
+/// Linked stylesheets and modules collected per document. Scripts have their own budget in
+/// the renderer (64 external scripts).
+const MAX_STYLESHEETS: usize = 16;
+const MAX_MODULES: usize = 16;
+/// One external script or stylesheet body handed to the renderer.
+const MAX_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
+
 extern "C" {
     fn gust_run_browser(url: *const c_char, setup_ns: u64);
     fn gust_run_renderer();
@@ -358,15 +365,15 @@ extern "C" fn gust_rust_collect_resources(
         let Some(document) = document_ref(document) else {
             return;
         };
-        for (slot, src) in document.external_scripts().take(8) {
+        for (slot, src) in document.external_scripts() {
             unsafe { gust_add_external_resource(context, slot, 0, src.as_ptr(), src.len()) };
         }
         if styles_allowed {
-            for (slot, href) in document.external_stylesheets().take(8) {
+            for (slot, href) in document.external_stylesheets().take(MAX_STYLESHEETS) {
                 unsafe { gust_add_external_resource(context, slot, 1, href.as_ptr(), href.len()) };
             }
         }
-        for (slot, inline, input) in document.module_requests().take(4) {
+        for (slot, inline, input) in document.module_requests().take(MAX_MODULES) {
             unsafe {
                 gust_add_external_resource(
                     context,
@@ -674,7 +681,7 @@ extern "C" fn gust_rust_provide_resource(
     len: usize,
     stylesheet: bool,
 ) {
-    if len > 0 && len <= 256 * 1024 {
+    if len > 0 && len <= MAX_RESOURCE_BYTES {
         let _ = catch_unwind(|| {
             let Some(source) =
                 byte_slice(source, len).and_then(|bytes| std::str::from_utf8(bytes).ok())

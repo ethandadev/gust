@@ -29,7 +29,11 @@ static NSString *const rendererService = @"dev.gust.browser.renderer";
 static const NSUInteger maxCSPBytes = 64u * 1024u;
 static const NSUInteger maxHTMLBytes = 8u * 1024u * 1024u;
 static const NSUInteger maxPixelCount = 16u * 1024u * 1024u;
-static const NSUInteger maxExternalResources = 20;
+// External scripts (64), stylesheets and modules a document may request.
+static const NSUInteger maxExternalResources = 96;
+// Bytes of external scripts and stylesheets one document may pull in, so 64 large scripts cannot
+// exhaust the browser or renderer process.
+static const NSUInteger maxResourceBytesPerPage = 48u * 1024u * 1024u;
 static const NSUInteger maxModuleImportBatch = 256;
 static const NSUInteger maxDocumentModuleImports = 64;
 
@@ -2525,6 +2529,7 @@ static NSRect inlineVideoRect(NSArray *entry) {
             dispatch_group_t pending = dispatch_group_create();
             NSMutableDictionary<NSNumber *, NSArray *> *sources = [NSMutableDictionary dictionary];
             NSMutableArray<NSOperation *> *operations = [NSMutableArray array];
+            __block NSUInteger fetchedBytes = 0;
             for (NSArray *entry in requests) {
                 if (!IsResourceEntry(entry)) continue;
                 NSUInteger kind = [entry[1] unsignedIntegerValue];
@@ -2553,7 +2558,19 @@ static NSRect inlineVideoRect(NSArray *entry) {
                         NSArray *resource = kind == 0 && response.url
                             ? @[entry[0], entry[1], response.source, response.url]
                             : @[entry[0], entry[1], response.source];
-                        @synchronized (sources) { sources[index] = resource; }
+                        NSUInteger length = [response.source lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+                        @synchronized (sources) {
+                            if (length <= maxResourceBytesPerPage - fetchedBytes) {
+                                fetchedBytes += length;
+                                sources[index] = resource;
+                            } else if (self.timing) {
+                                fprintf(stderr, "GUST_RESOURCE slot=%lu dropped: page resource budget exceeded\n",
+                                        [entry[0] unsignedLongValue]);
+                            }
+                        }
+                    } else if (self.timing && response.error) {
+                        fprintf(stderr, "GUST_RESOURCE slot=%lu error=%s\n", [entry[0] unsignedLongValue],
+                                response.error.UTF8String);
                     }
                 }];
                 operation.completionBlock = ^{ dispatch_group_leave(pending); };

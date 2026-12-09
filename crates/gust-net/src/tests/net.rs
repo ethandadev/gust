@@ -230,16 +230,12 @@ fn scripts_require_valid_same_origin_https_before_connecting() {
         "",
         "http://localhost:9977/script.js",
         "https://user@localhost:9977/script.js",
-        "https://127.0.0.1:9977/script.js",
-        "https://localhost:9988/script.js",
-        "https://localhost/script.js",
         "javascript:print(0)",
-        "//127.0.0.1:9977/script.js",
     ] {
         let error = fetch_script(document, src)
-            .expect_err("off-origin or invalid script URL")
+            .expect_err("invalid script URL")
             .to_string();
-        assert!(error.contains("script URL must share"), "{src}: {error}");
+        assert!(error.contains("absolute HTTPS URL"), "{src}: {error}");
     }
 
     for document in ["", "http://localhost/", "https://user@localhost/"] {
@@ -260,6 +256,9 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
         "main.js",
         "  main.js  ",
         "/script-redirect",
+        // A script may come from another origin, directly or by redirect.
+        "/script-other-port",
+        &format!("https://alt.localhost:{}/assets/main.js", fixture.port),
         "/assets/small-compressed.js",
         "/assets/quoted-mime.js",
         &format!("//LOCALHOST:{}/assets/main.js", fixture.port),
@@ -269,19 +268,17 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
             expected
         );
     }
-    assert_eq!(script("max-compressed.js").unwrap().len(), 256 * 1024);
+    assert_eq!(script("max-compressed.js").unwrap().len(), 16 * 1024 * 1024);
 
     for (src, detail) in [
-        ("/script-other-port", "script redirect must stay"),
-        ("/outside", "script redirect must stay"),
         ("/downgrade", "redirect does not point"),
         ("missing.js", "script returned HTTP 404"),
         ("plain.js", "JavaScript Content-Type"),
         ("no-mime.js", "JavaScript Content-Type"),
         ("combined-mime.js", "JavaScript Content-Type"),
         ("bad-utf8.js", "valid UTF-8"),
-        ("oversized.js", "256 KiB"),
-        ("large-compressed.js", "256 KiB"),
+        ("oversized.js", "16 MiB"),
+        ("large-compressed.js", "16 MiB"),
     ] {
         let error = script(src)
             .expect_err("script must be rejected")
@@ -313,12 +310,16 @@ fn stylesheets_follow_same_origin_redirects_and_require_success_mime_utf8_and_si
         "main.css",
         "  main.css  ",
         "/stylesheet-redirect",
+        "/stylesheet-other-port",
         "small-compressed.css",
         "quoted-mime.css",
     ] {
         assert_eq!(stylesheet(href).unwrap(), expected, "{href}");
     }
-    assert_eq!(stylesheet("max-compressed.css").unwrap().len(), 256 * 1024);
+    assert_eq!(
+        stylesheet("max-compressed.css").unwrap().len(),
+        2 * 1024 * 1024
+    );
 
     for (href, detail) in [
         ("main.js", "text/css Content-Type"),
@@ -327,17 +328,11 @@ fn stylesheets_follow_same_origin_redirects_and_require_success_mime_utf8_and_si
         ("combined-mime.css", "text/css Content-Type"),
         ("missing.css", "stylesheet returned HTTP 404"),
         ("bad-utf8.css", "valid UTF-8"),
-        ("oversized.css", "256 KiB"),
-        ("large-compressed.css", "256 KiB"),
-        ("/stylesheet-other-port", "stylesheet redirect must stay"),
-        ("/outside", "stylesheet redirect must stay"),
+        ("oversized.css", "2 MiB"),
+        ("large-compressed.css", "2 MiB"),
         ("/downgrade", "redirect does not point"),
-        ("http://localhost/main.css", "stylesheet URL must share"),
-        (
-            "https://user@localhost/main.css",
-            "stylesheet URL must share",
-        ),
-        ("//127.0.0.1/main.css", "stylesheet URL must share"),
+        ("http://localhost/main.css", "absolute HTTPS URL"),
+        ("https://user@localhost/main.css", "absolute HTTPS URL"),
     ] {
         let error = stylesheet(href)
             .expect_err("stylesheet must be rejected")
@@ -458,5 +453,36 @@ fn the_enforced_content_security_policy_header_is_forwarded_verbatim() {
     ] {
         let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
         assert_eq!(response.csp, expected, "{name}");
+    }
+}
+
+/// A page on the public internet may not aim the browser at the user's own machine or network,
+/// while a page that is itself local may. The check is on the literal host and runs before any
+/// connection, so none of these needs a server.
+#[test]
+fn public_pages_cannot_load_scripts_or_stylesheets_from_private_network_addresses() {
+    let public = "https://example.com/watch";
+    for target in [
+        "https://127.0.0.1/a.js",
+        "https://localhost/a.js",
+        "https://10.1.2.3/a.js",
+        "https://172.16.0.1/a.js",
+        "https://192.168.1.1/a.js",
+        "https://169.254.169.254/a.js",
+        "https://[::1]/a.js",
+        "https://[fd00::1]/a.js",
+        "https://[::ffff:192.168.0.1]/a.js",
+        "https://printer.local/a.js",
+        "https://intranet/a.js",
+        "https://app.internal/a.js",
+    ] {
+        let error = fetch_script(public, target)
+            .expect_err("private network targets must be refused")
+            .to_string();
+        assert!(error.contains("private network"), "{target}: {error}");
+        let error = fetch_stylesheet(public, target)
+            .expect_err("private network targets must be refused")
+            .to_string();
+        assert!(error.contains("private network"), "{target}: {error}");
     }
 }

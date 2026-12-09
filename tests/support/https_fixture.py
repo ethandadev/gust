@@ -13,7 +13,8 @@ import threading
 BODY = b"gust fixture\x00\xff\r\n"
 SCRIPT = "print('Crossing 港');\n".encode("utf-8")
 STYLESHEET = "body::before { content: '港'; }\n".encode("utf-8")
-SUBRESOURCE_LIMIT = 256 * 1024
+SCRIPT_LIMIT = 16 * 1024 * 1024
+STYLESHEET_LIMIT = 2 * 1024 * 1024
 ENFORCING_POLICIES = {
     "self": ["default-src 'none'; style-src  'self'; script-src 'none'"],
     "elem": ["style-src 'none'; STYLE-SRC-ELEM 'SELF'"],
@@ -98,9 +99,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/downgrade": "http://127.0.0.1:1/",
             "/outside": "https://127.0.0.2:1/",
             "/script-redirect": "/assets/main.js",
-            "/script-other-port": "https://localhost:1/assets/main.js",
+            "/script-other-port": f"https://alt.localhost:{self.server.server_port}/assets/main.js",
+            "/script-refused": "https://localhost:1/assets/main.js",
             "/stylesheet-redirect": "/assets/main.css",
-            "/stylesheet-other-port": "https://localhost:1/assets/main.css",
+            "/stylesheet-other-port": f"https://alt.localhost:{self.server.server_port}/assets/main.css",
         }
         if self.path in redirects:
             self.send_response(302)
@@ -132,6 +134,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def send_subresource(self):
         name = Path(self.path).stem
         stylesheet = self.path.endswith(".css")
+        limit = STYLESHEET_LIMIT if stylesheet else SCRIPT_LIMIT
         body = STYLESHEET if stylesheet else SCRIPT
         media_type = "Text/CSS" if stylesheet else "Text/JavaScript"
         mime = f"{media_type}; charset=utf-8"
@@ -152,15 +155,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = b"\xff"
         elif name == "oversized":
             body = b""
-            length = SUBRESOURCE_LIMIT + 1
+            length = limit + 1
         elif name == "small-compressed":
             body = gzip.compress(body)
             encoding = "gzip"
         elif name == "large-compressed":
-            body = gzip.compress(b"x" * (SUBRESOURCE_LIMIT + 1))
+            body = gzip.compress(b"x" * (limit + 1))
             encoding = "gzip"
         elif name == "max-compressed":
-            body = gzip.compress(b"x" * SUBRESOURCE_LIMIT)
+            body = gzip.compress(b"x" * limit)
             encoding = "gzip"
 
         self.send_response(status)
@@ -191,7 +194,7 @@ keyUsage = critical,keyCertSign,cRLSign
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost
+subjectAltName = DNS:localhost,DNS:alt.localhost
 """,
         encoding="utf-8",
     )

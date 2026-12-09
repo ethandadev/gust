@@ -137,7 +137,7 @@ fn exported_functions_refuse_invalid_text_and_sizes() {
     let document =
         gust_rust_open_document(b"<p>x</p>".as_ptr(), 8, true, null(), 0, null(), 0, context);
     assert!(!document.is_null());
-    gust_rust_provide_resource(document, 0, b"x".as_ptr(), 256 * 1024 + 1, false);
+    gust_rust_provide_resource(document, 0, b"x".as_ptr(), 16 * 1024 * 1024 + 1, false);
     gust_rust_provide_resource(document, 0, null(), 4, true);
     gust_rust_provide_module(document, 0, null());
     gust_rust_provide_module(document, 0, text.as_ptr());
