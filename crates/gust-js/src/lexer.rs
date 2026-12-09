@@ -605,6 +605,18 @@ impl Lexer<'_> {
             ("%=", Tag::PercentAssign),
         ];
         if let Some((text, tag)) = MULTI.iter().find(|(text, _)| self.rest().starts_with(text)) {
+            // `a?.5:b` is a conditional with the number `.5`, not optional chaining:
+            // `?.` is not an optional-chain token when a decimal digit follows.
+            if *tag == Tag::OptionalChain
+                && self
+                    .rest()
+                    .as_bytes()
+                    .get(2)
+                    .is_some_and(u8::is_ascii_digit)
+            {
+                self.cursor += 1;
+                return Ok(Tag::Question);
+            }
             self.cursor += text.len();
             return Ok(*tag);
         }
