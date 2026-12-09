@@ -1892,6 +1892,10 @@ impl<'a> Parser<'a> {
     }
 
     fn contains_call(value: &Expr) -> bool {
+        // A parenthesized expression is one opaque operand: `new (f(x).y)(z)` constructs `f(x).y`.
+        if value.grouped {
+            return false;
+        }
         match &value.kind {
             ExprKind::Call(..) => true,
             ExprKind::Member(base, _) => Self::contains_call(base),

@@ -19,7 +19,7 @@ impl Evaluator<'_> {
         };
         Ok(!matches!(
             self.realm.objects[self.realm.check_object(*id)?].kind,
-            ObjectKind::Uint8Array(_)
+            ObjectKind::TypedArray(_)
         ))
     }
 

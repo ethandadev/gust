@@ -394,7 +394,7 @@ impl Evaluator<'_> {
             ObjectKind::Array { .. }
                 | ObjectKind::Set { .. }
                 | ObjectKind::MapCollection { .. }
-                | ObjectKind::Uint8Array(_)
+                | ObjectKind::TypedArray(_)
         ))
     }
 

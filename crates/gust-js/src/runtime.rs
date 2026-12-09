@@ -125,16 +125,6 @@ impl Realm {
             },
         );
         global.bindings.insert(
-            "Float32Array".into(),
-            Binding {
-                value: Some(Value::Object(ObjectId {
-                    realm: id,
-                    index: Builtin::Float32Array as usize,
-                })),
-                mode: Declaration::Var,
-            },
-        );
-        global.bindings.insert(
             "Symbol".into(),
             Binding {
                 value: Some(Value::Object(ObjectId {
@@ -716,7 +706,7 @@ enum ObjectKind {
         length: u32,
     },
     ArrayBuffer(Vec<u8>),
-    Uint8Array(binary::ByteView),
+    TypedArray(binary::ByteView),
     Function(Closure),
     BoundFunction {
         target: Value,
@@ -808,6 +798,13 @@ enum Builtin {
     ArrayBufferIsView,
     Uint8Array,
     Float32Array,
+    Int8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float64Array,
     Symbol,
     SymbolFor,
     SymbolKeyFor,
@@ -927,6 +924,13 @@ impl Builtin {
         Self::ArrayBufferIsView,
         Self::Uint8Array,
         Self::Float32Array,
+        Self::Int8Array,
+        Self::Uint8ClampedArray,
+        Self::Int16Array,
+        Self::Uint16Array,
+        Self::Int32Array,
+        Self::Uint32Array,
+        Self::Float64Array,
         Self::Symbol,
         Self::SymbolFor,
         Self::SymbolKeyFor,
@@ -2433,7 +2437,10 @@ impl<'a> Evaluator<'a> {
             return self.construct_with(target, &combined, new_target);
         }
         let kind = match &self.realm.objects[index].kind {
-            ObjectKind::Builtin(builtin @ (Builtin::ArrayBuffer | Builtin::Uint8Array)) => {
+            ObjectKind::Builtin(builtin)
+                if matches!(builtin, Builtin::ArrayBuffer)
+                    || binary::ElemKind::of_builtin(*builtin).is_some() =>
+            {
                 let result = self.construct_buffer(*builtin, args)?;
                 return self.adopt_new_target(result, &function, &new_target);
             }
@@ -2462,7 +2469,6 @@ impl<'a> Evaluator<'a> {
             }
             ObjectKind::Builtin(
                 Builtin::Object
-                | Builtin::Float32Array
                 | Builtin::Array
                 | Builtin::Set
                 | Builtin::RegExp
@@ -2725,11 +2731,11 @@ impl<'a> Evaluator<'a> {
                 }
                 loop {
                     let object = &self.realm.objects[index];
-                    if let ObjectKind::Uint8Array(view) = object.kind {
+                    if let ObjectKind::TypedArray(view) = object.kind {
                         if binary::is_numeric_key(key) {
                             return Ok(binary::view_index(view, key)
                                 .map_or(Value::Undefined, |i| {
-                                    Value::Number(f64::from(self.realm.byte_view(view)[i]))
+                                    Value::Number(self.realm.view_element(view, i))
                                 }));
                         }
                     }
@@ -2816,13 +2822,16 @@ impl<'a> Evaluator<'a> {
                         (ObjectKind::ArrayBuffer(bytes), "byteLength") => {
                             Value::Number(bytes.len() as f64)
                         }
-                        (ObjectKind::Uint8Array(view), "length" | "byteLength") => {
+                        (ObjectKind::TypedArray(view), "length") => {
                             Value::Number(view.length as f64)
                         }
-                        (ObjectKind::Uint8Array(view), "byteOffset") => {
+                        (ObjectKind::TypedArray(view), "byteLength") => {
+                            Value::Number(view.byte_length() as f64)
+                        }
+                        (ObjectKind::TypedArray(view), "byteOffset") => {
                             Value::Number(view.offset as f64)
                         }
-                        (ObjectKind::Uint8Array(view), "buffer") => Value::Object(view.buffer),
+                        (ObjectKind::TypedArray(view), "buffer") => Value::Object(view.buffer),
                         (ObjectKind::Builtin(Builtin::Array), "isArray") => {
                             self.realm.builtin(Builtin::ArrayIsArray)
                         }
@@ -3098,7 +3107,7 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 let object = &mut self.realm.objects[index];
-                if let ObjectKind::Uint8Array(view) = object.kind {
+                if let ObjectKind::TypedArray(view) = object.kind {
                     if binary::view_index(view, key).is_some() {
                         return Ok(false);
                     }
@@ -3153,7 +3162,7 @@ impl<'a> Evaluator<'a> {
                             }
                             ObjectKind::ArrayBuffer(_) => key == "byteLength",
                             ObjectKind::Builtin(Builtin::ArrayBuffer) => key == "isView",
-                            ObjectKind::Uint8Array(view) => {
+                            ObjectKind::TypedArray(view) => {
                                 matches!(key, "buffer" | "byteLength" | "byteOffset" | "length")
                                     || binary::view_index(*view, key).is_some()
                             }
@@ -3219,7 +3228,7 @@ impl<'a> Evaluator<'a> {
                 }
                 match self.realm.objects[index].kind {
                     ObjectKind::ArrayBuffer(_) if key == "byteLength" => return Ok(()),
-                    ObjectKind::Uint8Array(view) => {
+                    ObjectKind::TypedArray(view) => {
                         if self.set_byte_view_property(view, key, &value)? {
                             return Ok(());
                         }
@@ -3401,6 +3410,24 @@ impl<'a> Evaluator<'a> {
                 return self
                     .host
                     .call_with_buffer_source(id, receiver, args, bytes)
+                    .map_err(Error::host)
+                    .and_then(check_size);
+            }
+            if args
+                .iter()
+                .any(|arg| self.realm.float32_for_host(arg).is_some())
+            {
+                let converted: Vec<Value> = args
+                    .iter()
+                    .map(|arg| {
+                        self.realm
+                            .float32_for_host(arg)
+                            .unwrap_or_else(|| arg.clone())
+                    })
+                    .collect();
+                return self
+                    .host
+                    .call(id, receiver, &converted)
                     .map_err(Error::host)
                     .and_then(check_size);
             }
@@ -3699,15 +3726,12 @@ impl<'a> Evaluator<'a> {
             }
             Value::Object(id) => {
                 let object = &self.realm.objects[self.realm.check_object(id)?];
-                if let ObjectKind::Uint8Array(view) = object.kind {
+                if let ObjectKind::TypedArray(view) = object.kind {
                     if view.length > MAX_PROPERTIES {
                         return Err(Error::limit("iterable items"));
                     }
-                    return Ok(self
-                        .realm
-                        .byte_view(view)
-                        .iter()
-                        .map(|byte| Value::Number(f64::from(*byte)))
+                    return Ok((0..view.length)
+                        .map(|index| Value::Number(self.realm.view_element(view, index)))
                         .collect());
                 }
                 if let ObjectKind::Set { values } = &object.kind {
@@ -3806,7 +3830,16 @@ impl<'a> Evaluator<'a> {
             | Builtin::TrustedGetAttributeType => {
                 self.nested(|this| this.call_trusted_builtin(builtin, receiver, args))
             }
-            Builtin::ArrayBuffer | Builtin::Uint8Array => {
+            Builtin::ArrayBuffer
+            | Builtin::Uint8Array
+            | Builtin::Float32Array
+            | Builtin::Int8Array
+            | Builtin::Uint8ClampedArray
+            | Builtin::Int16Array
+            | Builtin::Uint16Array
+            | Builtin::Int32Array
+            | Builtin::Uint32Array
+            | Builtin::Float64Array => {
                 Err(Error::type_error("binary data constructors require new"))
             }
             Builtin::ArrayBufferIsView => {
@@ -3814,7 +3847,7 @@ impl<'a> Evaluator<'a> {
                     Some(Value::Float32Array(_)) => true,
                     Some(Value::Object(id)) => matches!(
                         self.realm.objects[self.realm.check_object(*id)?].kind,
-                        ObjectKind::Uint8Array(_)
+                        ObjectKind::TypedArray(_)
                     ),
                     _ => false,
                 };
@@ -4514,7 +4547,7 @@ impl<'a> Evaluator<'a> {
                                     && key == "length"
                                 || matches!(object.kind, ObjectKind::Function(_))
                                     && matches!(key.as_str(), "length" | "name")
-                                || matches!(object.kind, ObjectKind::Uint8Array(view)
+                                || matches!(object.kind, ObjectKind::TypedArray(view)
                                     if binary::view_index(view, &key).is_some())
                         }
                     }
@@ -5024,28 +5057,6 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(result)
             }
-            Builtin::Float32Array => {
-                let values = match args.first() {
-                    None | Some(Value::Undefined) => Vec::new(),
-                    Some(Value::Number(length)) => {
-                        if !length.is_finite() || *length < 0.0 || *length > MAX_PROPERTIES as f64 {
-                            return Err(Error::range("invalid typed array length"));
-                        }
-                        vec![0.0; *length as usize]
-                    }
-                    Some(value) => self
-                        .spread_values(value.clone())?
-                        .iter()
-                        .map(|v| v.number() as f32)
-                        .collect(),
-                };
-                let bytes = values.len() * std::mem::size_of::<f32>();
-                if self.realm.stored_bytes.saturating_add(bytes) > MAX_STORAGE_BYTES {
-                    return Err(Error::limit("stored values"));
-                }
-                self.realm.stored_bytes += bytes;
-                Ok(Value::Float32Array(Rc::new(RefCell::new(values))))
-            }
             Builtin::Object => match args.first() {
                 None | Some(Value::Null | Value::Undefined) => {
                     self.realm.new_object(ObjectKind::Ordinary)
@@ -5143,7 +5154,7 @@ impl<'a> Evaluator<'a> {
                     .collect();
                 indices.sort_by_key(|(index, _)| *index);
                 let mut keys = match object.kind {
-                    ObjectKind::Uint8Array(view) => binary::view_keys(view)?,
+                    ObjectKind::TypedArray(view) => binary::view_keys(view)?,
                     _ => Vec::new(),
                 };
                 keys.extend(indices.into_iter().map(|(_, key)| key));
@@ -5187,7 +5198,7 @@ impl<'a> Evaluator<'a> {
                     .collect();
                 indices.sort_by_key(|(index, _)| *index);
                 let mut keys = match object.kind {
-                    ObjectKind::Uint8Array(view) => binary::view_keys(view)?,
+                    ObjectKind::TypedArray(view) => binary::view_keys(view)?,
                     _ => Vec::new(),
                 };
                 keys.extend(indices.into_iter().map(|(_, key)| key));

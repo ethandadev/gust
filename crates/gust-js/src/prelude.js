@@ -651,4 +651,342 @@
       return result;
     },
   });
+  // ---- ArrayBuffer, typed arrays and DataView -------------------------------
+  // The element storage is native (`ObjectKind::TypedArray`); the generic methods are here.
+  const typedConstructors = [
+    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+    Int32Array, Uint32Array, Float32Array, Float64Array,
+  ];
+  const nativeIsView = ArrayBuffer.isView;
+  const isTypedArray = (value) => nativeIsView(value);
+  function TypedArray() {
+    throw new TypeError('Abstract class TypedArray not directly constructable');
+  }
+  const TypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  defineProperty(TypedArray, 'prototype', {
+    value: TypedArrayPrototype, writable: false, enumerable: false, configurable: false,
+  });
+  install(TypedArrayPrototype, { constructor: TypedArray });
+  const typedNames = [
+    'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+    'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+  ];
+  typedConstructors.forEach((C, index) => {
+    // Builtins resolve `name` through their prototype chain; pin it before re-parenting.
+    defineProperty(C, 'name', {
+      value: typedNames[index], writable: false, enumerable: false, configurable: true,
+    });
+    defineProperty(C, 'length', {
+      value: 3, writable: false, enumerable: false, configurable: true,
+    });
+    Object.setPrototypeOf(C, TypedArray);
+  });
+  function validateTypedArray(value, method) {
+    if (!isTypedArray(value)) throw new TypeError(method + ' called on incompatible receiver');
+    return value;
+  }
+  function speciesConstructor(object, fallback) {
+    const C = object.constructor;
+    if (C === undefined) return fallback;
+    if (!isObject(C)) throw new TypeError('constructor is not an object');
+    const S = Symbol.species === undefined ? undefined : C[Symbol.species];
+    if (S === undefined || S === null) return fallback;
+    return S;
+  }
+  function typedCreate(exemplar, args) {
+    const C = speciesConstructor(exemplar, Object.getPrototypeOf(exemplar).constructor);
+    const created = new C(...args);
+    validateTypedArray(created, 'TypedArray species');
+    if (args.length === 1 && typeof args[0] === 'number' && created.length < args[0]) {
+      throw new TypeError('species constructor returned a too small typed array');
+    }
+    return created;
+  }
+  function relativeIndex(value, length, fallback) {
+    if (value === undefined) return fallback;
+    const relative = toIntegerOrInfinity(value);
+    if (relative < 0) return Math.max(length + relative, 0);
+    return Math.min(relative, length);
+  }
+  const arrayPrototype = Array.prototype;
+  const delegated = {};
+  for (const name of [
+    'forEach', 'indexOf', 'lastIndexOf', 'includes', 'find', 'findIndex', 'findLast',
+    'findLastIndex', 'every', 'some', 'reduce', 'reduceRight', 'join', 'at', 'reverse',
+    'keys', 'entries', 'values',
+  ]) {
+    const method = arrayPrototype[name];
+    delegated[name] = {
+      [name](...args) {
+        validateTypedArray(this, name);
+        return apply(method, this, args);
+      },
+    }[name];
+  }
+  install(TypedArrayPrototype, delegated);
+  function numericCompare(a, b) {
+    if (a !== a) return b !== b ? 0 : 1;
+    if (b !== b) return -1;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    if (a === 0 && b === 0) {
+      const negativeA = Object.is(a, -0);
+      const negativeB = Object.is(b, -0);
+      return negativeA === negativeB ? 0 : negativeA ? -1 : 1;
+    }
+    return 0;
+  }
+  install(TypedArrayPrototype, {
+    [Symbol.iterator]: TypedArrayPrototype.values,
+    toLocaleString() {
+      validateTypedArray(this, 'toLocaleString');
+      return apply(arrayPrototype.toLocaleString || arrayPrototype.join, this, []);
+    },
+    fill(value, start, end) {
+      validateTypedArray(this, 'fill');
+      const length = this.length;
+      const number = +value;
+      const from = relativeIndex(start, length, 0);
+      const to = relativeIndex(end, length, length);
+      for (let k = from; k < to; k++) this[k] = number;
+      return this;
+    },
+    set(source, offset) {
+      validateTypedArray(this, 'set');
+      const target = toIntegerOrInfinity(offset);
+      if (target < 0) throw new RangeError('offset is out of bounds');
+      const src = isTypedArray(source) ? source : toObject(source);
+      const length = toLength(src.length);
+      if (length + target > this.length) throw new RangeError('offset is out of bounds');
+      if (isTypedArray(src) && src.buffer === this.buffer) {
+        const copy = new Array(length);
+        for (let k = 0; k < length; k++) copy[k] = src[k];
+        for (let k = 0; k < length; k++) this[target + k] = copy[k];
+      } else {
+        for (let k = 0; k < length; k++) this[target + k] = src[k];
+      }
+    },
+    subarray(begin, end) {
+      validateTypedArray(this, 'subarray');
+      const length = this.length;
+      const from = relativeIndex(begin, length, 0);
+      const to = relativeIndex(end, length, length);
+      const count = Math.max(to - from, 0);
+      return typedCreate(this, [this.buffer, this.byteOffset + from * this.BYTES_PER_ELEMENT, count]);
+    },
+    slice(start, end) {
+      validateTypedArray(this, 'slice');
+      const length = this.length;
+      const from = relativeIndex(start, length, 0);
+      const to = relativeIndex(end, length, length);
+      const count = Math.max(to - from, 0);
+      const result = typedCreate(this, [count]);
+      for (let k = 0; k < count; k++) result[k] = this[from + k];
+      return result;
+    },
+    map(callback, thisArg) {
+      validateTypedArray(this, 'map');
+      if (!isCallable(callback)) throw new TypeError('callback is not a function');
+      const length = this.length;
+      const result = typedCreate(this, [length]);
+      for (let k = 0; k < length; k++) result[k] = apply(callback, thisArg, [this[k], k, this]);
+      return result;
+    },
+    filter(callback, thisArg) {
+      validateTypedArray(this, 'filter');
+      if (!isCallable(callback)) throw new TypeError('callback is not a function');
+      const length = this.length;
+      const kept = [];
+      for (let k = 0; k < length; k++) {
+        const value = this[k];
+        if (apply(callback, thisArg, [value, k, this])) kept.push(value);
+      }
+      const result = typedCreate(this, [kept.length]);
+      for (let k = 0; k < kept.length; k++) result[k] = kept[k];
+      return result;
+    },
+    copyWithin(target, start, end) {
+      validateTypedArray(this, 'copyWithin');
+      const length = this.length;
+      const to = relativeIndex(target, length, 0);
+      const from = relativeIndex(start, length, 0);
+      const final = relativeIndex(end, length, length);
+      const count = Math.min(final - from, length - to);
+      if (count > 0) {
+        const copy = new Array(count);
+        for (let k = 0; k < count; k++) copy[k] = this[from + k];
+        for (let k = 0; k < count; k++) this[to + k] = copy[k];
+      }
+      return this;
+    },
+    sort(comparefn) {
+      if (comparefn !== undefined && !isCallable(comparefn)) {
+        throw new TypeError('comparator must be a function');
+      }
+      validateTypedArray(this, 'sort');
+      const length = this.length;
+      const values = new Array(length);
+      for (let k = 0; k < length; k++) values[k] = this[k];
+      values.sort(comparefn === undefined ? numericCompare : comparefn);
+      for (let k = 0; k < length; k++) this[k] = values[k];
+      return this;
+    },
+    toReversed() {
+      validateTypedArray(this, 'toReversed');
+      const length = this.length;
+      const result = new (Object.getPrototypeOf(this).constructor)(length);
+      for (let k = 0; k < length; k++) result[k] = this[length - k - 1];
+      return result;
+    },
+    toSorted(comparefn) {
+      if (comparefn !== undefined && !isCallable(comparefn)) {
+        throw new TypeError('comparator must be a function');
+      }
+      validateTypedArray(this, 'toSorted');
+      const result = new (Object.getPrototypeOf(this).constructor)(this.length);
+      for (let k = 0; k < result.length; k++) result[k] = this[k];
+      return result.sort(comparefn);
+    },
+    with(index, value) {
+      validateTypedArray(this, 'with');
+      const length = this.length;
+      const relative = toIntegerOrInfinity(index);
+      const actual = relative >= 0 ? relative : length + relative;
+      const number = +value;
+      if (actual < 0 || actual >= length) throw new RangeError('invalid index');
+      const result = new (Object.getPrototypeOf(this).constructor)(length);
+      for (let k = 0; k < length; k++) result[k] = k === actual ? number : this[k];
+      return result;
+    },
+  });
+  defineProperty(TypedArrayPrototype, 'toString', {
+    value: arrayPrototype.toString, writable: true, enumerable: false, configurable: true,
+  });
+  defineProperty(TypedArrayPrototype, Symbol.toStringTag, {
+    get() {
+      if (!isTypedArray(this)) return undefined;
+      for (const C of typedConstructors) if (this instanceof C) return C.name;
+      return undefined;
+    },
+    enumerable: false,
+    configurable: true,
+  });
+  install(TypedArray, {
+    from(source, mapFn, thisArg) {
+      if (typeof this !== 'function') throw new TypeError('TypedArray.from requires a constructor');
+      if (mapFn !== undefined && !isCallable(mapFn)) throw new TypeError('mapFn is not a function');
+      const values = Array.from(source);
+      const result = new this(values.length);
+      for (let k = 0; k < values.length; k++) {
+        result[k] = mapFn === undefined ? values[k] : apply(mapFn, thisArg, [values[k], k]);
+      }
+      return result;
+    },
+    of(...items) {
+      if (typeof this !== 'function') throw new TypeError('TypedArray.of requires a constructor');
+      const result = new this(items.length);
+      for (let k = 0; k < items.length; k++) result[k] = items[k];
+      return result;
+    },
+  });
+  if (Symbol.species !== undefined) {
+    defineProperty(TypedArray, Symbol.species, {
+      get() { return this; }, enumerable: false, configurable: true,
+    });
+  }
+
+  // ArrayBuffer.prototype.slice and the view test that also recognises DataView.
+  const dataViewSlots = new WeakMap();
+  install(ArrayBuffer.prototype, {
+    slice(begin, end) {
+      if (!(isObject(this) && this.byteLength !== undefined && !isTypedArray(this))) {
+        throw new TypeError('ArrayBuffer.prototype.slice called on incompatible receiver');
+      }
+      const length = this.byteLength;
+      const from = relativeIndex(begin, length, 0);
+      const to = relativeIndex(end, length, length);
+      const count = Math.max(to - from, 0);
+      const result = new ArrayBuffer(count);
+      new Uint8Array(result).set(new Uint8Array(this, from, count));
+      return result;
+    },
+  });
+  tag(ArrayBuffer.prototype, 'ArrayBuffer');
+  install(ArrayBuffer, {
+    isView(value) {
+      return isTypedArray(value) || (isObject(value) && dataViewSlots.has(value));
+    },
+  });
+
+  // DataView: bounds-checked, endian-aware access to a buffer, built on a scratch buffer.
+  const scratch = new ArrayBuffer(8);
+  const scratchBytes = new Uint8Array(scratch);
+  const scratchViews = {
+    Int8: new Int8Array(scratch, 0, 1), Uint8: new Uint8Array(scratch, 0, 1),
+    Int16: new Int16Array(scratch, 0, 1), Uint16: new Uint16Array(scratch, 0, 1),
+    Int32: new Int32Array(scratch, 0, 1), Uint32: new Uint32Array(scratch, 0, 1),
+    Float32: new Float32Array(scratch, 0, 1), Float64: new Float64Array(scratch, 0, 1),
+  };
+  function toIndex(value) {
+    const integer = toIntegerOrInfinity(value);
+    if (integer < 0 || integer > MAX_SAFE) throw new RangeError('invalid index');
+    return integer;
+  }
+  function slotsOf(view) {
+    const slots = isObject(view) ? dataViewSlots.get(view) : undefined;
+    if (slots === undefined) throw new TypeError('receiver is not a DataView');
+    return slots;
+  }
+  class DataView {
+    constructor(buffer, byteOffset, byteLength) {
+      if (new.target === undefined) throw new TypeError("Constructor DataView requires 'new'");
+      if (!isObject(buffer) || isTypedArray(buffer) || typeof buffer.byteLength !== 'number') {
+        throw new TypeError('First argument to DataView constructor must be an ArrayBuffer');
+      }
+      const offset = toIndex(byteOffset);
+      const size = buffer.byteLength;
+      if (offset > size) throw new RangeError('Start offset is outside the bounds of the buffer');
+      const length = byteLength === undefined ? size - offset : toIndex(byteLength);
+      if (offset + length > size) throw new RangeError('Invalid DataView length');
+      dataViewSlots.set(this, {
+        buffer, offset, length, bytes: new Uint8Array(buffer, offset, length),
+      });
+    }
+    get buffer() { return slotsOf(this).buffer; }
+    get byteLength() { return slotsOf(this).length; }
+    get byteOffset() { return slotsOf(this).offset; }
+  }
+  tag(DataView.prototype, 'DataView');
+  const dataViewMethods = {};
+  for (const [type, size] of [
+    ['Int8', 1], ['Uint8', 1], ['Int16', 2], ['Uint16', 2],
+    ['Int32', 4], ['Uint32', 4], ['Float32', 4], ['Float64', 8],
+  ]) {
+    const view = scratchViews[type];
+    dataViewMethods['get' + type] = {
+      ['get' + type](byteOffset, littleEndian) {
+        const slots = slotsOf(this);
+        const index = toIndex(byteOffset);
+        if (index + size > slots.length) throw new RangeError('Offset is outside the bounds of the DataView');
+        const bytes = slots.bytes;
+        if (littleEndian) for (let i = 0; i < size; i++) scratchBytes[i] = bytes[index + i];
+        else for (let i = 0; i < size; i++) scratchBytes[i] = bytes[index + size - 1 - i];
+        return view[0];
+      },
+    }['get' + type];
+    dataViewMethods['set' + type] = {
+      ['set' + type](byteOffset, value, littleEndian) {
+        const slots = slotsOf(this);
+        const index = toIndex(byteOffset);
+        const number = +value;
+        if (index + size > slots.length) throw new RangeError('Offset is outside the bounds of the DataView');
+        view[0] = number;
+        const bytes = slots.bytes;
+        if (littleEndian) for (let i = 0; i < size; i++) bytes[index + i] = scratchBytes[i];
+        else for (let i = 0; i < size; i++) bytes[index + size - 1 - i] = scratchBytes[i];
+      },
+    }['set' + type];
+  }
+  install(DataView.prototype, dataViewMethods);
+  defineGlobal('DataView', DataView);
 })();
