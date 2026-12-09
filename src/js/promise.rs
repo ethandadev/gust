@@ -145,7 +145,7 @@ impl Realm {
     }
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn exception_value(&mut self, error: Error) -> Result<Value, Error> {
         match error.kind {
             Failure::Thrown(value) => Ok(value),

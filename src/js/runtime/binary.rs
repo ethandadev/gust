@@ -109,7 +109,7 @@ impl Realm {
     }
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn construct_buffer(
         &mut self,
         builtin: Builtin,

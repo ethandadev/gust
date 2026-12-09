@@ -1044,9 +1044,9 @@ enum ArrayReceiver {
     Host(u64),
 }
 
-struct Evaluator<'a, H: ?Sized> {
+struct Evaluator<'a> {
     realm: &'a mut Realm,
-    host: &'a mut H,
+    host: &'a mut (dyn Host + 'a),
     steps: usize,
     calls: usize,
     nesting: usize,
@@ -1083,8 +1083,8 @@ fn stack_floor() -> usize {
     (&marker as *const u8 as usize).saturating_sub(512 * 1024)
 }
 
-impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
-    fn new(realm: &'a mut Realm, host: &'a mut H) -> Self {
+impl<'a> Evaluator<'a> {
+    fn new(realm: &'a mut Realm, host: &'a mut (dyn Host + 'a)) -> Self {
         Self {
             realm,
             host,

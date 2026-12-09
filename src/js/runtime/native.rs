@@ -551,7 +551,7 @@ impl Realm {
     }
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn to_primitive(&mut self, value: &Value, hint: Hint) -> Result<Value, Error> {
         if !matches!(value, Value::Object(_)) {
             return Ok(value.clone());

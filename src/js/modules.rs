@@ -172,7 +172,7 @@ impl Realm {
     }
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn dynamic_import(
         &mut self,
         specifier: Result<Value, Error>,
@@ -254,7 +254,7 @@ struct ModuleGraph {
 impl ModuleGraph {
     fn load(
         &mut self,
-        evaluator: &mut Evaluator<'_, dyn Host + '_>,
+        evaluator: &mut Evaluator<'_>,
         (key, url): (&str, &str),
         source: &str,
         resolve: &mut ModuleResolver<'_>,
@@ -450,7 +450,7 @@ impl ModuleGraph {
         Ok(resolution)
     }
 
-    fn link(&mut self, evaluator: &mut Evaluator<'_, dyn Host + '_>) -> Result<(), Error> {
+    fn link(&mut self, evaluator: &mut Evaluator<'_>) -> Result<(), Error> {
         let mut budget = MAX_STEPS;
         for (key, module) in &self.pending {
             let mut names = HashSet::new();
@@ -538,7 +538,7 @@ impl ModuleGraph {
 
     fn evaluate(
         &mut self,
-        evaluator: &mut Evaluator<'_, dyn Host + '_>,
+        evaluator: &mut Evaluator<'_>,
         key: &str,
         depth: usize,
     ) -> Result<Option<usize>, Error> {

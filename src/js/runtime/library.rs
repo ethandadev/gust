@@ -17,7 +17,7 @@ fn is_js_space(ch: char) -> bool {
 const URI_RESERVED: &str = ";/?:@&=+$,#";
 const URI_UNESCAPED_MARKS: &str = "-_.!~*'()";
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn call_text_native(
         &mut self,
         native: Native,

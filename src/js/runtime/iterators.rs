@@ -7,7 +7,7 @@ pub(super) struct IteratorRecord {
     next: Value,
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     /// Reports whether iteration should go through `Symbol.iterator` rather than a fast path.
     pub(super) fn is_generic_iterable(&self, value: &Value) -> Result<bool, Error> {
         let Value::Object(id) = value else {

@@ -3,7 +3,7 @@
 use super::*;
 use crate::js::parser::{ObjectMember, Pattern, PatternElement, PropKey};
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     /// Evaluates a property key to a string or symbol value.
     pub(super) fn property_key_value(
         &mut self,

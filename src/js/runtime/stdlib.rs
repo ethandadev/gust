@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn call_native(
         &mut self,
         native: Native,

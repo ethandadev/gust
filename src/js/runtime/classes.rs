@@ -23,7 +23,7 @@ fn is_private(key: &str) -> bool {
     key.starts_with('\0')
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn make_function_in(
         &mut self,
         function: &Rc<Function>,

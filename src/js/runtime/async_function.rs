@@ -19,7 +19,7 @@ enum AwaitDestination {
     Return,
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn call_async(
         &mut self,
         closure: Closure,
