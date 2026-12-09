@@ -6,6 +6,8 @@
 //! which this crate's build script compiles.
 
 mod boxes;
+#[allow(dead_code)] // wired into the document in the next commits
+mod csp;
 mod css;
 mod dom;
 mod flex;
@@ -18,8 +20,12 @@ mod mse;
 mod position;
 mod script;
 mod selectors;
+#[allow(dead_code)] // wired into the document in the next commits
+mod sri;
 mod svg;
 mod table;
+#[allow(dead_code)] // wired into the document in the next commits
+mod url;
 mod values;
 mod video;
 mod webgl;
