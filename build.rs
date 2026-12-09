@@ -31,6 +31,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/verify-live-import.inc");
     for source in [
         "native/net.m",
+        "native/downloads.m",
         "native/regex.m",
         "native/text.m",
         "native/vector.m",
