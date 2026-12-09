@@ -40,6 +40,7 @@ static NSOperationQueue *ResourceQueue(void) {
 }
 
 extern void gust_rust_load(const char *url, void *context);
+extern void gust_rust_warm_up(void);
 extern void gust_rust_post_form(const char *url, const char *documentURL, const char *body,
                                void *context);
 extern void *gust_rust_open_document(const uint8_t *body, size_t len, bool scriptsAllowed,
@@ -101,6 +102,7 @@ extern void gust_drop_pixels(uint8_t *pixels, size_t len);
                 reply:(void (^)(NSData *))reply;
 - (void)probePath:(NSString *)path reply:(void (^)(int, int, int))reply;
 - (void)exitAfterProbe;
+- (void)warmUpWithReply:(void (^)(void))reply;
 @end
 
 static uint64_t nowNS(void) {
@@ -553,6 +555,13 @@ static NSXPCInterface *makeRendererInterface(void) {
         }
     }
     reply(result.submission);
+}
+
+// Starts the service process and loads fonts and text shaping state before the first page
+// needs them. It touches no document and no network.
+- (void)warmUpWithReply:(void (^)(void))reply {
+    gust_rust_warm_up();
+    reply();
 }
 
 - (void)probePath:(NSString *)path reply:(void (^)(int, int, int))reply {
@@ -1017,6 +1026,7 @@ static BOOL ReduceMotionPreferred(void) {
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activate];
     [self navigate:self.initialURL];
+    [self warmRendererForTab:self.activeTab];
 }
 
 - (void)updateChrome {
@@ -1162,6 +1172,7 @@ static BOOL ReduceMotionPreferred(void) {
     GustTab *tab = [[GustTab alloc] init];
     [self.tabs addObject:tab];
     [self selectTab:tab];
+    [self warmRendererForTab:tab];
 }
 - (void)reopenClosedTab:(id)sender {
     (void)sender;
@@ -2136,6 +2147,14 @@ static NSRect inlineVideoRect(NSArray *entry) {
     }
     if (self.activeTab == tab) self.renderer = tab.renderer;
     return tab.renderer;
+}
+
+// Launches the tab's sandboxed renderer and warms its text stack while the caller does other work
+// (the first request is on the network, or the person is still typing an address).
+- (void)warmRendererForTab:(GustTab *)tab {
+    NSXPCConnection *connection = [self rendererForTab:tab];
+    [[connection remoteObjectProxyWithErrorHandler:^(NSError *error) { (void)error; }]
+        warmUpWithReply:^{}];
 }
 
 - (void)discardRenderer:(NSXPCConnection *)connection tab:(GustTab *)tab {
