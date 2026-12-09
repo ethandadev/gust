@@ -7,14 +7,14 @@ the other three need the network or a lot of CPU and are run on demand.
 | --- | --- | --- | --- | --- |
 | Unit and integration | `cargo test --locked` | Does the code do what its authors expected? | local fixture only | yes |
 | Style and lints | `cargo fmt --check`, `cargo clippy -- -D warnings` | Is it formatted and lint-clean? | no | yes |
-| Compatibility corpus | `python3 scripts/compat_corpus.py` | Does Gust survive real documents from ~100 real sites? | yes | no |
-| WPT subset | `python3 scripts/wpt_runner.py` | How much of a slice of the Web Platform Tests passes? | first run only | no |
-| Fuzz smoke | `python3 scripts/fuzz_smoke.py` | Does malformed input crash, hang or balloon Gust? | no | no |
+| Compatibility corpus | `python3 tools/compat/compat_corpus.py` | Does Gust survive real documents from ~100 real sites? | yes | no |
+| WPT subset | `python3 tools/test/wpt_runner.py` | How much of a slice of the Web Platform Tests passes? | first run only | no |
+| Fuzz smoke | `python3 tools/test/fuzz_smoke.py` | Does malformed input crash, hang or balloon Gust? | no | no |
 
-Older tools that remain: `scripts/test262.py` (bounded Test262 profile for the
-JavaScript engine), `scripts/benchmark.py`, `scripts/compare_chromium.py`,
-`scripts/compare_interaction.py` (performance, see the README) and
-`scripts/react_compat.py` (a real React bundle).
+Older tools that remain: `tools/test/test262.py` (bounded Test262 profile for the
+JavaScript engine), `tools/bench/benchmark.py`, `tools/bench/compare_chromium.py`,
+`tools/bench/compare_interaction.py` (performance, see the README) and
+`tools/test/react_compat.py` (a real React bundle).
 
 All of the new scripts need only Python 3 and a release build:
 
@@ -25,15 +25,15 @@ cargo build --release --locked
 Every script writes its working files under `target/` (never committed) and
 takes `--gust PATH`/`--binary PATH` to test another build. Shared process
 handling (hard timeouts, signal and crash classification, peak RSS, a
-resident-memory ceiling) lives in `scripts/gust_proc.py`.
+resident-memory ceiling) lives in `tools/lib/gust_proc.py`.
 
 ## 1. Real-world compatibility corpus
 
 ```sh
-python3 scripts/compat_corpus.py                 # all of docs/compat-sites.txt
-python3 scripts/compat_corpus.py --chrome        # also compare with Chrome screenshots
-python3 scripts/compat_corpus.py --limit 10      # quick check
-python3 scripts/compat_corpus.py --report-only   # rebuild reports from saved results, no network
+python3 tools/compat/compat_corpus.py                 # all of docs/compat-sites.txt
+python3 tools/compat/compat_corpus.py --chrome        # also compare with Chrome screenshots
+python3 tools/compat/compat_corpus.py --limit 10      # quick check
+python3 tools/compat/compat_corpus.py --report-only   # rebuild reports from saved results, no network
 ```
 
 Outputs: `target/compat/report.json` (full per-site detail), the generated
@@ -110,11 +110,11 @@ Keep it public, logged-out, and one URL per site.
 ## 2. Web Platform Tests subset
 
 ```sh
-python3 scripts/wpt_runner.py                                   # clones WPT on first run (~65 MB), runs everything
-python3 scripts/wpt_runner.py --suite selectors --suite url     # some suites
-python3 scripts/wpt_runner.py --report docs/WPT-REPORT.md       # write a Markdown summary
-python3 scripts/wpt_runner.py --check-baseline                  # exit 1 if any directory regressed
-python3 scripts/wpt_runner.py --update-baseline                 # record the current numbers
+python3 tools/test/wpt_runner.py                                   # clones WPT on first run (~65 MB), runs everything
+python3 tools/test/wpt_runner.py --suite selectors --suite url     # some suites
+python3 tools/test/wpt_runner.py --report docs/WPT-REPORT.md       # write a Markdown summary
+python3 tools/test/wpt_runner.py --check-baseline                  # exit 1 if any directory regressed
+python3 tools/test/wpt_runner.py --update-baseline                 # record the current numbers
 ```
 
 WPT is cloned shallowly, sparsely and without blobs into `target/wpt` at a
@@ -199,10 +199,10 @@ page scripts share one global scope); add a data-driven adapter like
 ## 3. Fuzz smoke test
 
 ```sh
-python3 scripts/fuzz_smoke.py                       # 400 cases, seed 1
-python3 scripts/fuzz_smoke.py --seed 7 --cases 3000
-python3 scripts/fuzz_smoke.py --kind html --kind css --time-budget 120
-python3 scripts/fuzz_smoke.py --replay 1:638        # regenerate exactly one case
+python3 tools/test/fuzz_smoke.py                       # 400 cases, seed 1
+python3 tools/test/fuzz_smoke.py --seed 7 --cases 3000
+python3 tools/test/fuzz_smoke.py --kind html --kind css --time-budget 120
+python3 tools/test/fuzz_smoke.py --replay 1:638        # regenerate exactly one case
 ```
 
 No `cargo-fuzz`, no nightly toolchain: Python generates inputs and drives the
@@ -297,14 +297,14 @@ cargo test --locked
 
 | Path | Purpose |
 | --- | --- |
-| `scripts/compat_corpus.py` | Real-world site smoke test, JSON and Markdown reports |
+| `tools/compat/compat_corpus.py` | Real-world site smoke test, JSON and Markdown reports |
 | `docs/compat-sites.txt` | The site list |
 | `docs/COMPAT-REPORT.md` | Generated report (dated) |
-| `scripts/wpt_runner.py` | WPT subset runner |
+| `tools/test/wpt_runner.py` | WPT subset runner |
 | `tests/data/wpt/testharness-shim.js` | Synchronous testharness subset for Gust's engine |
 | `tests/data/wpt-baseline.json` | WPT regression baseline |
 | `docs/WPT-REPORT.md` | Generated WPT summary |
-| `scripts/fuzz_smoke.py` | Seeded fuzz smoke test |
+| `tools/test/fuzz_smoke.py` | Seeded fuzz smoke test |
 | `tests/data/fuzz-known.json` | Known fuzz findings |
-| `scripts/gust_proc.py` | Shared bounded-process helper |
+| `tools/lib/gust_proc.py` | Shared bounded-process helper |
 | `.github/workflows/ci.yml` | CI workflow |

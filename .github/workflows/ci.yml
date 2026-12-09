@@ -55,10 +55,10 @@ jobs:
       # Cheap guard: the Python tooling at least parses and shows its help.
       - name: Test tooling smoke
         run: |
-          python3 -m py_compile scripts/*.py
-          python3 scripts/compat_corpus.py --help > /dev/null
-          python3 scripts/wpt_runner.py --help > /dev/null
-          python3 scripts/fuzz_smoke.py --help > /dev/null
+          python3 -m py_compile tools/*/*.py
+          python3 tools/compat/compat_corpus.py --help > /dev/null
+          python3 tools/test/wpt_runner.py --help > /dev/null
+          python3 tools/test/fuzz_smoke.py --help > /dev/null
 
       - name: Upload release binary
         uses: actions/upload-artifact@v4
@@ -86,13 +86,13 @@ jobs:
         run: cargo build --release --locked
 
       - name: WPT subset (pinned revision, regression baseline)
-        run: python3 scripts/wpt_runner.py --check-baseline --report target/wpt-report.md
+        run: python3 tools/test/wpt_runner.py --check-baseline --report target/wpt-report.md
 
       - name: Fuzz smoke test (seeded; known findings listed in tests/data/fuzz-known.json)
-        run: python3 scripts/fuzz_smoke.py --cases 600 --time-budget 600
+        run: python3 tools/test/fuzz_smoke.py --cases 600 --time-budget 600
 
       - name: Compatibility corpus (live sites, polite rate limits)
-        run: python3 scripts/compat_corpus.py --report target/compat-report.md --min-pass-rate 0.5
+        run: python3 tools/compat/compat_corpus.py --report target/compat-report.md --min-pass-rate 0.5
 
       - name: Upload reports
         if: always()

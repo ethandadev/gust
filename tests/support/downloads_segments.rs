@@ -900,11 +900,11 @@ fn later_downloads_reuse_the_connection_to_the_same_host() {
     assert!(!stats.protocol.is_empty(), "{stats:?}");
 }
 
-/// Benchmark driven by scripts/bench_download.py (`cargo test ... -- --ignored --nocapture`).
+/// Benchmark driven by tools/bench/bench_download.py (`cargo test ... -- --ignored --nocapture`).
 /// Prints one `BENCH` line per run: connections allowed, the per-connection throttle, bytes and
 /// seconds. Settings come from the environment so the script can choose them.
 #[test]
-#[ignore = "benchmark: run it through scripts/bench_download.py"]
+#[ignore = "benchmark: run it through tools/bench/bench_download.py"]
 fn bench_single_versus_segmented_throughput() {
     fn list(name: &str, default: &str) -> Vec<u64> {
         std::env::var(name)

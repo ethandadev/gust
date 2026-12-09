@@ -14,8 +14,8 @@ temporary folder), then types an attachment URL into the address bar with real k
   * quits with Cmd-Q in the middle of a download, relaunches, and resumes it with a Range request.
 
 Needs a logged-in desktop, Screen Recording permission (screencapture) and permission to post
-keyboard and mouse events, like scripts/capture_window.py. Build and sign the app first with
-./scripts/package.sh. Screenshots go to --output-dir (default target/downloads-app).
+keyboard and mouse events, like tools/test/capture_window.py. Build and sign the app first with
+./tools/package/package.sh. Screenshots go to --output-dir (default target/downloads-app).
 """
 import argparse
 from contextlib import contextmanager
@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 
 SWIFT = r'''import AppKit
 import Carbon.HIToolbox
@@ -301,7 +301,7 @@ def main():
     args = parser.parse_args()
     binary = args.app / 'Contents/MacOS/Gust'
     if not binary.is_file():
-        parser.error(f'{binary} not found. Run ./scripts/package.sh first.')
+        parser.error(f'{binary} not found. Run ./tools/package/package.sh first.')
     out = args.output_dir.resolve()
     checks = []
 

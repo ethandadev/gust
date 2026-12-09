@@ -723,7 +723,7 @@ fn renderer_entitlements_stay_minimal() {
     assert!(!entitlements.contains("<false/>"));
 
     // Only the renderer gets entitlements, and the signing flags keep the hardened runtime.
-    let script = std::fs::read_to_string(root.join("scripts/package.sh")).unwrap();
+    let script = std::fs::read_to_string(root.join("tools/package/package.sh")).unwrap();
     let signs: Vec<&str> = script
         .lines()
         .filter(|line| line.contains("codesign --force"))

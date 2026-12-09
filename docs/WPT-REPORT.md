@@ -1,6 +1,6 @@
 # Gust Web Platform Tests subset
 
-Generated 2026-12-09 06:27 UTC by `scripts/wpt_runner.py` against WPT `8a337612f8df` (source revision `5264f22`).
+Generated 2026-12-09 06:27 UTC by `tools/test/wpt_runner.py` against WPT `8a337612f8df` (source revision `5264f22`).
 This is a bounded, synchronous subset run through a custom harness shim, not a conformant WPT run. Read docs/TESTING.md before quoting these numbers.
 
 | Directory | Files run | Files fully passing | File pass rate | Subtests | Passed | Failed | Not run | Subtest pass rate | Files skipped |

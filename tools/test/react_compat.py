@@ -11,9 +11,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from compare_chromium import find_chrome, validate_snapshot
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+from compare_chromium import find_chrome, validate_snapshot  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "fixtures/react-compat"
 OUT = ROOT / "target/react-compat"
 TIMEOUT = 60

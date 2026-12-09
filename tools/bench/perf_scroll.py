@@ -10,11 +10,11 @@ GUST_TEST_FIXTURE_ROOT), launches the app, waits for the first frame, then
   * screenshots the window so orientation, scale and pixels can be checked by eye.
 
 Needs a logged-in desktop, Screen Recording permission and permission to post keyboard events,
-like scripts/capture_window.py. Build the app first with ./scripts/package.sh.
+like tools/test/capture_window.py. Build the app first with ./tools/package/package.sh.
 
-  python3 scripts/perf_scroll.py                       # default presenter
-  python3 scripts/perf_scroll.py --renderer cpu        # CPU presentation path only
-  python3 scripts/perf_scroll.py --paragraphs 4000     # a longer page
+  python3 tools/bench/perf_scroll.py                       # default presenter
+  python3 tools/bench/perf_scroll.py --renderer cpu        # CPU presentation path only
+  python3 tools/bench/perf_scroll.py --paragraphs 4000     # a longer page
 """
 import argparse
 import json
@@ -27,8 +27,8 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/test"))
 sys.path.insert(0, str(ROOT / "tests/support"))
 import verify_downloads_app as downloads  # noqa: E402
 from verify_downloads_app import Helper, shot, wait_for  # noqa: E402

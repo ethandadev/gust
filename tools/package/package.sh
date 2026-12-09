@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 cargo build --release --locked
 target=${CARGO_TARGET_DIR:-target}
 app="$target/release/Gust.app"

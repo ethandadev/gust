@@ -40,7 +40,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from gust_proc import ROOT, find_gust, run_limited, text  # noqa: E402
 
 WPT_URL = "https://github.com/web-platform-tests/wpt.git"
@@ -408,7 +408,7 @@ def render_markdown(meta, summaries, skips):
     lines = [
         "# Gust Web Platform Tests subset",
         "",
-        f"Generated {meta['generated_utc']} by `scripts/wpt_runner.py` against WPT `{meta['wpt_revision'][:12]}` "
+        f"Generated {meta['generated_utc']} by `tools/test/wpt_runner.py` against WPT `{meta['wpt_revision'][:12]}` "
         f"(source revision `{meta['git_revision']}`).",
         "This is a bounded, synchronous subset run through a custom harness shim, not a conformant WPT run. "
         "Read docs/TESTING.md before quoting these numbers.",
@@ -572,7 +572,7 @@ def main():
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
         args.baseline.write_text(json.dumps({
             "wpt_revision": revision,
-            "note": "Minimum acceptable results; scripts/wpt_runner.py --check-baseline fails on any decrease.",
+            "note": "Minimum acceptable results; tools/test/wpt_runner.py --check-baseline fails on any decrease.",
             "groups": {s["group"]: {"files_passing": s["files_passing"], "subtests_passed": s["subtests_passed"],
                                     "subtests_total": s["subtests_total"]} for s in summaries},
         }, indent=2) + "\n")

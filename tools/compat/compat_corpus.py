@@ -48,7 +48,7 @@ from urllib import robotparser
 from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from gust_proc import ROOT, find_gust, run_limited, text  # noqa: E402
 
 DEFAULT_SITES = ROOT / "docs/compat-sites.txt"
@@ -492,9 +492,9 @@ def render_markdown(meta, summary, records):
     lines = [
         "# Gust real-world compatibility report",
         "",
-        f"Generated {meta['generated_utc']} by `scripts/compat_corpus.py` "
+        f"Generated {meta['generated_utc']} by `tools/compat/compat_corpus.py` "
         f"(source revision `{meta['git_revision']}`, Gust binary sha256 `{meta['gust_sha256'][:12]}`).",
-        "Regenerate with `python3 scripts/compat_corpus.py` (see docs/TESTING.md). "
+        "Regenerate with `python3 tools/compat/compat_corpus.py` (see docs/TESTING.md). "
         "This file is generated; edit `docs/compat-sites.txt` or the script instead.",
         "",
         "## Result",
@@ -713,6 +713,7 @@ def main():
     ctx.chrome_lock = threading.Lock()
     ctx.chrome = None
     if args.chrome:
+        sys.path.insert(0, str(ROOT / "tools/bench"))
         from compare_chromium import find_chrome
         ctx.chrome = Path(args.chrome) if args.chrome != "auto" else find_chrome()
         if not ctx.chrome or not os.access(ctx.chrome, os.X_OK):

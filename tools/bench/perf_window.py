@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure the windowed Gust app: launch-to-first-paint and steady-state memory.
 
-Launches the packaged app (build it first with ./scripts/package.sh) with
+Launches the packaged app (build it first with ./tools/package/package.sh) with
 GUST_TIMING=1, waits for the first drawn or presented frame, lets the process
 settle, then reads memory for the whole process set:
 
@@ -11,7 +11,7 @@ settle, then reads memory for the whole process set:
 * with --chrome, a headed Chrome-for-Testing run on the same URL for scale.
 
 Two memory figures are reported per process set. "rss" is what `ps` shows and
-is what scripts/perf_gate.py uses; it counts every resident page of shared
+is what tools/bench/perf_gate.py uses; it counts every resident page of shared
 system frameworks, so it overstates a process that merely links AppKit.
 "footprint" is the kernel's physical footprint (the number Activity Monitor
 calls Memory): dirty, compressed and graphics memory owned by the process.
@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_INTERVAL = 0.02
 PAINT_KEYS = ("launch_to_draw_ns", "launch_to_present_ns")
 
@@ -217,18 +217,18 @@ def main():
     p.add_argument("--samples", type=int, default=5)
     p.add_argument("--settle", type=float, default=3.0, help="seconds to wait after first paint before reading memory")
     p.add_argument("--timeout", type=float, default=30.0)
-    p.add_argument("--package", action="store_true", help="run scripts/package.sh first")
+    p.add_argument("--package", action="store_true", help="run tools/package/package.sh first")
     p.add_argument("--chrome", nargs="?", const="auto", default=None,
                    help="also measure a headed Chrome for Testing (optionally give its path)")
     p.add_argument("--output", type=Path, default=ROOT / "target/perf-window.json")
     args = p.parse_args()
 
     if args.package:
-        subprocess.run([str(ROOT / "scripts/package.sh")], check=True)
+        subprocess.run([str(ROOT / "tools/package/package.sh")], check=True)
     app = args.app.resolve()
     binary = app / "Contents/MacOS/Gust"
     if not binary.is_file():
-        p.error(f"{binary} not found; run ./scripts/package.sh first (or pass --package)")
+        p.error(f"{binary} not found; run ./tools/package/package.sh first (or pass --package)")
     bundle = str(app)
 
     rows = []
@@ -262,7 +262,7 @@ def main():
     report = {"gust": summary, "samples": rows}
     if args.chrome:
         if args.chrome == "auto":
-            sys.path.insert(0, str(ROOT / "scripts"))
+            sys.path.insert(0, str(ROOT / "tools/bench"))
             from compare_chromium import find_chrome  # noqa: E402
             chrome = find_chrome()
         else:

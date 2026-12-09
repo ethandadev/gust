@@ -1,6 +1,6 @@
 {
   "wpt_revision": "8a337612f8df25e899a88d9af66bac36e347d22a",
-  "note": "Minimum acceptable results; scripts/wpt_runner.py --check-baseline fails on any decrease.",
+  "note": "Minimum acceptable results; tools/test/wpt_runner.py --check-baseline fails on any decrease.",
   "groups": {
     "url": {
       "files_passing": 0,

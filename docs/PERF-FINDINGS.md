@@ -1,7 +1,7 @@
 # Performance findings
 
 Measured on one Apple Silicon Mac (macOS 26, Xcode 26 toolchain), release
-build, `scripts/perf_gate.py` and `scripts/perf_precise.py`. Numbers are medians
+build, `tools/bench/perf_gate.py` and `tools/bench/perf_precise.py`. Numbers are medians
 unless noted. Chromium is the Playwright headless build found by
 `compare_chromium.find_chrome()`.
 
@@ -11,7 +11,7 @@ other agents are editing, written so they can be applied after the merge.
 
 ## Baseline (before any change)
 
-`python3 scripts/perf_gate.py --samples 15`, 800x600 fixtures:
+`python3 tools/bench/perf_gate.py --samples 15`, 800x600 fixtures:
 
 | Fixture | Metric | Gust | Chromium | Ratio |
 |---|---|---|---|---|
@@ -23,7 +23,7 @@ other agents are editing, written so they can be applied after the merge.
 Both targets (<= 0.75x) are already met by more than 10x on both fixtures
 before any change. The gate's sampled RSS under-counts Gust: the process lives
 ~20 ms, so a 10 ms `ps` poll sees only a few points. The kernel's exact
-`ru_maxrss` (via `scripts/perf_precise.py`, which uses `wait4`) is 24-26 MiB
+`ru_maxrss` (via `tools/bench/perf_precise.py`, which uses `wait4`) is 24-26 MiB
 for a screenshot run, still about 2.5% of Chromium's 970 MiB tree.
 
 Where the ~20 ms of a cold `gust screenshot` goes (`GUST_TIMING=1`, a
@@ -94,7 +94,7 @@ Both were measured, did not help, and were removed.
   at 2.1-2.5 ms. Nothing useful overlaps: layout after the first paragraph is
   under 2 ms and contends on the same Core Text locks.
 
-### 4. Windowed app: `scripts/perf_window.py`
+### 4. Windowed app: `tools/bench/perf_window.py`
 
 New script. Launches `Gust.app/Contents/MacOS/Gust browse <url>` with
 `GUST_TIMING=1`, waits for the first draw, settles 3 s, then reads RSS (`ps`),
@@ -125,7 +125,7 @@ keyboard events and Accessibility permission.
 All numbers are release builds on this machine, baseline = the app built from
 the commit before this pass. Pixel output was checked for every change: 104
 screenshots (the fixtures plus ten real pages, four viewports) are byte
-identical before and after, and `scripts/compare_layout.py` reports the same
+identical before and after, and `tools/compat/compare_layout.py` reports the same
 2.87% mean mismatch against Chrome.
 
 | area | before | after |
@@ -205,7 +205,7 @@ volatile-purgeable 8 MiB blocks, one per 1840x1104 frame copy). The
 CPU-presentation path alone (`GUST_RENDERER=cpu`) reaches 239 MiB. RSS
 barely moves, so `ps`-based gates never see it.
 
-**Isolated repro:** `scripts/perf_canvas_repro.m` (same pixels, same
+**Isolated repro:** `tools/bench/perf_canvas_repro.m` (same pixels, same
 `CGImageCreate` over a `CFData` provider, same view setup):
 
 | variant | steady footprint | lifetime peak |
@@ -221,7 +221,7 @@ setting `image` and calling `setNeedsDisplay:`; keep `drawRect:` for the
 non-layer fallback. Core Animation then uploads the bitmap once instead of
 drawing it through Core Graphics tile by tile. Expected: peak footprint 412 ->
 about 100 MiB in windowed mode and a faster first paint. This must be
-re-verified in the real app after the change with `scripts/perf_window.py`.
+re-verified in the real app after the change with `tools/bench/perf_window.py`.
 
 ### B. Metal presenter never reports a presented frame in this environment (now opt-in)
 
@@ -235,7 +235,7 @@ opaque layer, no colorspace, or `displaySyncEnabled = NO`. So it is not
 example an agent-launched process without a WindowServer GPU connection). The
 Metal path itself also adds a ~140 MiB footprint transient in the harness
 (8 MiB staging buffer plus drawable swapchain), which could not be validated
-on a working display. Re-run `scripts/perf_window.py` from a normal
+on a working display. Re-run `tools/bench/perf_window.py` from a normal
 interactive Terminal before drawing conclusions about the Metal path, and do
 not change `metal.m` until it can be checked there.
 
@@ -251,12 +251,12 @@ ImageIO, or `dlopen` the window frameworks from `apple::run_browser`
 (touches `src/apple.rs`, `src/main.rs`, `platform/macos/window/app.m`). Worth about 1.5-2 ms
 of the 18 ms headless run; low priority since the target is met 11x over.
 
-### D. scripts/perf_gate.py cannot see sub-10 ms changes or Gust's real memory
+### D. tools/bench/perf_gate.py cannot see sub-10 ms changes or Gust's real memory
 
 - It polls every 10 ms and `time.sleep(0.01)` granularity means a ~20 ms
   process is timed to roughly +-10 ms: the 2.4 ms PNG win is invisible
   (0.039 s before and after). Gust's own `GUST_TIMING` totals and
-  `scripts/perf_precise.py` resolve it.
+  `tools/bench/perf_precise.py` resolve it.
 - Peak RSS for Gust is a handful of `ps` samples (8.7-10 MiB) while the
   kernel's `ru_maxrss` is 24-25 MiB (still 2.5% of Chromium). A more faithful
   gate would take Gust's number from `wait4` rusage and keep the sampled tree
@@ -273,9 +273,9 @@ numbers; only fixtures with much more content would show it.
 
 ## Page-load pipeline (windowed app)
 
-Measured with `scripts/perf_load.py` (interleaved A/B launches of two packaged
-bundles on real HTTPS pages), `scripts/perf_window.py` and
-`scripts/perf_modules.py` (local HTTPS fixture with per-response latency, driven
+Measured with `tools/bench/perf_load.py` (interleaved A/B launches of two packaged
+bundles on real HTTPS pages), `tools/bench/perf_window.py` and
+`tools/bench/perf_modules.py` (local HTTPS fixture with per-response latency, driven
 through the real window with `GUST_TEST_FIXTURE_ROOT`). Medians; real sites are
 noisy, so only differences that held across repeated runs are listed.
 

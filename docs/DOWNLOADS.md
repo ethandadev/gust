@@ -107,7 +107,7 @@ connections only add handshakes and a little overhead (unthrottled loopback: 0.3
 Extra pieces start about one round trip after the first response, and the first connection may
 receive some bytes beyond its share before it is cancelled (bounded by the receive buffer).
 
-Measured with `python3 scripts/bench_download.py` (16 MiB, loopback HTTPS, median of 3 runs):
+Measured with `python3 tools/bench/bench_download.py` (16 MiB, loopback HTTPS, median of 3 runs):
 
 | Per-connection limit | 1 conn | 2 conns | 4 conns | 8 conns allowed (6 per host) |
 | --- | --- | --- | --- | --- |
@@ -244,13 +244,13 @@ These environment variables exist for scripted runs. Do not set them in normal u
 ### Checking it in the real app
 
 ```
-./scripts/package.sh
-python3 scripts/verify_downloads_app.py
+./tools/package/package.sh
+python3 tools/test/verify_downloads_app.py
 ```
 
 The script starts `tests/support/download_fixture.py`, launches the packaged app against it, and
 drives it with real key and mouse events (it needs Screen Recording and permission to post events,
-like `scripts/capture_window.py`). It checks the saved bytes, the quarantine attribute, pause and
+like `tools/test/capture_window.py`). It checks the saved bytes, the quarantine attribute, pause and
 resume, Cmd-Shift-J and Cmd-J, Option-click, cancel / retry, the dangerous-file confirmation, quit
 and relaunch with a Range resume, and writes screenshots to `target/downloads-app/`.
 
@@ -282,7 +282,7 @@ middle of a piece (each piece must be requested again from its saved position an
 before it), forged piece lists, cancel, the size cap, and every misbehaving server in the
 fallback list above (ETag changes, ignored Range, wrong Content-Range) plus servers that
 must not be segmented (no ranges, weak ETag, Last-Modified only, chunked, small).
-`scripts/bench_download.py` prints single against segmented throughput.
+`tools/bench/bench_download.py` prints single against segmented throughput.
 `tests/support/downloads_manager.rs` runs the manager against
 `tests/support/download_fixture.py`, a loopback HTTPS server (Python 3 and the
 macOS OpenSSL command, with a temporary certificate). The server supports Range and

@@ -4,9 +4,9 @@
 The fixture serves one page whose entry module imports a binary tree of modules. Every module
 response is delayed by --delay-ms, as a distant server would be, so the time to first paint is
 dominated by how the loader schedules the 31 requests. It uses the same test-only trust hook as
-scripts/verify_downloads_app.py (GUST_TEST_FIXTURE_ROOT: one extra root, loopback hosts only).
+tools/test/verify_downloads_app.py (GUST_TEST_FIXTURE_ROOT: one extra root, loopback hosts only).
 
-    python3 scripts/perf_modules.py --app base=/path/A/Gust.app --app new=target/release/Gust.app
+    python3 tools/bench/perf_modules.py --app base=/path/A/Gust.app --app new=target/release/Gust.app
 
 Bundles are interleaved so drift hits all of them equally.
 """
@@ -24,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 from https_fixture import make_certificates  # noqa: E402
 

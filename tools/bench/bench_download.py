@@ -5,9 +5,9 @@ It runs the real native manager (platform/macos/net/downloads.m) against the loo
 (tests/support/download_fixture.py) through an ignored cargo test, once for every
 combination of per-connection throttle and connection limit, and prints a table:
 
-    python3 scripts/bench_download.py                # 16 MiB, three throttles, 1/2/4/8 connections
-    python3 scripts/bench_download.py --quick        # 8 MiB, one throttle, 1 and 4 connections
-    python3 scripts/bench_download.py --size-mib 64 --rates 0,1000000 --runs 3
+    python3 tools/bench/bench_download.py                # 16 MiB, three throttles, 1/2/4/8 connections
+    python3 tools/bench/bench_download.py --quick        # 8 MiB, one throttle, 1 and 4 connections
+    python3 tools/bench/bench_download.py --size-mib 64 --rates 0,1000000 --runs 3
 
 "Connections" is the limit given to the manager; 1 is the old single-stream behavior. A
 throttle of 0 means unthrottled loopback. What the numbers say, and what they do not:
@@ -32,7 +32,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 LINE = re.compile(
     r"BENCH rate=(\d+) connections=(\d+) run=(\d+) bytes=(\d+) seconds=([0-9.]+)"
 )

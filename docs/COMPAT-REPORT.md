@@ -1,7 +1,7 @@
 # Gust real-world compatibility report
 
-Generated 2026-12-09 06:39 UTC by `scripts/compat_corpus.py` (source revision `3e1cb40`, Gust binary sha256 `1f7dab387d46`).
-Regenerate with `python3 scripts/compat_corpus.py` (see docs/TESTING.md). This file is generated; edit `docs/compat-sites.txt` or the script instead.
+Generated 2026-12-09 06:39 UTC by `tools/compat/compat_corpus.py` (source revision `3e1cb40`, Gust binary sha256 `1f7dab387d46`).
+Regenerate with `python3 tools/compat/compat_corpus.py` (see docs/TESTING.md). This file is generated; edit `docs/compat-sites.txt` or the script instead.
 
 ## Result
 

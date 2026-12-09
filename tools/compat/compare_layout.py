@@ -17,9 +17,10 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from compare_chromium import CHROME_FLAGS, HEIGHT, WIDTH, find_chrome
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+from compare_chromium import CHROME_FLAGS, HEIGHT, WIDTH, find_chrome  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 THRESHOLD = 40  # summed absolute channel difference that counts as a mismatch
 
 

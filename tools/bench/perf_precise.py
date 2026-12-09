@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Precise per-process wall time and exact peak RSS for Gust headless runs.
 
-scripts/perf_gate.py samples `ps` every 10 ms, which under-counts a process
+tools/bench/perf_gate.py samples `ps` every 10 ms, which under-counts a process
 that lives for ~20 ms. Gust's headless screenshot runs in a single process, so
 wait4() gives the kernel's exact ru_maxrss. This script reports that, plus the
 cost of a no-op invocation (`--help`) so startup floor and render cost can be

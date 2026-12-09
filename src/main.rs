@@ -319,7 +319,7 @@ fn browse(executable: &Path, bundled: bool, url: &str, started: Instant) -> Resu
 
     let bundle = executable.with_file_name("Gust.app");
     if !bundle.is_dir() {
-        return Err("build the macOS app with ./scripts/package.sh first".into());
+        return Err("build the macOS app with ./tools/package/package.sh first".into());
     }
     let mut command = Command::new("/usr/bin/open");
     command.arg("-n").arg(&bundle);

@@ -9,7 +9,7 @@ third-party runtime libraries.
 ## Build and open
 
 ```sh
-./scripts/package.sh
+./tools/package/package.sh
 ./target/release/gust browse https://example.com/
 ```
 
@@ -72,7 +72,7 @@ appended by the sandboxed renderer produces a decoded native video frame.
 
 ```sh
 cargo build --release --locked
-python3 scripts/benchmark.py
+python3 tools/bench/benchmark.py
 ```
 
 The benchmark reports headless timing on fixed local fixtures and saves
@@ -87,17 +87,17 @@ open -n -a "$PWD/target/release/Gust.app" --env GUST_TIMING=1 \
 ```
 
 Window timing records the first AppKit draw or Metal presentation. Run
-`python3 scripts/compare_chromium.py` for the static PNG comparison and
-`python3 scripts/compare_interaction.py` for the warm click comparison. These
+`python3 tools/bench/compare_chromium.py` for the static PNG comparison and
+`python3 tools/bench/compare_interaction.py` for the warm click comparison. These
 are controlled fixture measurements, including PNG output and automation costs.
 
 On a logged-in macOS desktop with screen recording access, run
-`python3 scripts/capture_window.py` to capture the native window after its
+`python3 tools/test/capture_window.py` to capture the native window after its
 first rendered frame. With permission to post keyboard events, check that the
 window keeps drawing during a burst of scroll input with the following command.
 
 ```sh
-python3 scripts/capture_window.py --scroll \
+python3 tools/test/capture_window.py --scroll \
   --url https://www.rfc-editor.org/rfc/rfc1034.html
 ```
 

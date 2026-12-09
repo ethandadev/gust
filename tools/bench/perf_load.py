@@ -6,7 +6,7 @@ GUST_TIMING navigation_to_draw_ns / navigation_to_present_ns line, then quits
 the process. Several app bundles can be compared. Samples are interleaved
 (A, B, A, B, ...) so that network drift hits all bundles equally.
 
-    python3 scripts/perf_load.py --app A=/path/A/Gust.app --app B=target/release/Gust.app \
+    python3 tools/bench/perf_load.py --app A=/path/A/Gust.app --app B=target/release/Gust.app \
         --samples 10 https://example.com/ https://news.ycombinator.com/
 
 Real HTTPS sites are noisy; compare medians over many interleaved samples.
@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PAINT_KEYS = ("navigation_to_present_ns", "navigation_to_draw_ns")
 
 

@@ -1,6 +1,6 @@
 # React compatibility probe
 
-Run `cargo build --release --locked` and then `python3 scripts/react_compat.py`.
+Run `cargo build --release --locked` and then `python3 tools/test/react_compat.py`.
 The script requires Node/npm, Chrome (or `--chrome PATH`), and macOS `sips`.
 It uses `npm ci` with the checked-in lockfile and installs exclusively under
 `target/react-compat`; npm needs network access on a cold cache. The production

@@ -37,7 +37,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from gust_proc import ROOT, find_gust, run_limited, text  # noqa: E402
 
 FIXTURES = ROOT / "fixtures"
@@ -520,7 +520,7 @@ def save_finding(args, record, gust):
     stem = f"seed{args.seed}-case{record['index']}-{record['kind']}-{record['failure'].replace(':', '_')}"
     saved = FINDINGS / (stem + record["input"].suffix)
     shutil.copyfile(record["input"], saved)
-    replay = f"python3 scripts/fuzz_smoke.py --seed {args.seed} --replay {args.seed}:{record['index']}"
+    replay = f"python3 tools/test/fuzz_smoke.py --seed {args.seed} --replay {args.seed}:{record['index']}"
     (FINDINGS / (stem + ".txt")).write_text(
         f"failure: {record['failure']}\nreturncode: {record['returncode']}\nmax RSS: {record['maxrss_mb']} MB\n"
         f"command: {' '.join(record['argv'])}\nreplay: {replay}\ninput: {saved}\nstderr tail:\n{record['stderr']}\n")

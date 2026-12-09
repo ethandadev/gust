@@ -5,7 +5,7 @@ Full-window capture requires a logged-in macOS desktop and Screen Recording
 permission for the calling terminal. A capture without keyboard exercises
 falls back to Gust's native content-view PNG, which omits the AppKit title bar.
 Tab and scroll exercises also require permission to post keyboard events.
-Build and sign the app first with ./scripts/package.sh.
+Build and sign the app first with ./tools/package/package.sh.
 
 The --scroll check posts Down Arrow events directly to Gust's process.
 Use it with a long page such as https://www.rfc-editor.org/rfc/rfc1034.html.
@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 FRAME = re.compile(r'"navigation_to_(?:draw|present)_ns"')
 SWIFT = '''import AppKit
 import Carbon.HIToolbox
@@ -258,7 +258,7 @@ def main():
     args = parser.parse_args()
     binary = args.app / 'Contents/MacOS/Gust'
     if not binary.is_file():
-        parser.error(f'{binary} not found. Run ./scripts/package.sh first.')
+        parser.error(f'{binary} not found. Run ./tools/package/package.sh first.')
     env = os.environ.copy()
     env['GUST_TIMING'] = '1'
     env.pop('GUST_SNAPSHOT_PATH', None)

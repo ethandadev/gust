@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GUST = ROOT / "target/release/gust"
 
 # ru_maxrss is bytes on macOS and kilobytes on Linux.
