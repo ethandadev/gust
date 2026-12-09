@@ -598,6 +598,7 @@ impl RenderDocument {
                 .as_ref()
                 .is_some_and(script::ScriptState::has_click_handlers);
             let content_height = layout.block(0, 0.0, 0.0, viewport.0)?.max(viewport.1);
+            *self.page.rects.borrow_mut() = std::mem::take(&mut layout.rects);
             *cache = Some(DisplayList {
                 viewport,
                 background: page_background(layout_nodes, &styles, self.dark.get()),
@@ -944,6 +945,8 @@ struct Layout<'a> {
     escaped_bottom: Option<Margin>,
     /// Border-box width of the box most recently laid out by `block_with_link`.
     last_outer_width: f64,
+    /// Border boxes of the laid-out elements, for scripts' geometry queries.
+    rects: HashMap<usize, [f64; 4]>,
 }
 
 struct Flow {
@@ -1164,6 +1167,7 @@ impl<'a> Layout<'a> {
             fixed_links: Vec::new(),
             escaped_bottom: None,
             last_outer_width: 0.0,
+            rects: HashMap::new(),
         }
     }
 
@@ -1176,6 +1180,23 @@ impl<'a> Layout<'a> {
     }
 
     fn block_with_link(
+        &mut self,
+        index: usize,
+        x: f64,
+        y: f64,
+        available: f64,
+        containing_height: Option<f64>,
+        inherited_link: Option<usize>,
+    ) -> Result<f64, String> {
+        let bottom = self.block_inner(index, x, y, available, containing_height, inherited_link)?;
+        if self.rects.len() < 20_000 && !self.nodes[index].name().is_empty() {
+            self.rects
+                .insert(index, [x, y, self.last_outer_width, (bottom - y).max(0.0)]);
+        }
+        Ok(bottom)
+    }
+
+    fn block_inner(
         &mut self,
         index: usize,
         x: f64,

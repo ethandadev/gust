@@ -1,5 +1,6 @@
 mod canvas2d;
 mod classes;
+mod dom_ops;
 mod media;
 mod mse;
 mod native;
@@ -39,6 +40,13 @@ const CHILD_NODES: u64 = 1 << 33;
 const LIST: u64 = 1 << 34;
 const LAST_COLLECTION: u64 = LIST + 1023;
 const STYLE: u64 = 1 << 36;
+/// `element.attributes`, `element.classList` and `element.dataset` of node `n` are the host
+/// objects `ATTRS + n`, `CLASS_LIST + n` and `DATASET + n`; an `Attr` is `ATTR_OBJECT +
+/// n * 256 + index`.
+const ATTRS: u64 = 1 << 35;
+const ATTR_OBJECT: u64 = (1 << 35) + (1 << 30);
+const CLASS_LIST: u64 = 1 << 37;
+const DATASET: u64 = 1 << 38;
 const STYLE_END: u64 = STYLE + MAX_RETAINED_NODES as u64;
 
 const ID: u64 = 1;
@@ -176,6 +184,13 @@ struct HostState {
     /// Properties of `window` or `document` whose assignment the library handles.
     accessors: Vec<(u64, String)>,
     deferred_sets: Vec<(u64, String, Value)>,
+    /// `document.cookie` as the page sees it, in order.
+    cookies: Vec<(String, String)>,
+    /// Shadow root stand-ins by host element.
+    shadow_roots: HashMap<NodeId, NodeId>,
+    next_list: usize,
+    /// The cascade of the whole document, by (revision, viewport width, dark).
+    computed: Option<((u64, u64, bool), Vec<crate::css::Style>)>,
 }
 
 /// A navigation the page asked for (`location.assign`, `location.href = ...`, `reload`).
@@ -255,6 +270,11 @@ pub struct PageInfo {
     pub dark: bool,
     /// `localStorage` of the document's origin when it was loaded.
     pub local_storage: Vec<(String, String)>,
+    /// `document.cookie` of the page when it loaded (`a=b; c=d`).
+    pub cookie: String,
+    /// Border boxes (x, y, width, height) of laid-out elements, by node id. The renderer
+    /// refreshes it after every layout; scripts read the last layout's geometry.
+    pub rects: std::rc::Rc<std::cell::RefCell<HashMap<usize, [f64; 4]>>>,
 }
 
 impl Default for PageInfo {
@@ -267,6 +287,8 @@ impl Default for PageInfo {
             referrer: String::new(),
             dark: false,
             local_storage: Vec::new(),
+            cookie: String::new(),
+            rects: Default::default(),
         }
     }
 }
@@ -318,11 +340,25 @@ pub(super) fn run_with_modules(
             pending_errors: Vec::new(),
             time_origin: Instant::now(),
             protos: HashMap::new(),
-            page,
+            page: page.clone(),
             net: net::NetState::default(),
             outbox: Outbox::default(),
             accessors: Vec::new(),
             deferred_sets: Vec::new(),
+            cookies: page
+                .cookie
+                .split(';')
+                .filter_map(|part| {
+                    let part = part.trim();
+                    (!part.is_empty()).then(|| match part.split_once('=') {
+                        Some((name, value)) => (name.trim().to_owned(), value.trim().to_owned()),
+                        None => (String::new(), part.to_owned()),
+                    })
+                })
+                .collect(),
+            shadow_roots: HashMap::new(),
+            next_list: 0,
+            computed: None,
         },
     };
     let mut host = DocumentHost {
@@ -384,6 +420,17 @@ pub(super) fn run_with_modules(
             errors.push(error.to_string());
         }
         flush_microtasks(&mut state.realm, &mut host, &mut errors);
+    }
+    // The document has been parsed and every script has run: DOMContentLoaded and load.
+    if let Some(entry) = host.state.entries.get("loaded").cloned() {
+        if let Err(error) = state.realm.call(entry, Value::Undefined, &[], &mut host) {
+            errors.push(error.to_string());
+        }
+        let mut late = Vec::new();
+        flush_microtasks(&mut state.realm, &mut host, &mut late);
+        // A runaway microtask chain was already reported while the scripts ran.
+        late.retain(|error| !errors.contains(error));
+        errors.extend(late);
     }
     (state, errors)
 }
@@ -672,23 +719,36 @@ fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut
                 .map(|error| error.to_string()),
         );
         mse::checkpoint(realm, host, errors);
-        let sets = std::mem::take(&mut host.state.deferred_sets);
-        let entry = host.state.entries.get("accessorSet").cloned();
-        match (sets.is_empty(), entry) {
-            (false, Some(entry)) => {
-                for (object, name, value) in sets {
-                    let owner = if object == 0 { "document" } else { "window" };
-                    if let Err(error) = realm.call(
-                        entry.clone(),
-                        Value::Undefined,
-                        &[Value::String(owner.into()), Value::String(name), value],
-                        host,
-                    ) {
-                        errors.push(error.to_string());
-                    }
+        let mut worked = false;
+        if let Some(log) = host.document.take_mutations() {
+            if let Some(entry) = host.state.entries.get("mutations").cloned() {
+                worked = true;
+                if let Err(error) = realm.call(entry, Value::Undefined, &[Value::String(log)], host)
+                {
+                    errors.push(error.to_string());
                 }
             }
-            _ => break,
+        }
+        let sets = std::mem::take(&mut host.state.deferred_sets);
+        if let (false, Some(entry)) = (
+            sets.is_empty(),
+            host.state.entries.get("accessorSet").cloned(),
+        ) {
+            worked = true;
+            for (object, name, value) in sets {
+                let owner = if object == 0 { "document" } else { "window" };
+                if let Err(error) = realm.call(
+                    entry.clone(),
+                    Value::Undefined,
+                    &[Value::String(owner.into()), Value::String(name), value],
+                    host,
+                ) {
+                    errors.push(error.to_string());
+                }
+            }
+        }
+        if !worked {
+            break;
         }
     }
     errors.append(&mut host.state.pending_errors);
@@ -851,6 +911,9 @@ impl Host for DocumentHost<'_> {
         }
         if let Some(method) = self.js_method(object, name) {
             return Ok(method);
+        }
+        if let Some(value) = self.get_ext(object, name)? {
+            return Ok(value);
         }
         if object == WINDOW {
             if let Some(constructor) = dom_constructor(name) {
@@ -1079,6 +1142,9 @@ impl Host for DocumentHost<'_> {
                 };
                 return self.document.set_attribute(id, "style", text);
             }
+        }
+        if self.set_ext(object, name, &value)? {
+            return Ok(());
         }
         if let Some(node) = self.document.node(object as NodeId) {
             match name {
@@ -1533,6 +1599,31 @@ impl DocumentHost<'_> {
             if let Some(node) = self.document.node(object as NodeId) {
                 return classes::chain(&node.kind, node.name());
             }
+        }
+        if canvas2d_node(object).is_some() {
+            return ["CanvasRenderingContext2D", "", "", "", "", ""];
+        }
+        if self.owner_of(object).is_some() {
+            let class = match dom_ops::view_kind(object) {
+                Some(dom_ops::View::Attributes) => "NamedNodeMap",
+                Some(dom_ops::View::Dataset) => "DOMStringMap",
+                _ => "DOMTokenList",
+            };
+            return [class, "", "", "", "", ""];
+        }
+        if (CHILDREN..=LAST_COLLECTION).contains(&object) {
+            return [
+                if object >= CHILD_NODES {
+                    "NodeList"
+                } else {
+                    "HTMLCollection"
+                },
+                "",
+                "",
+                "",
+                "",
+                "",
+            ];
         }
         [""; 6]
     }
@@ -2055,15 +2146,27 @@ impl DocumentHost<'_> {
     }
 
     fn save_collection(&mut self, nodes: Vec<NodeId>) -> Result<Value, String> {
-        if nodes.len() > MAX_RETAINED_NODES - self.state.retained_nodes
-            || self.state.lists.len() >= 1024
-        {
+        if nodes.len() > MAX_RETAINED_NODES {
             return Err("DOM collection limit exceeded".into());
         }
-        let id = LIST + self.state.lists.len() as u64;
-        self.state.retained_nodes += nodes.len();
-        self.state.lists.push(nodes);
-        Ok(Value::HostObject(id))
+        // A ring: pages create a collection per query, and old ones are rarely kept.
+        let slot = self.state.next_list % 1024;
+        self.state.next_list += 1;
+        if slot < self.state.lists.len() {
+            self.state.retained_nodes -= self.state.lists[slot].len();
+            if nodes.len() > MAX_RETAINED_NODES - self.state.retained_nodes {
+                return Err("DOM collection limit exceeded".into());
+            }
+            self.state.retained_nodes += nodes.len();
+            self.state.lists[slot] = nodes;
+        } else {
+            if nodes.len() > MAX_RETAINED_NODES - self.state.retained_nodes {
+                return Err("DOM collection limit exceeded".into());
+            }
+            self.state.retained_nodes += nodes.len();
+            self.state.lists.push(nodes);
+        }
+        Ok(Value::HostObject(LIST + slot as u64))
     }
 }
 
@@ -2258,6 +2361,8 @@ fn canvas_dimension(node: &super::html::Node, name: &str, default: u32) -> u32 {
 mod library_tests;
 #[cfg(test)]
 mod tests_blob;
+#[cfg(test)]
+mod tests_dom;
 #[cfg(test)]
 mod tests_net;
 #[cfg(test)]

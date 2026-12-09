@@ -220,6 +220,7 @@ const EXTRA_CLASSES: &[&str] = &[
     "HTMLCollection",
     "NamedNodeMap",
     "CSSStyleDeclaration",
+    "CanvasRenderingContext2D",
 ];
 
 /// Classes whose `prototype` objects the page library builds, parents before children.
@@ -318,7 +319,10 @@ pub(super) fn chain(kind: &Kind, tag: &str) -> [&'static str; 6] {
             push("Text");
             push("CharacterData");
         }
-        Kind::Element { .. } if comment => push("CharacterData"),
+        Kind::Element { .. } if comment => {
+            push("Comment");
+            push("CharacterData");
+        }
         Kind::Element { .. } if tag == "#document-fragment" => push("DocumentFragment"),
         Kind::Element { .. } => {
             if let Some(class) = tag_class(tag) {

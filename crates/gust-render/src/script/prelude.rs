@@ -21,6 +21,8 @@ const LIBRARY: &str = concat!(
     include_str!("prelude/fetch.js"),
     "\n",
     include_str!("prelude/window.js"),
+    "\n",
+    include_str!("prelude/dom.js"),
     "\n})(window, __gust);\n",
 );
 

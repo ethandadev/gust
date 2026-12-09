@@ -8,6 +8,10 @@ const MAX_EXTERNAL_STYLESHEETS: usize = 32;
 
 pub type NodeId = usize;
 
+/// Tag names of the pseudo-elements that stand for comments and document fragments.
+pub(super) const COMMENT: &str = "#comment";
+pub(super) const FRAGMENT: &str = "#document-fragment";
+
 pub enum PageScript {
     Inline(String),
     External {
@@ -27,6 +31,11 @@ pub struct Document {
     pub(super) nodes: Vec<Node>,
     retained_mutation_bytes: usize,
     pub(super) input_values: HashMap<NodeId, String>,
+    /// Bumped by every change to the tree, attributes or text.
+    pub(super) revision: u64,
+    /// Mutation records (as JSON) for `MutationObserver`, kept only once one observes.
+    recording: bool,
+    mutation_log: Vec<String>,
 }
 
 impl Document {
@@ -41,6 +50,9 @@ impl Document {
             nodes: html::parse(input)?,
             retained_mutation_bytes: bytes.len(),
             input_values: HashMap::new(),
+            revision: 0,
+            recording: false,
+            mutation_log: Vec::new(),
         })
     }
 
@@ -246,12 +258,15 @@ impl Document {
     }
 
     pub fn set_text_content(&mut self, id: NodeId, text: String) -> Result<(), String> {
+        self.revision += 1;
         let node = self.node(id).ok_or("Invalid node")?;
         match node.kind {
             Kind::Root => Ok(()),
             Kind::Text(_) => {
                 self.reserve(0, text.len())?;
+                let old = self.character_data(id);
                 self.nodes[id].kind = Kind::Text(text);
+                self.record_character_data(id, old);
                 Ok(())
             }
             Kind::Element { .. } => {
@@ -260,13 +275,15 @@ impl Document {
                 } else {
                     Some(self.create_text(text)?)
                 };
-                for child in std::mem::take(&mut self.nodes[id].children) {
+                let removed = std::mem::take(&mut self.nodes[id].children);
+                for &child in &removed {
                     self.nodes[child].parent = None;
                 }
                 if let Some(child) = replacement {
                     self.nodes[child].parent = Some(id);
                     self.nodes[id].children.push(child);
                 }
+                self.record_child_list(id, replacement.as_slice(), &removed, None, None);
                 Ok(())
             }
         }
@@ -287,6 +304,7 @@ impl Document {
     }
 
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: String) -> Result<(), String> {
+        self.revision += 1;
         let name = valid_name(name)?;
         if !matches!(
             self.node(id).map(|node| &node.kind),
@@ -296,23 +314,36 @@ impl Document {
         }
 
         self.reserve(0, name.len().saturating_add(value.len()))?;
+        let mut previous = None;
         if let Kind::Element { attributes, .. } = &mut self.nodes[id].kind {
             if let Some((_, old)) = attributes.iter_mut().find(|(key, _)| key == &name) {
-                *old = value;
+                previous = Some(std::mem::replace(old, value));
             } else {
-                attributes.push((name, value));
+                attributes.push((name.clone(), value));
             }
+        }
+        if !name.starts_with('#') {
+            self.record_attribute(id, &name, previous);
         }
         Ok(())
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) {
+        self.revision += 1;
+        let mut previous = None;
         if let Some(Node {
             kind: Kind::Element { attributes, .. },
             ..
         }) = self.nodes.get_mut(id)
         {
+            previous = attributes
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone());
             attributes.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+        }
+        if previous.is_some() {
+            self.record_attribute(id, &name.to_ascii_lowercase(), previous);
         }
     }
 
@@ -355,6 +386,16 @@ impl Document {
         if !matches!(node.kind, Kind::Element { .. }) || child == 0 || self.node(child).is_none() {
             return Err("Invalid child insertion".into());
         }
+        if self.nodes[child].name() == FRAGMENT {
+            if self.contains(child, parent) {
+                return Err("A node cannot contain itself".into());
+            }
+            for item in std::mem::take(&mut self.nodes[child].children) {
+                self.nodes[item].parent = None;
+                self.insert_before(parent, item, reference)?;
+            }
+            return Ok(());
+        }
         if reference.is_some_and(|id| self.node(id).is_none_or(|node| node.parent != Some(parent)))
         {
             return Err("Reference node is not a child".into());
@@ -376,6 +417,11 @@ impl Document {
         });
         self.nodes[child].parent = Some(parent);
         self.nodes[parent].children.insert(index, child);
+        self.revision += 1;
+        if self.recording {
+            let (previous, next) = self.neighbours(parent, child);
+            self.record_child_list(parent, &[child], &[], previous, next);
+        }
         Ok(())
     }
 
@@ -410,12 +456,15 @@ impl Document {
     }
 
     pub fn remove(&mut self, child: NodeId) {
+        self.revision += 1;
         if let Some(parent) = self
             .nodes
             .get_mut(child)
             .and_then(|node| node.parent.take())
         {
+            let (previous, next) = self.neighbours(parent, child);
             self.nodes[parent].children.retain(|&id| id != child);
+            self.record_child_list(parent, &[], &[child], previous, next);
         }
     }
 
@@ -463,9 +512,10 @@ impl Document {
         let old_len = node.children.len();
         self.insert_fragment(element, old_len, contents)?;
         let old: Vec<_> = self.nodes[element].children.drain(..old_len).collect();
-        for id in old {
+        for &id in &old {
             self.nodes[id].parent = None;
         }
+        self.record_child_list(element, &[], &old, None, None);
         Ok(())
     }
 
@@ -475,6 +525,7 @@ impl Document {
         index: usize,
         contents: &str,
     ) -> Result<(), String> {
+        self.revision += 1;
         self.check_capacity(0, contents.len())?;
         let mut fragment = html::parse(contents)?;
         let roots = std::mem::take(&mut fragment[0].children);
@@ -494,9 +545,18 @@ impl Document {
                 }
                 node
             }));
+        let added: Vec<NodeId> = roots.into_iter().map(|id| offset + id).collect();
         self.nodes[parent]
             .children
-            .splice(index..index, roots.into_iter().map(|id| offset + id));
+            .splice(index..index, added.iter().copied());
+        if self.recording {
+            let previous = index.checked_sub(1).map(|i| self.nodes[parent].children[i]);
+            let next = self.nodes[parent]
+                .children
+                .get(index + added.len())
+                .copied();
+            self.record_child_list(parent, &added, &[], previous, next);
+        }
         Ok(())
     }
 
@@ -549,6 +609,417 @@ impl Document {
             parent: None,
         });
         id
+    }
+}
+
+fn escape_text(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn escape_attribute(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn json_string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+const MAX_MUTATION_RECORDS: usize = 20_000;
+
+impl Document {
+    /// Starts or stops keeping mutation records.
+    pub fn record_mutations(&mut self, on: bool) {
+        self.recording = on;
+        if !on {
+            self.mutation_log.clear();
+        }
+    }
+
+    /// The records since the last call, as a JSON array, if there are any.
+    pub fn take_mutations(&mut self) -> Option<String> {
+        if self.mutation_log.is_empty() {
+            return None;
+        }
+        let log = std::mem::take(&mut self.mutation_log);
+        Some(format!("[{}]", log.join(",")))
+    }
+
+    fn neighbours(&self, parent: NodeId, child: NodeId) -> (Option<NodeId>, Option<NodeId>) {
+        let children = &self.nodes[parent].children;
+        match children.iter().position(|&id| id == child) {
+            Some(at) => (
+                at.checked_sub(1).map(|i| children[i]),
+                children.get(at + 1).copied(),
+            ),
+            None => (None, None),
+        }
+    }
+
+    fn record_attribute(&mut self, id: NodeId, name: &str, previous: Option<String>) {
+        if !self.recording || self.mutation_log.len() >= MAX_MUTATION_RECORDS {
+            return;
+        }
+        let mut out = format!("[\"attributes\",{id},");
+        json_string(name, &mut out);
+        out.push(',');
+        match previous {
+            Some(old) => json_string(&old, &mut out),
+            None => out.push_str("null"),
+        }
+        out.push(']');
+        self.mutation_log.push(out);
+    }
+
+    fn record_character_data(&mut self, id: NodeId, previous: Option<String>) {
+        if !self.recording || self.mutation_log.len() >= MAX_MUTATION_RECORDS {
+            return;
+        }
+        let mut out = format!("[\"characterData\",{id},");
+        json_string(&previous.unwrap_or_default(), &mut out);
+        out.push(']');
+        self.mutation_log.push(out);
+    }
+
+    fn record_child_list(
+        &mut self,
+        target: NodeId,
+        added: &[NodeId],
+        removed: &[NodeId],
+        previous: Option<NodeId>,
+        next: Option<NodeId>,
+    ) {
+        if !self.recording
+            || self.mutation_log.len() >= MAX_MUTATION_RECORDS
+            || (added.is_empty() && removed.is_empty())
+        {
+            return;
+        }
+        let list = |ids: &[NodeId]| {
+            ids.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        self.mutation_log.push(format!(
+            "[\"childList\",{target},[{}],[{}],{},{}]",
+            list(added),
+            list(removed),
+            previous.map_or(-1, |id| id as i64),
+            next.map_or(-1, |id| id as i64),
+        ));
+    }
+
+    /// Creates a comment (`#comment`, text in its `data` attribute) or an empty fragment.
+    pub fn create_special(&mut self, name: &'static str, data: String) -> Result<NodeId, String> {
+        self.reserve(1, name.len() + data.len())?;
+        let attributes = if name == COMMENT {
+            vec![("#data".to_owned(), data)]
+        } else {
+            Vec::new()
+        };
+        Ok(self.add(Kind::Element {
+            name: name.to_owned(),
+            attributes,
+        }))
+    }
+
+    pub fn head(&self) -> Option<NodeId> {
+        html::preorder(&self.nodes, 0).find(|&id| self.nodes[id].name() == "head")
+    }
+
+    /// The `data` of a text node or comment.
+    pub fn character_data(&self, id: NodeId) -> Option<String> {
+        let node = self.nodes.get(id)?;
+        match &node.kind {
+            Kind::Text(text) => Some(text.clone()),
+            Kind::Element { .. } if node.name() == COMMENT => {
+                Some(node.attribute("#data").unwrap_or_default().to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_character_data(&mut self, id: NodeId, data: String) -> Result<(), String> {
+        self.revision += 1;
+        self.reserve(0, data.len())?;
+        let old = self.character_data(id);
+        match &mut self.nodes[id].kind {
+            Kind::Text(text) => *text = data,
+            Kind::Element { name, attributes } if name == COMMENT => {
+                attributes.retain(|(key, _)| key != "#data");
+                attributes.push(("#data".to_owned(), data));
+            }
+            _ => return Err("Node has no character data".into()),
+        }
+        self.record_character_data(id, old);
+        Ok(())
+    }
+
+    /// `innerHTML` (children only) or `outerHTML` (the node too).
+    pub fn serialize(&self, id: NodeId, outer: bool) -> String {
+        let mut out = String::new();
+        let mut budget = MAX_DOM_BYTES;
+        if outer {
+            self.serialize_node(id, &mut out, &mut budget, false);
+        } else if let Some(node) = self.nodes.get(id) {
+            let raw = matches!(node.name(), "script" | "style");
+            for &child in &node.children {
+                self.serialize_node(child, &mut out, &mut budget, raw);
+            }
+        }
+        out
+    }
+
+    fn serialize_node(&self, id: NodeId, out: &mut String, budget: &mut usize, raw: bool) {
+        if out.len() > *budget {
+            return;
+        }
+        let node = &self.nodes[id];
+        match &node.kind {
+            Kind::Root => {
+                for &child in &node.children {
+                    self.serialize_node(child, out, budget, false);
+                }
+            }
+            Kind::Text(text) => {
+                if raw {
+                    out.push_str(text);
+                } else {
+                    escape_text(text, out);
+                }
+            }
+            Kind::Element { name, attributes } if name == COMMENT => {
+                out.push_str("<!--");
+                for (key, value) in attributes {
+                    if key == "#data" {
+                        out.push_str(value);
+                    }
+                }
+                out.push_str("-->");
+            }
+            Kind::Element { name, .. } if name == FRAGMENT => {
+                for &child in &node.children {
+                    self.serialize_node(child, out, budget, false);
+                }
+            }
+            Kind::Element { name, attributes } => {
+                out.push('<');
+                out.push_str(name);
+                for (key, value) in attributes {
+                    if key.starts_with('#') {
+                        continue;
+                    }
+                    out.push(' ');
+                    out.push_str(key);
+                    out.push_str("=\"");
+                    escape_attribute(value, out);
+                    out.push('"');
+                }
+                out.push('>');
+                if is_void_element(name) {
+                    return;
+                }
+                let raw = matches!(name.as_str(), "script" | "style");
+                for &child in &node.children {
+                    self.serialize_node(child, out, budget, raw);
+                }
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+            }
+        }
+    }
+
+    /// Copies a node (and its subtree when `deep`) as a detached tree.
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Result<NodeId, String> {
+        let source = self.node(id).ok_or("Invalid node")?;
+        if matches!(source.kind, Kind::Root) {
+            return Err("A document cannot be cloned".into());
+        }
+        let kind = source.kind.clone();
+        let children = if deep {
+            source.children.clone()
+        } else {
+            Vec::new()
+        };
+        let weight = match &kind {
+            Kind::Text(text) => text.len(),
+            Kind::Element { name, attributes } => {
+                name.len()
+                    + attributes
+                        .iter()
+                        .map(|(key, value)| key.len() + value.len())
+                        .sum::<usize>()
+            }
+            Kind::Root => 0,
+        };
+        self.reserve(1, weight)?;
+        let copy = self.add(kind);
+        if let Some(value) = self.input_values.get(&id).cloned() {
+            self.store_input_value(copy, value)?;
+        }
+        for child in children {
+            let duplicate = self.clone_node(child, true)?;
+            self.nodes[duplicate].parent = Some(copy);
+            self.nodes[copy].children.push(duplicate);
+        }
+        Ok(copy)
+    }
+
+    pub fn matches_selector(&self, id: NodeId, selector: &str) -> Result<bool, String> {
+        let selectors = selectors::list(selector).ok_or("Invalid or unsupported CSS selector")?;
+        Ok(self.nodes.get(id).is_some_and(|node| node.name() != "")
+            && selectors
+                .iter()
+                .any(|selector| selector.matches(&self.nodes, id)))
+    }
+
+    pub fn closest(&self, id: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
+        let selectors = selectors::list(selector).ok_or("Invalid or unsupported CSS selector")?;
+        let mut current = self.node(id).map(|_| id);
+        while let Some(candidate) = current {
+            if self.nodes[candidate].name() != ""
+                && selectors
+                    .iter()
+                    .any(|selector| selector.matches(&self.nodes, candidate))
+            {
+                return Ok(Some(candidate));
+            }
+            current = self.nodes[candidate].parent;
+        }
+        Ok(None)
+    }
+
+    /// Parses `html` into a fresh detached fragment and returns it.
+    pub fn parse_fragment(&mut self, contents: &str) -> Result<NodeId, String> {
+        let fragment = self.create_special(FRAGMENT, String::new())?;
+        self.insert_fragment(fragment, 0, contents)?;
+        Ok(fragment)
+    }
+
+    pub fn set_outer_html(&mut self, id: NodeId, contents: &str) -> Result<(), String> {
+        let parent = self
+            .node(id)
+            .and_then(|node| node.parent)
+            .ok_or("Element has no parent")?;
+        if matches!(self.nodes[parent].kind, Kind::Root) {
+            return Err("Cannot replace the document element".into());
+        }
+        let index = self.nodes[parent]
+            .children
+            .iter()
+            .position(|&child| child == id)
+            .expect("a parent contains each attached node");
+        self.insert_fragment(parent, index, contents)?;
+        self.remove(id);
+        Ok(())
+    }
+
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if node == 0 {
+                return true;
+            }
+            current = self.nodes.get(node).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    pub fn root_of(&self, id: NodeId) -> NodeId {
+        let mut current = id;
+        while let Some(parent) = self.nodes.get(current).and_then(|n| n.parent) {
+            current = parent;
+        }
+        current
+    }
+
+    pub fn attribute_names(&self, id: NodeId) -> Vec<String> {
+        match self.nodes.get(id).map(|node| &node.kind) {
+            Some(Kind::Element { attributes, .. }) => attributes
+                .iter()
+                .filter(|(key, _)| !key.starts_with('#'))
+                .map(|(key, _)| key.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn elements_by_tag(&self, root: NodeId, tag: &str) -> Vec<NodeId> {
+        let all = tag == "*";
+        html::preorder(&self.nodes, root)
+            .skip(1)
+            .filter(|&id| {
+                let name = self.nodes[id].name();
+                !name.starts_with('#')
+                    && (all || name.eq_ignore_ascii_case(tag))
+                    && !name.is_empty()
+            })
+            .collect()
+    }
+
+    pub fn elements_by_class(&self, root: NodeId, classes: &str) -> Vec<NodeId> {
+        let wanted: Vec<&str> = classes.split_ascii_whitespace().collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        html::preorder(&self.nodes, root)
+            .skip(1)
+            .filter(|&id| {
+                let have = self.nodes[id].attribute("class").unwrap_or("");
+                !self.nodes[id].name().is_empty()
+                    && wanted
+                        .iter()
+                        .all(|class| have.split_ascii_whitespace().any(|item| item == *class))
+            })
+            .collect()
     }
 }
 

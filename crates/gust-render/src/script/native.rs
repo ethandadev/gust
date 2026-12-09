@@ -278,6 +278,7 @@ pub(super) const NATIVES: &[(&str, NativeFn)] = &[
     ("storage", storage),
     ("invoke", invoke),
     ("accessor", accessor),
+    ("dom", super::dom_ops::dom),
     ("globalAlias", global_alias),
 ];
 
