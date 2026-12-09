@@ -9,6 +9,7 @@ mod eval_scope;
 mod globals;
 mod host;
 mod intl;
+mod iterator_helpers;
 mod lexing;
 mod limits;
 mod stacks;

@@ -406,7 +406,11 @@ impl Realm {
 
     /// Evaluates the JavaScript half of the standard library, then drops its hook.
     fn run_prelude(&mut self) {
-        const PRELUDES: [&str; 2] = [include_str!("prelude.js"), include_str!("prelude_intl.js")];
+        const PRELUDES: [&str; 3] = [
+            include_str!("prelude.js"),
+            include_str!("prelude_iterator.js"),
+            include_str!("prelude_intl.js"),
+        ];
         for prelude in PRELUDES {
             if let Err(error) = self.eval_with_url(prelude, PRELUDE_URL, &mut ()) {
                 panic!("standard library prelude failed: {error:?}");
@@ -4127,6 +4131,12 @@ impl<'a> Evaluator<'a> {
                         self.realm.objects[i]
                             .non_enumerable
                             .insert("message".into());
+                    }
+                }
+                if let Some(options @ Value::Object(_)) = args.get(1) {
+                    if self.has_property(options, "cause")? {
+                        let cause = self.get_property(options, "cause")?;
+                        self.define_data(&object, &Value::String("cause".into()), cause, false)?;
                     }
                 }
                 self.attach_stack(&object, SkipFrames::None)?;
