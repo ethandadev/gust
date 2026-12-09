@@ -209,3 +209,25 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
         );
     }
 }
+
+/// Live-network measurement of the shared session's memory cache and connection reuse.
+/// Run with `cargo test --release live_script_cache -- --ignored --nocapture`.
+#[test]
+#[ignore = "uses the public network"]
+fn live_script_cache() {
+    use std::time::Instant;
+    let document = "https://www.python.org/";
+    let src = "/static/js/libs/modernizr.js";
+    let mut times = Vec::new();
+    let mut first = None;
+    for _ in 0..4 {
+        let started = Instant::now();
+        let script = fetch_script(document, src).expect("fetch script");
+        times.push(started.elapsed());
+        match &first {
+            None => first = Some(script),
+            Some(first) => assert_eq!(first, &script),
+        }
+    }
+    eprintln!("live_script_cache fetch times: {times:?}");
+}

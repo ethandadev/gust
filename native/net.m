@@ -245,12 +245,22 @@ static BOOL IsLoopbackHost(NSString *host) {
 }
 @end
 
-static NSURLSession *MakeSession(void) {
+static NSURLSession *MakeSession(BOOL cached) {
     NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     configuration.timeoutIntervalForRequest = idleTimeout;
     configuration.timeoutIntervalForResource = resourceTimeout;
-    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    configuration.URLCache = nil;
+    if (cached) {
+        // Memory only and private to this process: nothing is written to disk. The system
+        // cache honors Cache-Control (including no-store) and revalidates stale entries.
+        // Requests carry no cookies or credentials, so entries are keyed by URL alone.
+        configuration.requestCachePolicy = NSURLRequestUseProtocolCachePolicy;
+        configuration.URLCache = [[NSURLCache alloc] initWithMemoryCapacity:48 * 1024 * 1024
+                                                               diskCapacity:0
+                                                                   directoryURL:nil];
+    } else {
+        configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        configuration.URLCache = nil;
+    }
     configuration.HTTPCookieStorage = nil;
     configuration.HTTPShouldSetCookies = NO;
     configuration.URLCredentialStorage = nil;
@@ -263,7 +273,7 @@ static NSURLSession *MakeSession(void) {
 static NSURLSession *SharedSession(void) {
     static NSURLSession *session;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ session = MakeSession(); });
+    dispatch_once(&once, ^{ session = MakeSession(YES); });
     return session;
 }
 
@@ -332,7 +342,7 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
         // A fixture request keeps a private session: a connection that was trusted through a
         // test anchor must never serve a request that has none.
         BOOL fixture = delegate.fixtureRoot != nil;
-        NSURLSession *session = fixture ? MakeSession() : SharedSession();
+        NSURLSession *session = fixture ? MakeSession(NO) : SharedSession();
         NSURLSessionDataTask *task = [session dataTaskWithURL:url];
         // The task delegate keeps each request's limits, origin and trust anchor separate.
         task.delegate = delegate;
