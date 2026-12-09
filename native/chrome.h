@@ -64,31 +64,31 @@ NSTextField *GustMakePageFieldEditor(BOOL password);
 
 #pragma mark - Downloads
 
-typedef NS_ENUM(NSInteger, GustDownloadState) {
-    GustDownloadStateInProgress,
-    GustDownloadStateCompleted,
-    GustDownloadStateFailed,
-    GustDownloadStateCancelled,
+typedef NS_ENUM(NSInteger, GustDownloadEntryState) {
+    GustDownloadEntryStateInProgress,
+    GustDownloadEntryStateCompleted,
+    GustDownloadEntryStateFailed,
+    GustDownloadEntryStateCancelled,
 };
 
-@interface GustDownloadItem : NSObject
+@interface GustDownloadEntry : NSObject
 @property(nonatomic, copy) NSString *identifier;   // Unique and stable for the download's life
 @property(nonatomic, copy) NSString *filename;
 @property(nonatomic, copy) NSURL *sourceURL;
 @property(nonatomic, copy) NSURL *fileURL;         // Destination, once known
 @property(nonatomic) int64_t bytesReceived;
 @property(nonatomic) int64_t bytesTotal;           // Negative when the size is unknown
-@property(nonatomic) GustDownloadState state;
+@property(nonatomic) GustDownloadEntryState state;
 @property(nonatomic, copy) NSString *errorMessage;
 @end
 
 @class GustDownloadsController;
 @protocol GustDownloadsControllerDelegate <NSObject>
 @optional
-- (void)downloadsController:(GustDownloadsController *)controller didRequestCancel:(GustDownloadItem *)item;
-- (void)downloadsController:(GustDownloadsController *)controller didRequestRetry:(GustDownloadItem *)item;
-- (void)downloadsController:(GustDownloadsController *)controller didRequestOpen:(GustDownloadItem *)item;
-- (void)downloadsController:(GustDownloadsController *)controller didRequestReveal:(GustDownloadItem *)item;
+- (void)downloadsController:(GustDownloadsController *)controller didRequestCancel:(GustDownloadEntry *)item;
+- (void)downloadsController:(GustDownloadsController *)controller didRequestRetry:(GustDownloadEntry *)item;
+- (void)downloadsController:(GustDownloadsController *)controller didRequestOpen:(GustDownloadEntry *)item;
+- (void)downloadsController:(GustDownloadsController *)controller didRequestReveal:(GustDownloadEntry *)item;
 @end
 
 // Model behind the toolbar's downloads button and popover. The backend calls
@@ -96,9 +96,9 @@ typedef NS_ENUM(NSInteger, GustDownloadState) {
 // button stays hidden until the first download is added.
 @interface GustDownloadsController : NSObject
 @property(nonatomic, weak) id<GustDownloadsControllerDelegate> delegate;
-@property(nonatomic, readonly, copy) NSArray<GustDownloadItem *> *items;  // Newest first
+@property(nonatomic, readonly, copy) NSArray<GustDownloadEntry *> *items;  // Newest first
 @property(nonatomic) BOOL opensPanelWhenAdded;  // Default YES
-- (void)addDownload:(GustDownloadItem *)item;
+- (void)addDownload:(GustDownloadEntry *)item;
 // A negative total means the size is unknown (indeterminate progress).
 - (void)updateDownload:(NSString *)identifier bytesReceived:(int64_t)received total:(int64_t)total;
 - (void)finishDownload:(NSString *)identifier fileURL:(NSURL *)fileURL;
@@ -107,7 +107,7 @@ typedef NS_ENUM(NSInteger, GustDownloadState) {
 - (void)removeDownload:(NSString *)identifier;
 - (void)clearFinished;
 // Re-announce an item whose properties the backend changed directly.
-- (void)itemDidChange:(GustDownloadItem *)item;
+- (void)itemDidChange:(GustDownloadEntry *)item;
 @end
 
 #pragma mark - Chrome

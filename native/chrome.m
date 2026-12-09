@@ -847,7 +847,7 @@ NSTextField *GustMakePageFieldEditor(BOOL password) {
 
 #pragma mark - Downloads model
 
-@implementation GustDownloadItem
+@implementation GustDownloadEntry
 - (instancetype)init {
     if ((self = [super init])) {
         _identifier = NSUUID.UUID.UUIDString;
@@ -859,8 +859,8 @@ NSTextField *GustMakePageFieldEditor(BOOL password) {
 @end
 
 @interface GustDownloadsController ()
-@property(nonatomic, strong) NSMutableArray<GustDownloadItem *> *storage;
-@property(nonatomic, copy) void (^changeHandler)(GustDownloadItem *added);
+@property(nonatomic, strong) NSMutableArray<GustDownloadEntry *> *storage;
+@property(nonatomic, copy) void (^changeHandler)(GustDownloadEntry *added);
 @end
 @implementation GustDownloadsController
 - (instancetype)init {
@@ -870,63 +870,63 @@ NSTextField *GustMakePageFieldEditor(BOOL password) {
     }
     return self;
 }
-- (NSArray<GustDownloadItem *> *)items { return [self.storage copy]; }
-- (GustDownloadItem *)itemWithIdentifier:(NSString *)identifier {
-    for (GustDownloadItem *item in self.storage) if ([item.identifier isEqualToString:identifier]) return item;
+- (NSArray<GustDownloadEntry *> *)items { return [self.storage copy]; }
+- (GustDownloadEntry *)itemWithIdentifier:(NSString *)identifier {
+    for (GustDownloadEntry *item in self.storage) if ([item.identifier isEqualToString:identifier]) return item;
     return nil;
 }
-- (void)notify:(GustDownloadItem *)added { if (self.changeHandler) self.changeHandler(added); }
-- (void)addDownload:(GustDownloadItem *)item {
+- (void)notify:(GustDownloadEntry *)added { if (self.changeHandler) self.changeHandler(added); }
+- (void)addDownload:(GustDownloadEntry *)item {
     if (!item || [self itemWithIdentifier:item.identifier]) return;
     [self.storage insertObject:item atIndex:0];
     [self notify:item];
 }
 - (void)updateDownload:(NSString *)identifier bytesReceived:(int64_t)received total:(int64_t)total {
-    GustDownloadItem *item = [self itemWithIdentifier:identifier];
+    GustDownloadEntry *item = [self itemWithIdentifier:identifier];
     if (!item) return;
     item.bytesReceived = received;
     item.bytesTotal = total;
-    if (item.state != GustDownloadStateInProgress) item.state = GustDownloadStateInProgress;
+    if (item.state != GustDownloadEntryStateInProgress) item.state = GustDownloadEntryStateInProgress;
     [self notify:nil];
 }
 - (void)finishDownload:(NSString *)identifier fileURL:(NSURL *)fileURL {
-    GustDownloadItem *item = [self itemWithIdentifier:identifier];
+    GustDownloadEntry *item = [self itemWithIdentifier:identifier];
     if (!item) return;
     if (fileURL) item.fileURL = fileURL;
     if (item.bytesTotal < 0) item.bytesTotal = item.bytesReceived;
     else item.bytesReceived = item.bytesTotal;
-    item.state = GustDownloadStateCompleted;
+    item.state = GustDownloadEntryStateCompleted;
     [self notify:nil];
 }
 - (void)failDownload:(NSString *)identifier message:(NSString *)message {
-    GustDownloadItem *item = [self itemWithIdentifier:identifier];
+    GustDownloadEntry *item = [self itemWithIdentifier:identifier];
     if (!item) return;
-    item.state = GustDownloadStateFailed;
+    item.state = GustDownloadEntryStateFailed;
     item.errorMessage = message ?: @"Download failed";
     [self notify:nil];
 }
 - (void)markCancelled:(NSString *)identifier {
-    GustDownloadItem *item = [self itemWithIdentifier:identifier];
+    GustDownloadEntry *item = [self itemWithIdentifier:identifier];
     if (!item) return;
-    item.state = GustDownloadStateCancelled;
+    item.state = GustDownloadEntryStateCancelled;
     [self notify:nil];
 }
 - (void)removeDownload:(NSString *)identifier {
-    GustDownloadItem *item = [self itemWithIdentifier:identifier];
+    GustDownloadEntry *item = [self itemWithIdentifier:identifier];
     if (!item) return;
     [self.storage removeObject:item];
     [self notify:nil];
 }
 - (void)clearFinished {
-    NSIndexSet *finished = [self.storage indexesOfObjectsPassingTest:^BOOL(GustDownloadItem *item, NSUInteger i, BOOL *stop) {
+    NSIndexSet *finished = [self.storage indexesOfObjectsPassingTest:^BOOL(GustDownloadEntry *item, NSUInteger i, BOOL *stop) {
         (void)i; (void)stop;
-        return item.state != GustDownloadStateInProgress;
+        return item.state != GustDownloadEntryStateInProgress;
     }];
     if (!finished.count) return;
     [self.storage removeObjectsAtIndexes:finished];
     [self notify:nil];
 }
-- (void)itemDidChange:(GustDownloadItem *)item { (void)item; [self notify:nil]; }
+- (void)itemDidChange:(GustDownloadEntry *)item { (void)item; [self notify:nil]; }
 @end
 
 #pragma mark - Downloads UI
@@ -1018,7 +1018,7 @@ static NSString *ByteString(int64_t bytes) {
 @end
 
 @interface GustDownloadRow : NSView
-@property(nonatomic, strong) GustDownloadItem *item;
+@property(nonatomic, strong) GustDownloadEntry *item;
 @property(nonatomic, weak) id<GustDownloadRowDelegate> owner;
 - (void)refresh;
 @end
@@ -1084,27 +1084,27 @@ static NSString *ByteString(int64_t bytes) {
     [self layoutFill];
 }
 - (CGFloat)fraction {
-    GustDownloadItem *item = self.item;
+    GustDownloadEntry *item = self.item;
     if (item.bytesTotal <= 0) return 0.0;
     return MAX(0, MIN(1, (double)item.bytesReceived / (double)item.bytesTotal));
 }
 - (void)layoutFill {
     CGFloat width = _track.frame.size.width;
-    BOOL indeterminate = self.item.state == GustDownloadStateInProgress && self.item.bytesTotal <= 0;
+    BOOL indeterminate = self.item.state == GustDownloadEntryStateInProgress && self.item.bytesTotal <= 0;
     CGFloat fill = indeterminate ? width * 0.3 : width * [self fraction];
     NSRect frame = NSMakeRect(_track.frame.origin.x, _track.frame.origin.y, fill, 4);
     if (self.window && !indeterminate) Animate(0.25, ^{ self->_fill.animator.frame = frame; }, nil);
     else _fill.frame = frame;
 }
 - (void)refresh {
-    GustDownloadItem *item = self.item;
+    GustDownloadEntry *item = self.item;
     _name.stringValue = item.filename.length ? item.filename : (item.sourceURL.lastPathComponent ?: @"Download");
     NSString *extension = item.filename.pathExtension;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     _icon.image = [NSWorkspace.sharedWorkspace iconForFileType:extension.length ? extension : @"public.data"];
 #pragma clang diagnostic pop
-    BOOL running = item.state == GustDownloadStateInProgress;
+    BOOL running = item.state == GustDownloadEntryStateInProgress;
     _track.hidden = !running;
     _fill.hidden = !running;
     NSString *detail = @"";
@@ -1112,24 +1112,24 @@ static NSString *ByteString(int64_t bytes) {
     NSString *label = @"Cancel download";
     _primaryAction = @"cancel";
     switch (item.state) {
-        case GustDownloadStateInProgress:
+        case GustDownloadEntryStateInProgress:
             detail = item.bytesTotal > 0
                 ? [NSString stringWithFormat:@"%@ of %@", ByteString(item.bytesReceived), ByteString(item.bytesTotal)]
                 : [NSString stringWithFormat:@"%@ downloaded", ByteString(item.bytesReceived)];
             break;
-        case GustDownloadStateCompleted:
+        case GustDownloadEntryStateCompleted:
             detail = [NSString stringWithFormat:@"Completed — %@", ByteString(item.bytesTotal)];
             symbol = @"magnifyingglass.circle.fill";
             label = @"Show in Finder";
             _primaryAction = @"reveal";
             break;
-        case GustDownloadStateFailed:
+        case GustDownloadEntryStateFailed:
             detail = item.errorMessage ?: @"Download failed";
             symbol = @"arrow.clockwise.circle.fill";
             label = @"Retry download";
             _primaryAction = @"retry";
             break;
-        case GustDownloadStateCancelled:
+        case GustDownloadEntryStateCancelled:
             detail = @"Cancelled";
             symbol = @"arrow.clockwise.circle.fill";
             label = @"Retry download";
@@ -1137,7 +1137,7 @@ static NSString *ByteString(int64_t bytes) {
             break;
     }
     _detail.stringValue = detail;
-    _detail.textColor = item.state == GustDownloadStateFailed ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
+    _detail.textColor = item.state == GustDownloadEntryStateFailed ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
     _primary.iconColor = NSColor.secondaryLabelColor;
     [_primary setSymbol:symbol label:label animated:YES];
     _primary.toolTip = label;
@@ -1149,19 +1149,19 @@ static NSString *ByteString(int64_t bytes) {
 }
 - (void)primaryPressed:(id)sender { (void)sender; [self.owner downloadRow:self perform:_primaryAction]; }
 - (void)mouseDown:(NSEvent *)event {
-    if (event.clickCount >= 2 && self.item.state == GustDownloadStateCompleted) {
+    if (event.clickCount >= 2 && self.item.state == GustDownloadEntryStateCompleted) {
         [self.owner downloadRow:self perform:@"open"];
     }
 }
 - (void)mouseUp:(NSEvent *)event {
-    if (event.clickCount == 1 && self.item.state == GustDownloadStateCompleted) {
+    if (event.clickCount == 1 && self.item.state == GustDownloadEntryStateCompleted) {
         [self.owner downloadRow:self perform:@"open"];
     }
 }
 - (NSMenu *)menuForEvent:(NSEvent *)event {
     (void)event;
     NSMenu *menu = [[NSMenu alloc] init];
-    BOOL done = self.item.state == GustDownloadStateCompleted;
+    BOOL done = self.item.state == GustDownloadEntryStateCompleted;
     if (done) {
         [menu addItemWithTitle:@"Open" action:@selector(menuOpen:) keyEquivalent:@""].target = self;
         [menu addItemWithTitle:@"Show in Finder" action:@selector(menuReveal:) keyEquivalent:@""].target = self;
@@ -1244,9 +1244,9 @@ static const CGFloat kDownloadHeaderHeight = 44;
 }
 - (void)reload {
     if (!self.isViewLoaded) return;
-    NSArray<GustDownloadItem *> *items = self.controller.items;
+    NSArray<GustDownloadEntry *> *items = self.controller.items;
     NSMutableArray<GustDownloadRow *> *ordered = [NSMutableArray array];
-    for (GustDownloadItem *item in items) {
+    for (GustDownloadEntry *item in items) {
         GustDownloadRow *row = nil;
         for (GustDownloadRow *existing in _rows) if (existing.item == item) { row = existing; break; }
         if (!row) {
@@ -1262,9 +1262,9 @@ static const CGFloat kDownloadHeaderHeight = 44;
     _rows = ordered;
     _empty.hidden = items.count > 0;
     _scroll.hidden = items.count == 0;
-    _clear.enabled = [items indexOfObjectPassingTest:^BOOL(GustDownloadItem *item, NSUInteger i, BOOL *stop) {
+    _clear.enabled = [items indexOfObjectPassingTest:^BOOL(GustDownloadEntry *item, NSUInteger i, BOOL *stop) {
         (void)i; (void)stop;
-        return item.state != GustDownloadStateInProgress;
+        return item.state != GustDownloadEntryStateInProgress;
     }] != NSNotFound;
     [self.view setNeedsLayout:YES];
     NSSize size = NSMakeSize(kDownloadPanelWidth, [self preferredHeight]);
@@ -1288,7 +1288,7 @@ static const CGFloat kDownloadHeaderHeight = 44;
 }
 - (void)downloadRow:(GustDownloadRow *)row perform:(NSString *)action {
     GustDownloadsController *controller = self.controller;
-    GustDownloadItem *item = row.item;
+    GustDownloadEntry *item = row.item;
     id<GustDownloadsControllerDelegate> delegate = controller.delegate;
     if ([action isEqualToString:@"remove"]) { [controller removeDownload:item.identifier]; return; }
     SEL selector = NULL;
@@ -1302,7 +1302,7 @@ static const CGFloat kDownloadHeaderHeight = 44;
         return;
     }
     // No backend attached: fall back to what the system can do with a finished file.
-    if (item.state == GustDownloadStateCompleted && item.fileURL) {
+    if (item.state == GustDownloadEntryStateCompleted && item.fileURL) {
         if ([action isEqualToString:@"open"]) [NSWorkspace.sharedWorkspace openURL:item.fileURL];
         else if ([action isEqualToString:@"reveal"]) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[item.fileURL]];
     }
@@ -1658,7 +1658,7 @@ static NSString *DisplayTitle(GustChromeTabItem *item, BOOL *placeholder) {
 
         _downloads = [[GustDownloadsController alloc] init];
         __weak GustChromeView *weakSelf = self;
-        _downloads.changeHandler = ^(GustDownloadItem *added) { [weakSelf downloadsDidChange:added]; };
+        _downloads.changeHandler = ^(GustDownloadEntry *added) { [weakSelf downloadsDidChange:added]; };
 
         [self setAccessibilityRole:NSAccessibilityToolbarRole];
         [self setAccessibilityLabel:@"Browser toolbar"];
@@ -2140,8 +2140,8 @@ static NSString *DisplayTitle(GustChromeTabItem *item, BOOL *placeholder) {
 
 #pragma mark Downloads
 
-- (void)downloadsDidChange:(GustDownloadItem *)added {
-    NSArray<GustDownloadItem *> *items = _downloads.items;
+- (void)downloadsDidChange:(GustDownloadEntry *)added {
+    NSArray<GustDownloadEntry *> *items = _downloads.items;
     BOOL show = items.count > 0;
     BOOL wasHidden = _downloadsButton.hidden;
     if (show && wasHidden) {
@@ -2156,8 +2156,8 @@ static NSString *DisplayTitle(GustChromeTabItem *item, BOOL *placeholder) {
     }
     int64_t received = 0, total = 0;
     BOOL active = NO, indeterminate = NO;
-    for (GustDownloadItem *item in items) {
-        if (item.state != GustDownloadStateInProgress) continue;
+    for (GustDownloadEntry *item in items) {
+        if (item.state != GustDownloadEntryStateInProgress) continue;
         active = YES;
         if (item.bytesTotal > 0) { received += item.bytesReceived; total += item.bytesTotal; }
         else indeterminate = YES;
