@@ -17,3 +17,4 @@ pub mod match_patterns;
 pub mod manifest;
 pub mod content_scripts;
 pub mod storage;
+pub mod messaging;
