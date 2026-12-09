@@ -8,6 +8,7 @@
 #include <string.h>
 #include <dispatch/dispatch.h>
 #include <zlib.h>
+#include <os/lock.h>
 
 typedef struct {
     const uint8_t *text;
@@ -53,10 +54,94 @@ typedef struct {
     size_t next;
 } GustLineMetrics;
 
+// Paragraphs longer than this are broken through a sliding window of the text.
+// CTTypesetterSuggestLineBreak asks ICU for the previous break opportunity, and
+// ICU's cache for a far-away offset costs time proportional to the distance from
+// the start of the string, so one-word-per-line layout of a long paragraph was
+// quadratic (150,000 spans at a 3 px viewport took 11 s).
+#define GUST_WINDOW_THRESHOLD 4096
+#define GUST_WINDOW_CHUNK 256
+// Breaks this close to the end of a window may depend on text beyond it.
+#define GUST_WINDOW_MARGIN 64
+
 typedef struct {
+    // Whole-paragraph typesetter for short text; NULL when windowed.
     CTTypesetterRef typesetter;
     CFStringRef string;
+    CFAttributedStringRef attributed;
+    CFIndex length;
+    CTTypesetterRef window;
+    CFIndex window_start;
+    CFIndex window_end;
+    CFIndex chunk;
 } GustText;
+
+// A laid-out line; offsets given to the line are paragraph offsets.
+//
+// A CTLine keeps its shaped glyph arrays, about 4 KB for an 80-character line, and a long page has
+// thousands of lines that are not on screen. After layout has asked for the offsets it needs, the
+// caller compacts the line: the CTLine is released and only the line's attributed text is kept.
+// Drawing rebuilds the CTLine from it; a small shared ring keeps recently drawn lines so
+// scrolling does not shape them again.
+typedef struct {
+    CTLineRef line;
+    CFIndex base;
+    CFAttributedStringRef piece;
+    int ring_slot;
+} GustLine;
+
+#define GUST_LINE_RING 192
+static GustLine *line_ring[GUST_LINE_RING];
+static unsigned line_ring_next;
+static os_unfair_lock line_ring_lock = OS_UNFAIR_LOCK_INIT;
+
+static bool has_rtl(CFStringRef string, CFRange range) {
+    UniChar buffer[256];
+    while (range.length > 0) {
+        CFIndex count = range.length < 256 ? range.length : 256;
+        CFStringGetCharacters(string, CFRangeMake(range.location, count), buffer);
+        for (CFIndex index = 0; index < count; ++index) {
+            UniChar c = buffer[index];
+            if ((c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFEFF)
+                || (c >= 0xD800 && c <= 0xDFFF)) {
+                return true;
+            }
+        }
+        range.location += count;
+        range.length -= count;
+    }
+    return false;
+}
+
+// Returns the line's CTLine retained (release it after use), shaping it again after a compaction.
+// Another thread's insertion can evict a ring entry at any time, so the pointer is read and
+// retained under the lock and eviction only drops the ring's own reference.
+static CTLineRef line_acquire(GustLine *line) {
+    os_unfair_lock_lock(&line_ring_lock);
+    CTLineRef shaped = line->line;
+    if (!shaped && line->piece) {
+        shaped = CTLineCreateWithAttributedString(line->piece);
+        if (shaped) {
+            line->line = shaped;
+            unsigned slot = line_ring_next++ % GUST_LINE_RING;
+            GustLine *evicted = line_ring[slot];
+            if (evicted && evicted != line) {
+                if (evicted->line) {
+                    CFRelease(evicted->line);
+                    evicted->line = NULL;
+                }
+                evicted->ring_slot = -1;
+            }
+            line_ring[slot] = line;
+            line->ring_slot = (int)slot;
+        }
+    }
+    if (shaped) {
+        CFRetain(shaped);
+    }
+    os_unfair_lock_unlock(&line_ring_lock);
+    return shaped;
+}
 
 static void rgba(uint32_t color, CGFloat out[4]) {
     out[0] = ((color >> 24) & 255) / 255.0;
@@ -205,19 +290,57 @@ void *gust_text_new(const GustTextRun *runs, size_t count) {
         if (!paragraph) {
             return NULL;
         }
-        paragraph->typesetter = CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
-        if (!paragraph->typesetter) {
+        paragraph->attributed = CFAttributedStringCreateCopy(kCFAllocatorDefault,
+                                                             (__bridge CFAttributedStringRef)text);
+        paragraph->string = CFStringCreateCopy(kCFAllocatorDefault, (__bridge CFStringRef)text.string);
+        if (!paragraph->attributed || !paragraph->string) {
+            if (paragraph->attributed) CFRelease(paragraph->attributed);
+            if (paragraph->string) CFRelease(paragraph->string);
             free(paragraph);
             return NULL;
         }
-        paragraph->string = CFStringCreateCopy(kCFAllocatorDefault, (__bridge CFStringRef)text.string);
-        if (!paragraph->string) {
-            CFRelease(paragraph->typesetter);
-            free(paragraph);
-            return NULL;
+        paragraph->length = CFStringGetLength(paragraph->string);
+        paragraph->chunk = GUST_WINDOW_CHUNK;
+        if (paragraph->length <= GUST_WINDOW_THRESHOLD) {
+            paragraph->typesetter = CTTypesetterCreateWithAttributedString(paragraph->attributed);
+            if (!paragraph->typesetter) {
+                CFRelease(paragraph->attributed);
+                CFRelease(paragraph->string);
+                free(paragraph);
+                return NULL;
+            }
         }
         return paragraph;
     }
+}
+
+// Points the window at [start, start + chunk), without splitting a grapheme.
+static bool text_set_window(GustText *paragraph, CFIndex start, CFIndex chunk) {
+    CFIndex end = start + chunk;
+    if (end >= paragraph->length) {
+        end = paragraph->length;
+    } else {
+        CFRange cluster = CFStringGetRangeOfComposedCharactersAtIndex(paragraph->string, end);
+        end = cluster.location > start ? cluster.location : cluster.location + cluster.length;
+    }
+    CFAttributedStringRef piece = CFAttributedStringCreateWithSubstring(
+        kCFAllocatorDefault, paragraph->attributed, CFRangeMake(start, end - start));
+    if (!piece) {
+        return false;
+    }
+    CTTypesetterRef window = CTTypesetterCreateWithAttributedString(piece);
+    CFRelease(piece);
+    if (!window) {
+        return false;
+    }
+    if (paragraph->window) {
+        CFRelease(paragraph->window);
+    }
+    paragraph->window = window;
+    paragraph->window_start = start;
+    paragraph->window_end = end;
+    paragraph->chunk = chunk;
+    return true;
 }
 
 void *gust_text_line(void *text, size_t start, size_t end, double width, GustLineMetrics *metrics) {
@@ -226,7 +349,39 @@ void *gust_text_line(void *text, size_t start, size_t end, double width, GustLin
     }
     GustText *paragraph = text;
     CTTypesetterRef typesetter = paragraph->typesetter;
-    CFIndex count = CTTypesetterSuggestLineBreak(typesetter, (CFIndex)start, width);
+    CFIndex base = 0;
+    CFIndex count;
+    if (typesetter) {
+        count = CTTypesetterSuggestLineBreak(typesetter, (CFIndex)start, width);
+    } else {
+        CFIndex chunk = paragraph->chunk;
+        for (;;) {
+            if (!paragraph->window || (CFIndex)start < paragraph->window_start
+                || (CFIndex)start >= paragraph->window_end) {
+                chunk = paragraph->chunk;
+                if (!text_set_window(paragraph, (CFIndex)start, chunk)) {
+                    return NULL;
+                }
+            }
+            count = CTTypesetterSuggestLineBreak(paragraph->window,
+                (CFIndex)start - paragraph->window_start, width);
+            CFIndex line_end = (CFIndex)start + (count > 0 ? count : 1);
+            if (paragraph->window_end >= paragraph->length
+                || line_end + GUST_WINDOW_MARGIN <= paragraph->window_end) {
+                break;
+            }
+            // The line reaches the end of the window: look at more text from this line on.
+            chunk *= 2;
+            if (!text_set_window(paragraph, (CFIndex)start, chunk)) {
+                return NULL;
+            }
+        }
+        typesetter = paragraph->window;
+        base = paragraph->window_start;
+        // Size later windows to a few lines: SuggestLineBreak's cost grows with the window.
+        CFIndex wanted = 3 * (count > 0 ? count : 1) + 2 * GUST_WINDOW_MARGIN;
+        paragraph->chunk = wanted < GUST_WINDOW_CHUNK ? GUST_WINDOW_CHUNK : wanted;
+    }
     if (count <= 0) {
         // Lay out one complete grapheme even when it is wider than the available space.
         count = CFStringGetRangeOfComposedCharactersAtIndex(paragraph->string, (CFIndex)start).length;
@@ -234,7 +389,7 @@ void *gust_text_line(void *text, size_t start, size_t end, double width, GustLin
     if (count <= 0 || (size_t)count > end - start) {
         return NULL;
     }
-    CTLineRef line = CTTypesetterCreateLine(typesetter, CFRangeMake((CFIndex)start, count));
+    CTLineRef line = CTTypesetterCreateLine(typesetter, CFRangeMake((CFIndex)start - base, count));
     if (!line) {
         return NULL;
     }
@@ -246,14 +401,57 @@ void *gust_text_line(void *text, size_t start, size_t end, double width, GustLin
     metrics->descent = descent;
     metrics->leading = leading;
     metrics->next = start + (size_t)count;
-    return (void *)line;
+    GustLine *result = malloc(sizeof(*result));
+    if (!result) {
+        CFRelease(line);
+        return NULL;
+    }
+    result->line = line;
+    result->base = base;
+    result->piece = NULL;
+    result->ring_slot = -1;
+    return result;
+}
+
+// Lets go of the shaped glyphs once layout has the offsets it needs; the line is rebuilt when drawn.
+void gust_line_compact(void *line, void *text, size_t start, size_t end) {
+    GustLine *wrapped = line;
+    GustText *paragraph = text;
+    if (wrapped->piece || !wrapped->line || end <= start || (CFIndex)end > paragraph->length) {
+        return;
+    }
+    CFRange range = CFRangeMake((CFIndex)start, (CFIndex)(end - start));
+    if (has_rtl(paragraph->string, range)) {
+        return;
+    }
+    CFAttributedStringRef piece = CFAttributedStringCreateWithSubstring(
+        kCFAllocatorDefault, paragraph->attributed, range);
+    if (!piece) {
+        return;
+    }
+    wrapped->piece = piece;
+    CFRelease(wrapped->line);
+    wrapped->line = NULL;
+    wrapped->base = (CFIndex)start;
 }
 
 double gust_line_offset(void *line, size_t offset) {
-    return CTLineGetOffsetForStringIndex(line, (CFIndex)offset, NULL);
+    GustLine *wrapped = line;
+    CFIndex relative = (CFIndex)offset - wrapped->base;
+    CTLineRef shaped = line_acquire(wrapped);
+    if (!shaped) {
+        return 0.0;
+    }
+    double result = CTLineGetOffsetForStringIndex(shaped, relative < 0 ? 0 : relative, NULL);
+    CFRelease(shaped);
+    return result;
 }
 
-void gust_canvas_line(void *canvas, void *line, double x, double baseline) {
+void gust_canvas_line(void *canvas, void *wrapped_line, double x, double baseline) {
+    CTLineRef line = line_acquire((GustLine *)wrapped_line);
+    if (!line) {
+        return;
+    }
     CGContextRef context = canvas;
     CGContextSaveGState(context);
     CGContextTranslateCTM(context, x, baseline);
@@ -280,17 +478,30 @@ void gust_canvas_line(void *canvas, void *line, double x, double baseline) {
         CGContextFillRect(context, CGRectMake(origin.x, -ascent * 0.32 - thickness / 2, width, thickness));
     }
     CGContextRestoreGState(context);
+    CFRelease(line);
 }
 
 void gust_text_drop(void *text) {
     GustText *paragraph = text;
     CFRelease(paragraph->string);
-    CFRelease(paragraph->typesetter);
+    CFRelease(paragraph->attributed);
+    if (paragraph->typesetter) CFRelease(paragraph->typesetter);
+    if (paragraph->window) CFRelease(paragraph->window);
     free(paragraph);
 }
 
 void gust_line_drop(void *line) {
-    CFRelease(line);
+    GustLine *wrapped = line;
+    if (wrapped->ring_slot >= 0) {
+        os_unfair_lock_lock(&line_ring_lock);
+        if (line_ring[wrapped->ring_slot] == wrapped) {
+            line_ring[wrapped->ring_slot] = NULL;
+        }
+        os_unfair_lock_unlock(&line_ring_lock);
+    }
+    if (wrapped->line) CFRelease(wrapped->line);
+    if (wrapped->piece) CFRelease(wrapped->piece);
+    free(wrapped);
 }
 
 static bool write_png_imageio(const char *path, const uint8_t *pixels, size_t width, size_t height) {

@@ -1,4 +1,6 @@
 use super::html::{html_space, Kind, Node};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 const MAX_SELECTOR_BYTES: usize = 4096;
 const MAX_COMPOUNDS: usize = 24;
@@ -72,6 +74,101 @@ pub struct Selector<'a> {
     relations: Vec<Relation>,
     pub specificity: Specificity,
     pub pseudo: Option<Pseudo>,
+}
+
+/// Position of an element among its siblings, for parents with many children. Answering
+/// `:nth-child`, `:last-child` or `+` by scanning the parent's children makes a list of n
+/// items cost O(n^2) to style.
+#[derive(Clone, Copy, Default)]
+struct SiblingInfo {
+    /// Index into the parent's `children`.
+    child_pos: u32,
+    /// Zero for nodes whose parent is small: use the direct scan.
+    elem_total: u32,
+    elem_pos: u32,
+    type_pos: u32,
+    type_total: u32,
+}
+
+struct SiblingCache {
+    nodes: *const Node,
+    len: usize,
+    info: Vec<SiblingInfo>,
+}
+
+thread_local! {
+    static SIBLINGS: RefCell<Option<SiblingCache>> = const { RefCell::new(None) };
+}
+
+/// Parents with at most this many children are scanned directly.
+const SIBLING_CACHE_MIN: usize = 24;
+
+/// Restores the previous cache when dropped.
+pub struct SiblingGuard(Option<Option<SiblingCache>>);
+
+impl Drop for SiblingGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            SIBLINGS.with(|cell| *cell.borrow_mut() = previous);
+        }
+    }
+}
+
+/// Precomputes sibling positions for large child lists while the guard lives. `nodes` must not
+/// change meanwhile (the cache is ignored for any other slice).
+pub fn sibling_cache(nodes: &[Node]) -> SiblingGuard {
+    let mut info = vec![SiblingInfo::default(); nodes.len()];
+    let mut any = false;
+    for parent in nodes {
+        if parent.children.len() <= SIBLING_CACHE_MIN {
+            continue;
+        }
+        any = true;
+        let mut elements = 0u32;
+        let mut types: HashMap<&str, u32> = HashMap::new();
+        for (position, &child) in parent.children.iter().enumerate() {
+            let name = nodes[child].name();
+            info[child].child_pos = position as u32;
+            if name.is_empty() {
+                continue;
+            }
+            info[child].elem_pos = elements;
+            elements += 1;
+            let seen = types.entry(name).or_insert(0);
+            info[child].type_pos = *seen;
+            *seen += 1;
+        }
+        for &child in &parent.children {
+            let name = nodes[child].name();
+            if name.is_empty() {
+                continue;
+            }
+            info[child].elem_total = elements;
+            info[child].type_total = types[name];
+        }
+    }
+    if !any {
+        return SiblingGuard(None);
+    }
+    let previous = SIBLINGS.with(|cell| {
+        cell.replace(Some(SiblingCache {
+            nodes: nodes.as_ptr(),
+            len: nodes.len(),
+            info,
+        }))
+    });
+    SiblingGuard(Some(previous))
+}
+
+fn sibling_info(nodes: &[Node], index: usize) -> Option<SiblingInfo> {
+    SIBLINGS.with(|cell| {
+        let cache = cell.borrow();
+        let cache = cache.as_ref()?;
+        if cache.nodes != nodes.as_ptr() || cache.len != nodes.len() {
+            return None;
+        }
+        cache.info.get(index).copied().filter(|i| i.elem_total != 0)
+    })
 }
 
 pub fn list(mut input: &str) -> Option<Vec<Selector<'_>>> {
@@ -366,6 +463,37 @@ fn attribute_value<'a>(input: &mut &'a str) -> Option<&'a str> {
     Some(value)
 }
 
+/// What a selector's rightmost compound requires of an element, for indexing rules.
+pub enum Key<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    /// Lower-cased tag name.
+    Tag(String),
+    Any,
+}
+
+impl<'a> Selector<'a> {
+    /// A condition every matching element satisfies, as cheap to look up as possible.
+    pub fn key(&self) -> Key<'a> {
+        let last = &self.compounds[self.compounds.len() - 1];
+        let mut class = None;
+        for test in &last.tests {
+            match test {
+                Test::Id(id) => return Key::Id(id),
+                Test::Class(name) if class.is_none() => class = Some(*name),
+                _ => {}
+            }
+        }
+        if let Some(name) = class {
+            return Key::Class(name);
+        }
+        match last.tag {
+            Some(tag) => Key::Tag(tag.to_ascii_lowercase()),
+            None => Key::Any,
+        }
+    }
+}
+
 impl Selector<'_> {
     pub fn matches(&self, nodes: &[Node], index: usize) -> bool {
         let mut budget = 8_192;
@@ -406,7 +534,10 @@ impl Selector<'_> {
                     return false;
                 };
                 let siblings = &nodes[parent].children;
-                let Some(position) = siblings.iter().position(|&id| id == index) else {
+                let Some(position) = sibling_info(nodes, index)
+                    .map(|info| info.child_pos as usize)
+                    .or_else(|| siblings.iter().position(|&id| id == index))
+                else {
                     return false;
                 };
                 let mut previous = siblings[..position]
@@ -521,6 +652,14 @@ impl Compound<'_> {
                 .children
                 .iter()
                 .all(|&child| matches!(&nodes[child].kind, Kind::Text(text) if text.is_empty())),
+            Test::First | Test::Last if sibling_info(nodes, index).is_some() => {
+                let info = sibling_info(nodes, index).unwrap_or_default();
+                if matches!(test, Test::First) {
+                    info.elem_pos == 0
+                } else {
+                    info.elem_pos + 1 == info.elem_total
+                }
+            }
             Test::First | Test::Last => node.parent.is_some_and(|parent| {
                 let children = &nodes[parent].children;
                 let is_element = |&&candidate: &&usize| !nodes[candidate].name().is_empty();
@@ -531,6 +670,15 @@ impl Compound<'_> {
                 };
                 found == Some(&index)
             }),
+            Test::NthChild(a, b, from_end) if sibling_info(nodes, index).is_some() => {
+                let info = sibling_info(nodes, index).unwrap_or_default();
+                let position = if *from_end {
+                    info.elem_total - 1 - info.elem_pos
+                } else {
+                    info.elem_pos
+                };
+                nth_matches(position as usize, *a, *b)
+            }
             Test::NthChild(a, b, from_end) => node.parent.is_some_and(|parent| {
                 let mut elements = nodes[parent]
                     .children
@@ -547,6 +695,17 @@ impl Compound<'_> {
             Test::Link => matches!(node.name(), "a" | "area") && node.attribute("href").is_some(),
             Test::Not(list) => !list.iter().any(|s| s.matches(nodes, index)),
             Test::Is(list) => list.iter().any(|s| s.matches(nodes, index)),
+            Test::FirstOfType | Test::LastOfType | Test::OnlyChild | Test::OnlyOfType
+                if sibling_info(nodes, index).is_some() =>
+            {
+                let info = sibling_info(nodes, index).unwrap_or_default();
+                match test {
+                    Test::FirstOfType => info.type_pos == 0,
+                    Test::LastOfType => info.type_pos + 1 == info.type_total,
+                    Test::OnlyChild => info.elem_total == 1,
+                    _ => info.type_total == 1,
+                }
+            }
             Test::FirstOfType | Test::LastOfType | Test::OnlyChild | Test::OnlyOfType => {
                 let Some(parent) = node.parent else {
                     return false;
@@ -565,6 +724,15 @@ impl Compound<'_> {
                     Test::LastOfType => all.last() == Some(&index),
                     _ => all == [index],
                 }
+            }
+            Test::NthOfType(a, b, from_end) if sibling_info(nodes, index).is_some() => {
+                let info = sibling_info(nodes, index).unwrap_or_default();
+                let position = if *from_end {
+                    info.type_total - 1 - info.type_pos
+                } else {
+                    info.type_pos
+                };
+                nth_matches(position as usize, *a, *b)
             }
             Test::NthOfType(a, b, from_end) => node.parent.is_some_and(|parent| {
                 let same: Vec<usize> = nodes[parent]
@@ -667,6 +835,47 @@ mod tests {
             assert!(!list(selector).unwrap()[0].matches(&nodes, a), "{selector}");
         }
     }
+    #[test]
+    fn sibling_cache_agrees_with_scanning_the_children() {
+        let mut body = String::from("<ul>");
+        for i in 0..90 {
+            match i % 5 {
+                0 => body.push_str("<li class='a'>x</li> text "),
+                1 => body.push_str("<span>y</span>"),
+                2 => body.push_str("<li>z</li>"),
+                3 => body.push_str("<p>w</p> "),
+                _ => body.push_str("<li class='b'>v</li>"),
+            }
+        }
+        body.push_str("</ul>");
+        let nodes = parse(&body).unwrap();
+        let selectors = [
+            "li:nth-child(3n+1)",
+            "li:nth-last-child(2)",
+            "li:first-child",
+            "span:first-of-type",
+            "p:last-of-type",
+            "li:only-child",
+            "li:nth-of-type(4)",
+            "li:nth-last-of-type(-n+2)",
+            "li + span",
+            "p ~ li.b",
+            "li.a + span + li",
+        ];
+        for selector in selectors {
+            let parsed = list(selector).unwrap();
+            let scan: Vec<bool> = (0..nodes.len())
+                .map(|i| parsed[0].matches(&nodes, i))
+                .collect();
+            let guard = sibling_cache(&nodes);
+            let cached: Vec<bool> = (0..nodes.len())
+                .map(|i| parsed[0].matches(&nodes, i))
+                .collect();
+            drop(guard);
+            assert_eq!(scan, cached, "{selector}");
+        }
+    }
+
     #[test]
     fn nth_child_counts_only_elements_and_supports_formulas() {
         let nodes =

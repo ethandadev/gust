@@ -617,7 +617,13 @@ static NSXPCConnection *rendererConnection(void) {
 typedef void (^GustRenderReply)(NSData *, NSArray *, NSArray *, NSString *, NSString *);
 
 @interface GustCanvas : NSView
-@property(strong) NSImage *image;
+// The presented frame. Assigned to the backing layer's contents so Core Animation
+// uploads the bitmap once, instead of drawing a full-window NSImage through Core
+// Graphics (which cost ~350 MiB of transient graphics memory per frame).
+@property(nonatomic, readonly) CGImageRef frameImage;
+@property double frameScale;
+// Set the frame (retained), or nil to clear it.
+- (void)setFrameImage:(CGImageRef)image scale:(double)scale;
 @property(copy) NSArray<NSArray *> *links;
 @property(copy) void (^onLink)(NSString *);
 @property(copy) void (^onTarget)(NSNumber *, NSString *);
@@ -630,7 +636,53 @@ typedef void (^GustRenderReply)(NSData *, NSArray *, NSArray *, NSString *, NSSt
 @property(copy) void (^onDraw)(void);
 @end
 
-@implementation GustCanvas
+@implementation GustCanvas {
+    CGImageRef _frameImage;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        self.layer.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
+        self.layer.opaque = YES;
+        self.layer.contentsGravity = kCAGravityTopLeft;
+        self.frameScale = 1.0;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_frameImage) CGImageRelease(_frameImage);
+}
+
+- (CGImageRef)frameImage {
+    return _frameImage;
+}
+
+- (void)setFrameImage:(CGImageRef)image scale:(double)scale {
+    if (image) CGImageRetain(image);
+    if (_frameImage) CGImageRelease(_frameImage);
+    _frameImage = image;
+    self.frameScale = scale > 0 ? scale : 1.0;
+    [self setNeedsDisplay:YES];
+}
+
+- (BOOL)wantsUpdateLayer {
+    return YES;
+}
+
+- (void)updateLayer {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.contentsScale = self.frameScale;
+    self.layer.contents = _frameImage ? (__bridge id)_frameImage : nil;
+    [CATransaction commit];
+    if (_frameImage && self.onDraw) {
+        self.onDraw();
+    }
+}
 
 - (BOOL)isFlipped {
     return YES;
@@ -652,16 +704,20 @@ typedef void (^GustRenderReply)(NSData *, NSArray *, NSArray *, NSString *, NSSt
     }
 }
 
+// Only reached when AppKit renders the view without its layer (view snapshots).
 - (void)drawRect:(NSRect)dirtyRect {
     [NSColor.whiteColor setFill];
     NSRectFill(dirtyRect);
-    if (self.image) {
-        NSRect frame = NSMakeRect(0, 0, self.image.size.width, self.image.size.height);
-        [self.image drawInRect:frame fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
-                    fraction:1.0 respectFlipped:YES hints:nil];
-        if (self.onDraw) {
-            self.onDraw();
-        }
+    if (_frameImage) {
+        CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+        CGFloat scale = self.frameScale;
+        CGRect frame = CGRectMake(0, 0, CGImageGetWidth(_frameImage) / scale,
+                                  CGImageGetHeight(_frameImage) / scale);
+        CGContextSaveGState(context);
+        CGContextTranslateCTM(context, 0, frame.size.height);
+        CGContextScaleCTM(context, 1, -1);
+        CGContextDrawImage(context, frame, _frameImage);
+        CGContextRestoreGState(context);
     }
 }
 
@@ -739,29 +795,24 @@ typedef void (^GustRenderReply)(NSData *, NSArray *, NSArray *, NSString *, NSSt
 
 @end
 
-static NSImage *imageFromPixels(NSData *data, size_t width, size_t height, double scale) {
+// Wraps the renderer's BGRA frame without copying it; the image keeps `data` alive.
+static CGImageRef cgImageFromPixels(NSData *data, size_t width, size_t height) {
     if (data.length != width * height * 4) {
-        return nil;
+        return NULL;
     }
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
     if (!space || !provider) {
         if (space) CGColorSpaceRelease(space);
         if (provider) CGDataProviderRelease(provider);
-        return nil;
+        return NULL;
     }
     CGBitmapInfo format = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
     CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, space, format,
                                     provider, NULL, false, kCGRenderingIntentDefault);
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(space);
-    if (!image) {
-        return nil;
-    }
-    NSImage *result = [[NSImage alloc] initWithCGImage:image
-                                                 size:NSMakeSize(width / scale, height / scale)];
-    CGImageRelease(image);
-    return result;
+    return image;
 }
 
 static BOOL sameHTTPSOrigin(NSURL *first, NSURL *second) {
@@ -897,6 +948,10 @@ static BOOL ReduceMotionPreferred(void) {
 @property(strong) NSXPCConnection *renderer;
 @property(strong) GustMetalPresenter *metal;
 @property BOOL prefersMetal;
+// A presenter whose drawables are never shown while the window is visible (no GPU presentation in this
+// session) is dropped after the first failure: it keeps ~125 MiB of Metal state alive and every frame would be presented twice.
+@property BOOL metalEverPresented;
+@property NSUInteger metalFailures;
 @property uint64_t launchStart;
 @property uint64_t navigationStart;
 @property uint64_t navigation;
@@ -1073,7 +1128,7 @@ static BOOL ReduceMotionPreferred(void) {
     self.navigationStart = tab.navigationStart;
     self.pendingClickStart = 0;
     self.paintedClickStart = 0;
-    self.canvas.image = nil;
+    [self.canvas setFrameImage:NULL scale:1.0];
     self.canvas.links = nil;
     self.metal.layer.hidden = YES;
     [self.canvas setNeedsDisplay:YES];
@@ -2014,7 +2069,7 @@ static NSRect inlineVideoRect(NSArray *entry) {
     self.pendingClickStart = 0;
     self.paintedClickStart = 0;
     tab.page = self.page = nil;
-    self.canvas.image = nil;
+    [self.canvas setFrameImage:NULL scale:1.0];
     self.metal.layer.hidden = YES;
     self.canvas.links = nil;
     [self.canvas setNeedsDisplay:YES];
@@ -2090,7 +2145,9 @@ static NSRect inlineVideoRect(NSArray *entry) {
     // Keep one scroll render in flight. New input updates the next request without
     // invalidating the frame the renderer has already started.
     self.scrollRenderScheduled = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    // The hop to the next run-loop turn lets events already queued update scrollY first; a fixed
+    // 8 ms wait added its full length to every key press and wheel tick.
+    dispatch_async(dispatch_get_main_queue(), ^{
         self.scrollRenderScheduled = NO;
         if (self.scrollPending && self.page && self.renderingTicket != self.renderTicket) {
             [self render:++self.renderTicket];
@@ -2567,9 +2624,20 @@ static NSRect inlineVideoRect(NSArray *entry) {
                     return;
                 }
                 if (presented) {
+                    browser.metalEverPresented = YES;
+                    browser.metalFailures = 0;
                     [browser didPresentOnMetal:displayTime queued:queued];
                 } else {
                     [browser presentOnCPU:data width:width height:height scale:scale];
+                    BOOL visible = browser.window.occlusionState & NSWindowOcclusionStateVisible;
+                    if (!browser.metalEverPresented && visible && ++browser.metalFailures >= 1) {
+                        [CATransaction begin];
+                        [CATransaction setDisableActions:YES];
+                        [browser.metal.layer removeFromSuperlayer];
+                        [CATransaction commit];
+                        browser.metal = nil;
+                        browser.prefersMetal = NO;
+                    }
                 }
             }];
         if (accepted) {
@@ -2581,12 +2649,14 @@ static NSRect inlineVideoRect(NSArray *entry) {
 
 - (void)presentOnCPU:(NSData *)data width:(uint32_t)width height:(uint32_t)height scale:(double)scale {
     self.metal.layer.hidden = YES;
-    self.canvas.image = imageFromPixels(data, width, height, scale);
-    if (!self.canvas.image) {
+    CGImageRef image = cgImageFromPixels(data, width, height);
+    if (!image) {
+        [self.canvas setFrameImage:NULL scale:scale];
         self.status.stringValue = @"The renderer returned an invalid frame.";
         return;
     }
-    [self.canvas setNeedsDisplay:YES];
+    [self.canvas setFrameImage:image scale:scale];
+    CGImageRelease(image);
 }
 
 - (void)didPresentOnMetal:(CFTimeInterval)displayTime queued:(uint64_t)queued {
@@ -2674,8 +2744,11 @@ void gust_run_browser(const char *url, uint64_t setupNS) {
             gust_set_test_fixture_root(fixtureRoot.bytes, fixtureRoot.length);
             [GustDownloadManager sharedManager].fixtureRootCertificate = fixtureRoot;
         }
+        // Core Animation presents the renderer's CPU frame directly (see GustCanvas). The Metal blit path
+        // adds a ~110 MiB transient, shows no latency benefit (scroll frames use the CPU path), and its
+        // drawables were never presented in the sessions measured, so it is opt-in: GUST_RENDERER=metal.
         browser.prefersMetal = !browser.snapshotPath.length &&
-            ![environment[@"GUST_RENDERER"] isEqualToString:@"cpu"];
+            [environment[@"GUST_RENDERER"] isEqualToString:@"metal"];
         NSApp.delegate = browser;
         [NSApp run];
         (void)browser;

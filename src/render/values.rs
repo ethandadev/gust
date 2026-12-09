@@ -343,8 +343,9 @@ fn calc_atom(cursor: &mut Cursor) -> Option<Term> {
         .map_or(cursor.input.len(), |i| i.max(1));
     // A sign belongs to the number it precedes; split on `-` only after a number.
     let mut end = end;
-    if let Some(minus) = cursor.input[1.min(cursor.input.len())..end].find('-') {
-        let candidate = minus + 1;
+    let skip = cursor.input.chars().next().map_or(0, char::len_utf8);
+    if let Some(minus) = cursor.input[skip.min(end)..end].find('-') {
+        let candidate = minus + skip;
         let prev = cursor.input.as_bytes()[candidate - 1];
         if !prev.eq_ignore_ascii_case(&b'e') {
             end = candidate;
@@ -1160,6 +1161,13 @@ mod tests {
         assert_eq!(px("calc(10px + 5)"), None);
         assert_eq!(px("calc(10px / 0)"), None);
         assert_eq!(px("calc(1px"), None);
+    }
+
+    #[test]
+    fn calc_terms_starting_with_a_multibyte_character_are_rejected_not_sliced() {
+        // Found by fuzzing: a non-ASCII first character put the sign search inside a character.
+        assert_eq!(px("calc(\u{663}fr - 1px)"), None);
+        assert_eq!(px("calc(\u{663}-1px)"), None);
     }
 
     #[test]

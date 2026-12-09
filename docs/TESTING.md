@@ -236,28 +236,34 @@ to the timeout can flip between runs.
 
 ### Latest result
 
-Seed 1, 3000 cases, about 150 s on a 14-core Apple Silicon Mac with 6 jobs: no
-crashes, no panics, no stack overflows, no memory blowups (peak RSS 116 MB). 21
-timing findings (the known list; one near the 10 s threshold does not reproduce every run), all on 300 KB to 2 MB generated documents. The ones timed
-alone finished in 11 to 21 s (`slow`); five did not finish within the 30 s
-re-run allowance (`hang`) and were not run longer, so they are not proven
-infinite. The pattern is superlinear layout rather than a runaway loop:
+Seeds 1, 2 and 3, 3000 cases each, about 18 to 20 s per seed on a 14-core Apple
+Silicon Mac with 6 jobs: no crashes, no panics, no stack overflows, no memory
+blowups (peak RSS 258 to 281 MB) and no timing findings. The known list is empty.
+Slowest passing case: 1.0 s.
 
-- Narrow viewports: 150,000 `<span>`s render in 0.22 s at 800x600 but
-  11.6 s at 3x3 (`--replay 1:200`).
-- Large text blocks: one paragraph of 8,000 words takes 0.08 s, 32,000 words
-  1.1 s, about 14x for 4x the input.
-- Large generated CSS documents also exceed 10 s (`--replay 1:1321`).
+History: the first seed-1 run took about 150 s and found 21 timing findings
+(`slow` or `hang`, 11 s to over 30 s on 300 KB to 2 MB generated documents). All of
+them were one quadratic: Core Text's `CTTypesetterSuggestLineBreak` costs time
+proportional to the length of the string it is given, so breaking a long
+paragraph line by line was O(n^2). `native/text.m` now breaks paragraphs longer
+than 4096 UTF-16 units through a sliding window a few lines long, and:
 
-Seed 2, 3000 cases: also no crashes, panics or memory blowups (peak RSS
-118 MB) and 27 findings of the same kind, all slow or unfinished within 30 s on
-large inputs (not added to the known list; seed 1 is the checked-in baseline).
+| Case | Before | After |
+| --- | ---: | ---: |
+| 150,000-span style page at 3x3 (`--replay 1:200`) | 11.6 s | 0.14 s |
+| one paragraph, 8,000 words at 800x600 | 80 ms | 11 ms |
+| one paragraph, 32,000 words | 1.1 s | 26 ms |
+| the 21 known findings, slowest replay | over 30 s (hang) | 0.97 s |
+
+With the timeouts gone the fuzzer also found three real panics that the old runs
+never reached, fixed and covered by unit tests: a block inside a decorated inline
+element left a stale decoration (`1:931`, `1:2647`), and a `calc()` term starting
+with a multibyte character was sliced inside the character (`1:2687`).
 
 None of the generated deeply nested documents, hostile scripts, session
 streams or extreme viewport arguments crashed or hung Gust (deep nesting ends
-in a clean `gust: ...` error). The seed 1 findings are in the known list. They
-are real robustness issues (a 1 MB page can take 10 to 30 seconds or more) but
-not crashes.
+in a clean `gust: ...` error). Findings 1:2414 and 1:2449 were near the timeout
+and did not reproduce on the old build either.
 
 ## 4. CI
 

@@ -455,6 +455,65 @@ struct Rule<'a> {
 
 type Vars = HashMap<String, String>;
 
+/// Rules bucketed by what their selectors' rightmost compound requires (id, class, tag), so an
+/// element is only matched against rules that can apply to it instead of every rule.
+struct RuleIndex<'a> {
+    by_id: HashMap<&'a str, Vec<(u32, u32)>>,
+    by_class: HashMap<&'a str, Vec<(u32, u32)>>,
+    by_tag: HashMap<String, Vec<(u32, u32)>>,
+    any: Vec<(u32, u32)>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn new(rules: &[Rule<'a>]) -> Self {
+        let mut index = RuleIndex {
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            any: Vec::new(),
+        };
+        for (order, rule) in rules.iter().enumerate() {
+            for (which, selector) in rule.selectors.iter().enumerate() {
+                let entry = (order as u32, which as u32);
+                match selector.key() {
+                    selectors::Key::Id(id) => index.by_id.entry(id).or_default().push(entry),
+                    selectors::Key::Class(class) => {
+                        index.by_class.entry(class).or_default().push(entry)
+                    }
+                    selectors::Key::Tag(tag) => index.by_tag.entry(tag).or_default().push(entry),
+                    selectors::Key::Any => index.any.push(entry),
+                }
+            }
+        }
+        index
+    }
+
+    /// Every (rule, selector) that could match `node`, without duplicates.
+    fn candidates(&self, node: &Node, lowered: &mut String, out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        out.extend_from_slice(&self.any);
+        if let Some(list) = node.attribute("id").and_then(|id| self.by_id.get(id)) {
+            out.extend_from_slice(list);
+        }
+        if let Some(classes) = node.attribute("class") {
+            for class in classes.split(super::html::html_space) {
+                if let Some(list) = self.by_class.get(class) {
+                    out.extend_from_slice(list);
+                }
+            }
+        }
+        lowered.clear();
+        lowered.push_str(node.name());
+        lowered.make_ascii_lowercase();
+        if let Some(list) = self.by_tag.get(lowered.as_str()) {
+            out.extend_from_slice(list);
+        }
+        // A class listed twice on an element would otherwise match its rules twice.
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
 pub struct Computed {
     pub styles: Vec<Style>,
     /// Present when `::before` or `::after` boxes were generated: the original
@@ -610,6 +669,10 @@ pub fn compute_all<'a>(
         parse_sheet(sheet, &mut rules, 1, viewport, dark, 0);
     }
 
+    let _siblings = selectors::sibling_cache(nodes);
+    let rule_index = RuleIndex::new(&rules);
+    let mut candidates: Vec<(u32, u32)> = Vec::new();
+    let mut lowered = String::new();
     let mut styles = vec![Style::default(); nodes.len()];
     let mut vars: Vec<Option<Rc<Vars>>> = vec![None; nodes.len()];
     let mut generated: Vec<(usize, Pseudo, Style, String)> = Vec::new();
@@ -639,16 +702,17 @@ pub fn compute_all<'a>(
         }
         matched.clear();
         pseudo_matched.clear();
-        for (order, rule) in rules.iter().enumerate() {
-            for selector in &rule.selectors {
-                if !selector.matches(nodes, index) {
-                    continue;
-                }
-                match selector.pseudo {
-                    None => matched.push((rule.origin, selector.specificity, order)),
-                    Some(pseudo) => {
-                        pseudo_matched.push((pseudo, rule.origin, selector.specificity, order))
-                    }
+        rule_index.candidates(node, &mut lowered, &mut candidates);
+        for &(order, which) in &candidates {
+            let (order, rule) = (order as usize, &rules[order as usize]);
+            let selector = &rule.selectors[which as usize];
+            if !selector.matches(nodes, index) {
+                continue;
+            }
+            match selector.pseudo {
+                None => matched.push((rule.origin, selector.specificity, order)),
+                Some(pseudo) => {
+                    pseudo_matched.push((pseudo, rule.origin, selector.specificity, order))
                 }
             }
         }
@@ -1017,12 +1081,14 @@ fn parse_sheet<'a>(
 ) {
     while !sheet.trim_start().is_empty() && rules.len() < MAX_RULES {
         sheet = sheet.trim_start();
-        let semicolon = sheet.find(';');
         let brace = sheet.find('{');
-        if sheet.starts_with('@') && semicolon.is_some_and(|s| brace.is_none_or(|b| s < b)) {
-            // Statement at-rules such as @import and @charset.
-            sheet = &sheet[semicolon.unwrap_or(0) + 1..];
-            continue;
+        if sheet.starts_with('@') {
+            // Statement at-rules such as @import and @charset: a `;` before the next `{`. Only
+            // look that far, or a sheet without semicolons is rescanned for every rule.
+            if let Some(semicolon) = sheet[..brace.unwrap_or(sheet.len())].find(';') {
+                sheet = &sheet[semicolon + 1..];
+                continue;
+            }
         }
         let Some(start) = brace else { break };
         let prelude = sheet[..start].trim();
