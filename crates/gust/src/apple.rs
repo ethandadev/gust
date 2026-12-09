@@ -302,8 +302,14 @@ extern "C" fn gust_rust_open_document(
                 .map(str::to_owned)
                 .ok_or("document security context is not valid UTF-8")
         };
+        let url = text(url, url_len)?;
         let context = render::SecurityContext {
-            url: text(url, url_len)?,
+            user_agent: if url.is_empty() {
+                String::new()
+            } else {
+                gust_net::useragent::user_agent_for(&url)
+            },
+            url,
             csp: text(csp, csp_len)?,
         };
         render::RenderDocument::prepare_in(body, scripts_allowed, &context)

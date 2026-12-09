@@ -486,3 +486,30 @@ fn public_pages_cannot_load_scripts_or_stylesheets_from_private_network_addresse
         assert!(error.contains("private network"), "{target}: {error}");
     }
 }
+
+#[test]
+fn requests_carry_an_explicit_user_agent_and_language_and_no_client_hints() {
+    let fixture = Fixture::start();
+    let response = fixture.fetch("/echo-headers").unwrap();
+    let headers = String::from_utf8_lossy(&response.body).into_owned();
+    let value = |name: &str| {
+        headers
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .map(str::to_owned)
+    };
+    let agent = value("User-Agent").expect("a User-Agent header");
+    assert_eq!(agent, crate::useragent::user_agent_for(&fixture.url("/")));
+    assert!(
+        agent.starts_with("Mozilla/5.0 (iPhone;") && agent.ends_with(crate::useragent::PRODUCT)
+    );
+    assert!(!agent.contains("CFNetwork"), "{agent}");
+    assert_eq!(
+        value("Accept-Language").as_deref(),
+        Some(crate::useragent::ACCEPT_LANGUAGE)
+    );
+    assert!(headers.lines().all(|line| {
+        let name = line.split(':').next().unwrap_or("").to_ascii_lowercase();
+        !name.starts_with("sec-ch-ua") && !name.starts_with("sec-fetch")
+    }));
+}

@@ -35,6 +35,12 @@ typedef struct {
     uint8_t cache_state;
 } RustwebFetchResponse;
 
+// Keep this layout identical to NativeOptions in crates/gust-net/src/net.rs.
+typedef struct {
+    RustwebBytes user_agent;
+    RustwebBytes accept_language;
+} RustwebOptions;
+
 // Keep these values identical to ErrorKind::from_native in crates/gust-net/src/net.rs.
 enum {
     RustwebErrorOther = 0,
@@ -1088,7 +1094,7 @@ void gust_release_browser_session(const void *session) {
 
 void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebBytes fixtureRoot,
                    uint8_t loadsStylesheet, const void *browserHandle, RustwebBytes formBody,
-                   uint8_t isFormPost, RustwebFetchResponse *out) {
+                   uint8_t isFormPost, const RustwebOptions *options, RustwebFetchResponse *out) {
 #if !GUST_TEST_HOOKS
     fixtureRoot.len = 0;
 #endif
@@ -1156,6 +1162,18 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
         request.mainDocumentURL = documentURL ?: url;
         request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        // Always set explicitly: the system default identifies as a networking library, and sites
+        // treat that as a bot. The values come from the Rust caller so one place decides them.
+        if (options != NULL) {
+            NSString *agent = options->user_agent.len == 0 ? nil :
+                [[NSString alloc] initWithBytes:options->user_agent.data length:options->user_agent.len
+                                       encoding:NSUTF8StringEncoding];
+            NSString *language = options->accept_language.len == 0 ? nil :
+                [[NSString alloc] initWithBytes:options->accept_language.data length:options->accept_language.len
+                                       encoding:NSUTF8StringEncoding];
+            if (agent.length != 0) [request setValue:agent forHTTPHeaderField:@"User-Agent"];
+            if (language.length != 0) [request setValue:language forHTTPHeaderField:@"Accept-Language"];
+        }
 
         RustwebCacheEntry *entry = delegate.cacheable ? CacheLookup(delegate.cacheKey) : nil;
         if (entry != nil && [entry isFreshAt:[NSDate date]]) {

@@ -5,3 +5,4 @@
 pub mod downloads;
 pub mod net;
 pub mod socket;
+pub mod useragent;

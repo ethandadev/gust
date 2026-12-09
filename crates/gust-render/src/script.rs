@@ -144,8 +144,8 @@ struct HostState {
     sockets: websocket::Sockets,
     mse: mse::Sources,
     video_playback: HashMap<NodeId, VideoPlaybackState>,
-    /// The document's Content-Security-Policy: `eval`, Trusted Types policy names.
-    csp: crate::csp::Policies,
+    /// The document's Content-Security-Policy and what the browser says about itself.
+    env: crate::PageEnv,
 }
 
 #[cfg(test)]
@@ -154,7 +154,7 @@ fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, Vec<S
         document,
         sources,
         super::ModuleGraph::default(),
-        crate::csp::Policies::default(),
+        crate::PageEnv::default(),
     )
 }
 
@@ -162,7 +162,7 @@ pub(super) fn run_with_modules(
     document: &mut Document,
     sources: Vec<PageScript>,
     modules: super::ModuleGraph,
-    csp: crate::csp::Policies,
+    env: crate::PageEnv,
 ) -> (ScriptState, Vec<String>) {
     let mut state = ScriptState {
         realm: Realm::new(),
@@ -187,7 +187,7 @@ pub(super) fn run_with_modules(
             sockets: websocket::Sockets::default(),
             mse: mse::Sources::default(),
             video_playback: HashMap::new(),
-            csp,
+            env,
         },
     };
     let mut host = DocumentHost {
@@ -550,15 +550,16 @@ fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut
 
 impl Host for DocumentHost<'_> {
     fn require_trusted_types(&self) -> bool {
-        self.state.csp.requires_trusted_types()
+        self.state.env.csp.requires_trusted_types()
     }
 
     fn allow_trusted_type_policy(&self, name: &str, duplicate: bool) -> bool {
-        self.state.csp.allows_trusted_policy(name, duplicate)
+        self.state.env.csp.allows_trusted_policy(name, duplicate)
     }
 
     fn allow_string_compilation(&self) -> Result<(), String> {
         self.state
+            .env
             .csp
             .check_eval()
             .map_err(|violation| violation.to_string())
@@ -802,6 +803,9 @@ impl Host for DocumentHost<'_> {
             NAVIGATOR => match name {
                 "language" => string(self.state.languages.first().map_or("en-US", String::as_str)),
                 "languages" => Value::HostObject(LANGUAGES),
+                "userAgent" if !self.state.env.user_agent.is_empty() => {
+                    string(&self.state.env.user_agent)
+                }
                 _ => Value::Undefined,
             },
             MEDIA_PROTOTYPE => match name {

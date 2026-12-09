@@ -60,6 +60,16 @@ pub struct SecurityContext {
     /// The enforced `Content-Security-Policy` header value (several policies are joined with
     /// commas). `Content-Security-Policy-Report-Only` must not be passed here.
     pub csp: String,
+    /// The `User-Agent` the browser sends for this document, reported as `navigator.userAgent`.
+    /// Empty means "unknown": the property is then undefined, as for a document with no network.
+    pub user_agent: String,
+}
+
+/// What a running page may learn about its own embedding, and the rules it must obey.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageEnv {
+    pub csp: csp::Policies,
+    pub user_agent: String,
 }
 
 /// An external script the browser process should fetch.
@@ -134,6 +144,7 @@ pub struct RenderDocument {
     /// Scripts the document policy refused, integrity failures and similar load errors.
     policy_errors: Vec<String>,
     policies: csp::Policies,
+    user_agent: String,
     script_bytes: usize,
     stylesheets: Vec<LinkedStylesheet>,
     modules: ModuleGraph,
@@ -245,6 +256,7 @@ impl RenderDocument {
             script_meta,
             policy_errors: plan.errors,
             policies,
+            user_agent: context.user_agent.clone(),
             script_bytes: 0,
             stylesheets,
             modules: ModuleGraph::default(),
@@ -403,7 +415,10 @@ impl RenderDocument {
                 &mut self.document,
                 scripts,
                 std::mem::take(&mut self.modules),
-                self.policies.clone(),
+                PageEnv {
+                    csp: self.policies.clone(),
+                    user_agent: self.user_agent.clone(),
+                },
             );
             errors.extend(run_errors);
             self.script_state = Some(state);
@@ -2178,6 +2193,7 @@ mod tests {
         SecurityContext {
             url: "https://m.example.com/watch?v=1".into(),
             csp: csp.into(),
+            user_agent: "Test/1.0".into(),
         }
     }
 
@@ -2300,6 +2316,15 @@ mod tests {
             "script-src 'unsafe-inline'; require-trusted-types-for 'script'; trusted-types good",
         );
         assert_eq!(body_text(&doc), "aBC");
+    }
+
+    #[test]
+    fn navigator_user_agent_is_the_one_the_browser_sends() {
+        let page = "<body></body><script>document.body.textContent = navigator.userAgent;</script>";
+        assert_eq!(body_text(&run_in(page, "")), "Test/1.0");
+        let mut doc = RenderDocument::prepare(page.as_bytes(), true).unwrap();
+        doc.run_scripts();
+        assert_eq!(body_text(&doc), "undefined");
     }
 
     #[test]

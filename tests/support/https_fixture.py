@@ -115,6 +115,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_subresource()
             return
 
+        if self.path == "/echo-headers":
+            body = "".join(f"{name}: {value}\n" for name, value in self.headers.items()).encode()
+            self.html(200, body)
+            return
+
         self.send_response(404 if self.path == "/missing" else 200)
         self.send_header("Content-Type", "application/octet-stream")
         if self.path.startswith("/csp/"):

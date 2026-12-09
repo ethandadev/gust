@@ -198,6 +198,14 @@ impl NativeBytes {
     }
 }
 
+/// Per-request settings the native loader applies. Keep this layout identical to
+/// `RustwebOptions` in platform/macos/net/net.m.
+#[repr(C)]
+struct NativeOptions {
+    user_agent: NativeBytes,
+    accept_language: NativeBytes,
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct NativeResponse {
@@ -250,6 +258,7 @@ unsafe extern "C" {
         browser_session: *const c_void,
         form_body: NativeBytes,
         is_form_post: u8,
+        options: *const NativeOptions,
         out: *mut NativeResponse,
     );
     fn rustweb_release_fetch_response(owner: *const c_void);
@@ -451,6 +460,17 @@ pub(crate) fn fetch_script_with_fixture_root(
 
 fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
     let mut raw = NativeResponse::default();
+    // Subresources and form posts identify as the document that made them, so a page and its
+    // scripts never see two different browsers.
+    let agent = crate::useragent::user_agent_for(if request.document_url.is_empty() {
+        url
+    } else {
+        request.document_url
+    });
+    let options = NativeOptions {
+        user_agent: NativeBytes::borrowed(agent.as_bytes()),
+        accept_language: NativeBytes::borrowed(crate::useragent::ACCEPT_LANGUAGE.as_bytes()),
+    };
     // SAFETY: The input slices stay alive through this synchronous call. The native side
     // initializes raw and retains the allocations needed to copy out the result.
     unsafe {
@@ -464,6 +484,7 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
                 .map_or(ptr::null(), |browser| browser.0.as_ptr()),
             NativeBytes::borrowed(request.form_body.unwrap_or_default().as_bytes()),
             u8::from(request.form_body.is_some()),
+            &options,
             &mut raw,
         );
     }
