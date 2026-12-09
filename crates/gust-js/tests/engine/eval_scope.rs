@@ -240,3 +240,33 @@ fn direct_eval_corner_cases() {
         "two"
     );
 }
+
+#[test]
+fn an_embedder_can_forbid_compiling_strings_for_every_eval_form() {
+    struct NoEval;
+    impl gust_js::Host for NoEval {
+        fn allow_string_compilation(&self) -> Result<(), String> {
+            Err("eval blocked by policy".into())
+        }
+    }
+    let mut host = NoEval;
+    for source in [
+        "eval('1')",
+        "(0, eval)('1')",
+        "function f() { var x = 1; return eval('x'); } f()",
+        "new Function('return 1')",
+    ] {
+        let mut realm = gust_js::Realm::new();
+        let error = realm.eval(source, &mut host).unwrap_err().to_string();
+        assert!(
+            error.contains("eval blocked by policy"),
+            "{source}: {error}"
+        );
+    }
+    let mut realm = gust_js::Realm::new();
+    // Non-string arguments are returned as they are, without compiling anything.
+    assert_eq!(
+        realm.eval("eval(7)", &mut host).unwrap(),
+        gust_js::Value::Number(7.0)
+    );
+}

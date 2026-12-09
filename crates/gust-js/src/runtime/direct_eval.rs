@@ -22,9 +22,24 @@ impl Evaluator<'_> {
     }
 
     pub(super) fn direct_eval(&mut self, args: &[Value], frame: &Frame) -> Result<Value, Error> {
-        let Some(Value::String(source)) = args.first() else {
-            return Ok(args.first().cloned().unwrap_or(Value::Undefined));
+        let input = args.first().cloned().unwrap_or(Value::Undefined);
+        let is_trusted_script = self
+            .realm
+            .trusted_type_value(&input, TrustedType::Script)
+            .is_some();
+        if !is_trusted_script && !matches!(input, Value::String(_)) {
+            return Ok(input);
+        }
+        // A TrustedScript is accepted as is; a string needs the default policy when the
+        // document requires Trusted Types, and the embedder may forbid compiling strings.
+        let source = match self.trusted_sink_value(input, TrustedType::Script, "eval")? {
+            Value::String(source) => source,
+            other => return Ok(other),
         };
+        let source = &source;
+        self.host
+            .allow_string_compilation()
+            .map_err(|message| Error::runtime("EvalError", message))?;
         if source.len() > MAX_SOURCE_BYTES {
             return Err(Error::limit("source size"));
         }

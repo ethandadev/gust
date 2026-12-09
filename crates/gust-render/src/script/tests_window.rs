@@ -283,6 +283,6 @@ fn small_globals_exist_and_do_not_throw() {
         .take(10)
         .collect::<Vec<_>>()
         .join(","),
-        "function,3,function,function,function,function,function,denied,true,number"
+        "function,3,function,function,function,function,function,denied,object,number"
     );
 }
