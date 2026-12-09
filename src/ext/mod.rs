@@ -13,3 +13,4 @@
 #![allow(dead_code)]
 
 pub mod json;
+pub mod match_patterns;
