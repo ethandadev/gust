@@ -194,8 +194,12 @@ impl Evaluator<'_> {
                 if let Value::Object(id) = &this {
                     let index = self.realm.check_object(*id)?;
                     if let ObjectKind::Function(closure) = &self.realm.objects[index].kind {
-                        if let Some(text) = closure.function.source_text() {
-                            return Ok(Value::String(text.to_owned()));
+                        // Functions of the JavaScript half of the standard library print as
+                        // native code, like the built-ins they stand for.
+                        if &*closure.function.source.url != PRELUDE_URL {
+                            if let Some(text) = closure.function.source_text() {
+                                return Ok(Value::String(text.to_owned()));
+                            }
                         }
                     }
                 }
@@ -238,6 +242,11 @@ impl Evaluator<'_> {
                     };
                 }
                 Ok(Value::String(String::from_utf8_lossy(bytes).into_owned()))
+            }
+            Native::InternalDynamicFunction => {
+                let prefix = self.coerce_text(&arg(0))?;
+                let list = self.list_from_array_like(&arg(1))?;
+                self.dynamic_function(&prefix, &list)
             }
             Native::InternalTimeZone => Ok(Value::String(date::host_time_zone())),
             Native::InternalZoneAbbr => {

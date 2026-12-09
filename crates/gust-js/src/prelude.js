@@ -1172,6 +1172,30 @@
   defineGlobal('TextEncoder', TextEncoder);
   defineGlobal('TextDecoder', TextDecoder);
 
+  // ---- GeneratorFunction, AsyncFunction, AsyncGeneratorFunction ---------------------
+  // Like `Function`, these build a function from text; the engine does the work.
+  const dynamicFunction = __gustDynamicFunction;
+  for (const [name, prefix, sample] of [
+    ['GeneratorFunction', 'function*', function* () {}],
+    ['AsyncFunction', 'async function', async function () {}],
+    ['AsyncGeneratorFunction', 'async function*', async function* () {}],
+  ]) {
+    const home = Object.getPrototypeOf(sample);
+    const Constructor = {
+      [name]: function (...args) {
+        return dynamicFunction(prefix, args);
+      },
+    }[name];
+    defineProperty(Constructor, 'length', { value: 1, configurable: true });
+    defineProperty(Constructor, 'prototype', {
+      value: home, writable: false, enumerable: false, configurable: false,
+    });
+    Object.setPrototypeOf(Constructor, Function);
+    defineProperty(home, 'constructor', {
+      value: Constructor, writable: false, enumerable: false, configurable: true,
+    });
+  }
+
   // ---- Symbol.species ---------------------------------------------------------
   // `get [Symbol.species]() { return this; }` on the constructors that create derived
   // objects (Array methods, Promise.prototype.then, ArrayBuffer.prototype.slice, ...).

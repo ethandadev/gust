@@ -916,12 +916,10 @@ impl Evaluator<'_> {
         length: usize,
         items: Vec<Option<Value>>,
     ) -> Result<Value, Error> {
-        let Some(constructor) = species else {
-            let result = self.new_array(Vec::new())?;
-            self.write_elements(&result, items, 0)?;
-            return Ok(result);
+        let result = match species {
+            Some(constructor) => self.construct(constructor, &[Value::Number(length as f64)])?,
+            None => self.new_array(Vec::new())?,
         };
-        let result = self.construct(constructor, &[Value::Number(length as f64)])?;
         if !matches!(result, Value::Object(_)) {
             return Err(Error::type_error(
                 "species constructor did not return an object",

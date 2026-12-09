@@ -429,6 +429,7 @@ impl Realm {
                 "__gustUtf8Decode",
                 "__gustTimeZone",
                 "__gustZoneAbbr",
+                "__gustDynamicFunction",
             ] {
                 object.properties.remove(hook);
                 object.property_order.retain(|name| name != hook);
@@ -672,6 +673,10 @@ struct Object {
     prototype: Option<ObjectId>,
     module_exports: Option<HashMap<String, ModuleBinding>>,
     extensible: bool,
+    /// For closures: `length` and `name` start out virtual (computed from the function) and
+    /// become ordinary own properties the first time a script observes or changes them
+    /// through reflection, so that they can be deleted and redefined.
+    function_props_realized: bool,
 }
 
 impl Object {
@@ -687,6 +692,7 @@ impl Object {
             prototype: None,
             module_exports: None,
             extensible: true,
+            function_props_realized: false,
         }
     }
 }
@@ -2621,6 +2627,28 @@ impl<'a> Evaluator<'a> {
         )
     }
 
+    /// CreateDynamicFunction: builds a function from parameter and body text. `prefix` is
+    /// the function form: "function", "async function", "function*" or "async function*".
+    fn dynamic_function(&mut self, prefix: &str, args: &[Value]) -> Result<Value, Error> {
+        let mut parameters = Vec::new();
+        for value in args.iter().take(args.len().saturating_sub(1)) {
+            parameters.push(self.coerce_text(value)?);
+        }
+        let body = match args.last() {
+            Some(value) => self.coerce_text(value)?,
+            None => String::new(),
+        };
+        let parameters = parameters.join(",");
+        if !parser::brackets_balanced(&parameters) || !parser::brackets_balanced(&body) {
+            return Err(Error::runtime(
+                "SyntaxError",
+                "Function constructor arguments have unbalanced brackets",
+            ));
+        }
+        let source = format!("({prefix} anonymous({parameters}\n) {{\n{body}\n}})");
+        self.eval_global(&source)
+    }
+
     fn instanceof(&mut self, value: Value, constructor: Value) -> Result<Value, Error> {
         if let Value::HostFunction(id) = constructor {
             return self
@@ -3046,10 +3074,14 @@ impl<'a> Evaluator<'a> {
                             | ObjectKind::Native(_),
                             "call",
                         ) => self.realm.builtin(Builtin::FunctionCall),
-                        (ObjectKind::Function(closure), "length") => {
+                        (ObjectKind::Function(closure), "length")
+                            if !object.function_props_realized =>
+                        {
                             Value::Number(closure.function.length() as f64)
                         }
-                        (ObjectKind::Function(closure), "name") => {
+                        (ObjectKind::Function(closure), "name")
+                            if !object.function_props_realized =>
+                        {
                             Value::String(closure.function.name.clone().unwrap_or_default())
                         }
                         _ => Value::Undefined,
@@ -3212,7 +3244,40 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Turns a closure's virtual `length` and `name` into ordinary own properties.
+    fn realize_function_properties(&mut self, value: &Value) {
+        let Value::Object(id) = value else {
+            return;
+        };
+        let Some(object) = self.realm.objects.get_mut(id.index) else {
+            return;
+        };
+        let ObjectKind::Function(closure) = &object.kind else {
+            return;
+        };
+        if object.function_props_realized {
+            return;
+        }
+        let length = Value::Number(closure.function.length() as f64);
+        let name = Value::String(closure.function.name.clone().unwrap_or_default());
+        object.function_props_realized = true;
+        for (position, (key, value)) in [("length", length), ("name", name)].into_iter().enumerate()
+        {
+            if object.properties.contains_key(key) {
+                continue;
+            }
+            object.properties.insert(key.into(), value);
+            let at = position.min(object.property_order.len());
+            object.property_order.insert(at, key.into());
+            object.non_enumerable.insert(key.into());
+            object.non_writable.insert(key.into());
+        }
+    }
+
     fn delete_property(&mut self, base: &Value, key: &str) -> Result<bool, Error> {
+        if matches!(key, "length" | "name") {
+            self.realize_function_properties(base);
+        }
         match base {
             Value::Null | Value::Undefined => Err(Error::type_error(
                 "cannot delete a property of null or undefined",
@@ -3302,7 +3367,9 @@ impl<'a> Evaluator<'a> {
                                 matches!(key, "buffer" | "byteLength" | "byteOffset" | "length")
                                     || binary::view_index(*view, key).is_some()
                             }
-                            ObjectKind::Function(_) => matches!(key, "length" | "name"),
+                            ObjectKind::Function(_) => {
+                                !object.function_props_realized && matches!(key, "length" | "name")
+                            }
                             ObjectKind::Regex { .. } => matches!(key, "source" | "flags"),
                             ObjectKind::Builtin(Builtin::Object) => {
                                 matches!(key, "keys" | "assign")
@@ -3498,7 +3565,13 @@ impl<'a> Evaluator<'a> {
             object.property_order.push("prototype".into());
             object.non_enumerable.insert("prototype".into());
             object.non_configurable.insert("prototype".into());
-        } else if function.kind == FunctionKind::Ordinary && !function.asynchronous {
+        } else if function.asynchronous {
+            let Value::Object(function_id) = value else {
+                unreachable!()
+            };
+            self.realm.objects[function_id.index].prototype =
+                Some(self.realm.intrinsics["%AsyncFunction.prototype%"]);
+        } else if function.kind == FunctionKind::Ordinary {
             let prototype = self.realm.new_object(ObjectKind::Ordinary)?;
             self.set_property(&prototype, "constructor", value.clone())?;
             let Value::Object(proto_id) = prototype else {
@@ -3942,25 +4015,7 @@ impl<'a> Evaluator<'a> {
             },
             Builtin::BigInt => self.bigint_function(args),
             Builtin::Boolean => Ok(Value::Bool(args.first().is_some_and(Value::is_truthy))),
-            Builtin::FunctionConstructor => {
-                let mut parameters = Vec::new();
-                for value in args.iter().take(args.len().saturating_sub(1)) {
-                    parameters.push(self.coerce_text(value)?);
-                }
-                let body = match args.last() {
-                    Some(value) => self.coerce_text(value)?,
-                    None => String::new(),
-                };
-                let parameters = parameters.join(",");
-                if !parser::brackets_balanced(&parameters) || !parser::brackets_balanced(&body) {
-                    return Err(Error::runtime(
-                        "SyntaxError",
-                        "Function constructor arguments have unbalanced brackets",
-                    ));
-                }
-                let source = format!("(function anonymous({parameters}\n) {{\n{body}\n}})");
-                self.eval_global(&source)
-            }
+            Builtin::FunctionConstructor => self.dynamic_function("function", args),
             Builtin::String => Ok(Value::String(match args.first() {
                 Some(symbol @ Value::Symbol(..)) => symbol.to_js_string(),
                 Some(value) => self.string_conversion(value.clone())?,
@@ -4692,6 +4747,7 @@ impl<'a> Evaluator<'a> {
             Builtin::ObjectHasOwnProperty => {
                 let key = args.first().unwrap_or(&Value::Undefined);
                 let key_name = self.realm.property_name(key);
+                self.realize_function_properties(&receiver);
                 let found = match &receiver {
                     Value::Null | Value::Undefined => {
                         return Err(Error::type_error(
@@ -4706,6 +4762,7 @@ impl<'a> Evaluator<'a> {
                                 || matches!(object.kind, ObjectKind::Array { .. })
                                     && key == "length"
                                 || matches!(object.kind, ObjectKind::Function(_))
+                                    && !object.function_props_realized
                                     && matches!(key.as_str(), "length" | "name")
                                 || matches!(object.kind, ObjectKind::TypedArray(view)
                                     if binary::view_index(view, &key).is_some())
@@ -4862,6 +4919,7 @@ impl<'a> Evaluator<'a> {
             Builtin::ObjectGetOwnPropertyDescriptor => {
                 let target = args.first().unwrap_or(&Value::Undefined);
                 let key = args.get(1).unwrap_or(&Value::Undefined);
+                self.realize_function_properties(target);
                 if let Some((_, proxy_target, handler)) = self.proxy_of(target)? {
                     let key = self.coerce_property_key(key)?;
                     return self.proxy_get_own_property_descriptor(proxy_target, handler, &key);
@@ -4909,6 +4967,7 @@ impl<'a> Evaluator<'a> {
                                 ))
                             } else if let ObjectKind::Function(closure) = &object.kind {
                                 match name.as_str() {
+                                    _ if object.function_props_realized => None,
                                     "length" => Some((
                                         Some(Value::Number(closure.function.length() as f64)),
                                         None,
@@ -4993,6 +5052,7 @@ impl<'a> Evaluator<'a> {
                         "Object.defineProperty target must be an object",
                     ));
                 };
+                self.realize_function_properties(&Value::Object(*target));
                 if let Some((proxy_target, handler)) = self.proxy_ref(*target)? {
                     let key = self.coerce_property_key(args.get(1).unwrap_or(&Value::Undefined))?;
                     let descriptor = args.get(2).cloned().unwrap_or(Value::Undefined);
@@ -5316,6 +5376,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn own_property_names(&mut self, value: &Value) -> Result<Vec<String>, Error> {
+        self.realize_function_properties(value);
         if let Value::Object(id) = value {
             if let Ok(Some((target, _))) = self.proxy_ref(*id) {
                 return self.own_property_names(&Value::Object(target));
@@ -5359,6 +5420,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn own_keys(&mut self, value: &Value) -> Result<Vec<String>, Error> {
+        self.realize_function_properties(value);
         if let Value::Object(id) = value {
             if let Ok(Some((target, _))) = self.proxy_ref(*id) {
                 return self.own_keys(&Value::Object(target));

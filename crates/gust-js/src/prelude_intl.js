@@ -1304,24 +1304,25 @@
     ? undefined : new NumberFormat(locales, options));
   const numberValueOf = Number.prototype.valueOf;
   const bigintValueOf = BigInt.prototype.valueOf;
+  // The locale arguments are read from `args` so that each method keeps its specified length.
   install(Number.prototype, {
-    toLocaleString(locales, options) {
+    toLocaleString(...args) {
       const value = apply(numberValueOf, this, []);
-      return (numberSlot(locales, options) || defaultNumberFormat).format(value);
+      return (numberSlot(args[0], args[1]) || defaultNumberFormat).format(value);
     },
   });
   install(BigInt.prototype, {
-    toLocaleString(locales, options) {
+    toLocaleString(...args) {
       const value = apply(bigintValueOf, this, []);
-      return (numberSlot(locales, options) || defaultNumberFormat).format(value);
+      return (numberSlot(args[0], args[1]) || defaultNumberFormat).format(value);
     },
   });
   const dateMethod = (name, required, defaults) => {
     install(DatePrototype, {
-      [name](locales, options) {
+      [name](...args) {
         const time = apply(dateValue, this, []);
         if (time !== time) return 'Invalid Date';
-        const slot = initializeDateTimeFormat(locales, options, required, defaults);
+        const slot = initializeDateTimeFormat(args[0], args[1], required, defaults);
         return formatDate(slot, time);
       },
     });
@@ -1330,7 +1331,10 @@
   dateMethod('toLocaleDateString', 'date', 'date');
   dateMethod('toLocaleTimeString', 'time', 'time');
   install(Array.prototype, {
-    toLocaleString(locales, options) {
+    toLocaleString(...args) {
+      if (this === undefined || this === null) {
+        throw new TypeError('Array.prototype.toLocaleString called on null or undefined');
+      }
       const array = Object(this);
       const length = Math.min(Math.max(Math.trunc(+array.length) || 0, 0), 2 ** 53 - 1);
       let result = '';
@@ -1338,7 +1342,7 @@
         if (index > 0) result += ',';
         const element = array[index];
         if (element !== undefined && element !== null) {
-          result += String(element.toLocaleString(locales, options));
+          result += String(element.toLocaleString(args[0], args[1]));
         }
       }
       return result;
@@ -1346,9 +1350,9 @@
   });
   const defaultCollator = new Collator();
   install(String.prototype, {
-    localeCompare(that, locales, options) {
+    localeCompare(that, ...rest) {
       if (this === undefined || this === null) throw new TypeError('String.prototype.localeCompare called on null or undefined');
-      const instance = locales === undefined && options === undefined ? defaultCollator : new Collator(locales, options);
+      const instance = rest[0] === undefined && rest[1] === undefined ? defaultCollator : new Collator(rest[0], rest[1]);
       return instance.compare(String(this), String(that));
     },
   });

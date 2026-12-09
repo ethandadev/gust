@@ -259,6 +259,7 @@ natives! {
     InternalUtf8Decode("__gustUtf8Decode", 3),
     InternalTimeZone("__gustTimeZone", 0),
     InternalZoneAbbr("__gustZoneAbbr", 1),
+    InternalDynamicFunction("__gustDynamicFunction", 2),
 }
 
 impl Native {
@@ -423,6 +424,15 @@ impl Realm {
         roots.insert(
             "%AsyncGeneratorFunction.prototype%",
             async_generator_function_prototype,
+        );
+        let async_function_prototype = self.push_plain_object(Some(function_prototype));
+        roots.insert("%AsyncFunction.prototype%", async_function_prototype);
+        self.symbol_data(
+            async_function_prototype,
+            11,
+            "Symbol.toStringTag",
+            Value::String("AsyncFunction".into()),
+            false,
         );
         for (prototype, tag, function_prototype_object) in [
             (
@@ -623,10 +633,14 @@ impl Realm {
             ("Number.parseFloat", "parseFloat"),
         ] {
             let (owner, key) = alias.split_once('.').expect("alias path");
-            if let Some(Binding {
-                value: Some(value), ..
-            }) = self.environments[0].bindings.get(source).cloned()
-            {
+            let global = self
+                .global_object
+                .and_then(|global| self.objects[global.index].properties.get(source).cloned());
+            let binding = self.environments[0]
+                .bindings
+                .get(source)
+                .and_then(|binding| binding.value.clone());
+            if let Some(value) = global.or(binding) {
                 self.define_constant(roots[owner], key, value);
             }
         }
@@ -676,6 +690,7 @@ impl Realm {
             "%AsyncGeneratorPrototype%",
             "%GeneratorFunction.prototype%",
             "%AsyncGeneratorFunction.prototype%",
+            "%AsyncFunction.prototype%",
         ] {
             intrinsics.insert(name, roots[name]);
         }
@@ -806,6 +821,123 @@ impl Realm {
             }
             object.properties.insert((*key).into(), value);
             object.non_enumerable.insert((*key).into());
+        }
+        self.name_builtin_functions(&roots);
+    }
+
+    /// Gives the older `Builtin` functions their `name` and `length` own properties.
+    fn name_builtin_functions(&mut self, roots: &HashMap<&'static str, ObjectId>) {
+        const TABLE: &[(&str, u32)] = &[
+            ("Promise", 1),
+            ("ArrayBuffer", 1),
+            ("queueMicrotask", 1),
+            ("Object.keys", 1),
+            ("Object.assign", 2),
+            ("Object.create", 2),
+            ("Object.getPrototypeOf", 1),
+            ("Object.setPrototypeOf", 2),
+            ("Object.defineProperty", 3),
+            ("Object.getOwnPropertyNames", 1),
+            ("Object.getOwnPropertyDescriptor", 2),
+            ("Object.getOwnPropertySymbols", 1),
+            ("Object.prototype.hasOwnProperty", 1),
+            ("Array.isArray", 1),
+            ("String.prototype.slice", 2),
+            ("String.prototype.trim", 0),
+            ("String.prototype.indexOf", 1),
+            ("String.prototype.toLowerCase", 0),
+            ("String.prototype.toUpperCase", 0),
+            ("String.prototype.split", 2),
+            ("Number.prototype.toString", 1),
+            ("Math.floor", 1),
+            ("Math.log", 1),
+            ("Math.min", 2),
+            ("Math.clz32", 1),
+            ("Math.random", 0),
+            ("JSON.parse", 2),
+            ("Symbol.for", 1),
+            ("Symbol.keyFor", 1),
+            ("Map.prototype.get", 1),
+            ("Map.prototype.set", 2),
+            ("Map.prototype.has", 1),
+            ("Map.prototype.delete", 1),
+            ("Map.prototype.clear", 0),
+            ("Map.prototype.entries", 0),
+            ("Map.prototype.keys", 0),
+            ("Map.prototype.values", 0),
+            ("Map.prototype.forEach", 1),
+            ("Set.prototype.add", 1),
+            ("Set.prototype.has", 1),
+            ("Set.prototype.delete", 1),
+            ("Set.prototype.clear", 0),
+            ("Set.prototype.values", 0),
+            ("Set.prototype.keys", 0),
+            ("Set.prototype.forEach", 1),
+            ("Promise.resolve", 1),
+            ("Promise.reject", 1),
+            ("Promise.all", 1),
+            ("Promise.race", 1),
+            ("Promise.prototype.then", 2),
+            ("Promise.prototype.catch", 1),
+            ("Promise.prototype.finally", 1),
+            ("Date.now", 0),
+            ("Function.prototype.call", 1),
+            ("Function.prototype.bind", 1),
+            ("Error.prototype.toString", 0),
+            ("WeakMap.prototype.get", 1),
+            ("WeakMap.prototype.set", 2),
+            ("WeakMap.prototype.has", 1),
+            ("WeakMap.prototype.delete", 1),
+            ("WeakSet.prototype.add", 1),
+            ("WeakSet.prototype.has", 1),
+            ("WeakSet.prototype.delete", 1),
+        ];
+        for (path, length) in TABLE {
+            let (owner, key) = path.rsplit_once('.').unwrap_or(("", path));
+            let value = if owner.is_empty() {
+                self.environments[0]
+                    .bindings
+                    .get(key)
+                    .and_then(|binding| binding.value.clone())
+            } else {
+                let root = |name: &str| {
+                    roots.get(name).copied().or_else(|| {
+                        match self.environments[0].bindings.get(name)?.value {
+                            Some(Value::Object(id)) => Some(id),
+                            _ => None,
+                        }
+                    })
+                };
+                let target = match owner.strip_suffix(".prototype") {
+                    Some(base) => root(base).and_then(|root| {
+                        match self.objects[root.index].properties.get("prototype") {
+                            Some(Value::Object(prototype)) => Some(*prototype),
+                            _ => None,
+                        }
+                    }),
+                    None => root(owner),
+                };
+                target.and_then(|target| self.objects[target.index].properties.get(key).cloned())
+            };
+            let Some(Value::Object(id)) = value else {
+                continue;
+            };
+            let function = &mut self.objects[id.index];
+            if !matches!(function.kind, ObjectKind::Builtin(_)) {
+                continue;
+            }
+            for (name, value) in [
+                ("name", Value::String(key.to_owned())),
+                ("length", Value::Number(f64::from(*length))),
+            ] {
+                if function.properties.contains_key(name) {
+                    continue;
+                }
+                function.properties.insert(name.into(), value);
+                function.property_order.push(name.into());
+                function.non_enumerable.insert(name.into());
+                function.non_writable.insert(name.into());
+            }
         }
     }
 

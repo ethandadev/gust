@@ -250,3 +250,39 @@ fn names_the_host_owns_still_go_to_the_host() {
         Value::String("hi".into())
     );
 }
+
+#[test]
+fn builtin_function_properties_are_ordinary_and_aliases_stay_identical() {
+    assert_eq!(text("Number.parseFloat === parseFloat"), "true");
+    assert_eq!(text("Number.parseInt === parseInt"), "true");
+    assert_eq!(
+        text("[Object.keys.length, Object.defineProperty.length, Map.prototype.set.length, Promise.resolve.length].join()"),
+        "1,3,2,1"
+    );
+    assert_eq!(text("Object.keys.name + Promise.name"), "keysPromise");
+    assert_eq!(
+        text("delete String.prototype.localeCompare.length; String.prototype.localeCompare.hasOwnProperty('length')"),
+        "false"
+    );
+    assert_eq!(
+        text("function f(a, b) {} delete f.length; [f.hasOwnProperty('length'), f.length, f.hasOwnProperty('name')].join()"),
+        "false,,true"
+    );
+}
+
+#[test]
+fn dynamic_function_kinds_have_their_own_constructors() {
+    assert_eq!(
+        text("const A = Object.getPrototypeOf(async function () {}).constructor; A.name + (A !== Function) + (new A('return 1')() instanceof Promise)"),
+        "AsyncFunctiontruetrue"
+    );
+    assert_eq!(
+        text("const G = Object.getPrototypeOf(function* () {}).constructor; [...new G('yield 1; yield 2')()].join()"),
+        "1,2"
+    );
+    assert_eq!(text("(function () {}).constructor === Function"), "true");
+    assert_eq!(
+        text("Array.prototype.map.toString().includes('[native code]') && [].toLocaleString.toString().includes('[native code]')"),
+        "true"
+    );
+}

@@ -295,6 +295,7 @@ impl Evaluator<'_> {
 
     /// All own keys (strings then symbols) of an object, running `ownKeys` traps.
     pub(super) fn own_keys_of(&mut self, value: &Value) -> Result<Vec<Value>, Error> {
+        self.realize_function_properties(value);
         if let Some((_, target, handler)) = self.proxy_of(value)? {
             return match self.trap(handler, "ownKeys")? {
                 Some(trap) => {
