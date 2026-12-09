@@ -21,7 +21,7 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use boxes::Decor;
-use css::{Display, Length, Style, TextAlign, TextStyle, VerticalAlign};
+use css::{Display, Length, Style, TextAlign, TextStyle, TextTransform, VerticalAlign, WhiteSpace};
 use forms::{input_kind, InputKind};
 use html::{Kind, Node};
 
@@ -939,6 +939,80 @@ impl Inline {
         link: Option<usize>,
         element: Option<usize>,
     ) {
+        let transformed;
+        let text = match style.transform {
+            TextTransform::None => text,
+            TextTransform::Upper => {
+                transformed = text.to_uppercase();
+                &transformed
+            }
+            TextTransform::Lower => {
+                transformed = text.to_lowercase();
+                &transformed
+            }
+            TextTransform::Capitalize => {
+                let mut previous_letter = false;
+                transformed = text
+                    .chars()
+                    .flat_map(|c| {
+                        let word_start = !previous_letter && c.is_alphanumeric();
+                        previous_letter = c.is_alphanumeric() || c == '\'';
+                        if word_start {
+                            c.to_uppercase().collect::<Vec<_>>()
+                        } else {
+                            vec![c]
+                        }
+                    })
+                    .collect::<String>();
+                &transformed
+            }
+        };
+        match style.white_space {
+            WhiteSpace::Normal => self.append_collapsed(text, style, link, element, " "),
+            WhiteSpace::Nowrap => self.append_collapsed(text, style, link, element, "\u{a0}"),
+            WhiteSpace::PreLine => {
+                for (number, line) in text.split('\n').enumerate() {
+                    if number > 0 {
+                        self.space = None;
+                        self.push("\n", style, link, element);
+                    }
+                    self.append_collapsed(line, style, link, element, " ");
+                }
+            }
+            WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                if let Some((style, link, element)) = self.space.take() {
+                    self.push(" ", style, link, element);
+                }
+                let wrap = style.white_space == WhiteSpace::PreWrap;
+                let mut out = String::with_capacity(text.len());
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\r' => {}
+                        '\t' => out.push_str(&"\u{a0}".repeat(8)),
+                        ' ' if wrap && chars.peek() != Some(&' ') && !out.ends_with('\u{a0}') => {
+                            out.push(' ');
+                        }
+                        ' ' => out.push('\u{a0}'),
+                        c => out.push(c),
+                    }
+                }
+                if !out.is_empty() {
+                    self.push(&out, style, link, element);
+                }
+            }
+        }
+    }
+
+    /// Normal white-space processing: runs of white space collapse into one `space`.
+    fn append_collapsed(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        link: Option<usize>,
+        element: Option<usize>,
+        space: &str,
+    ) {
         let mut start = None;
         for (index, character) in text.char_indices() {
             if html::html_space(character) {
@@ -950,7 +1024,7 @@ impl Inline {
                 }
             } else if start.is_none() {
                 if let Some((style, link, element)) = self.space.take() {
-                    self.push(" ", style, link, element);
+                    self.push(space, style, link, element);
                 }
                 start = Some(index);
             }
@@ -1401,7 +1475,13 @@ impl<'a> Layout<'a> {
             if self.paint.len() >= MAX_PAINT_ITEMS {
                 return Err("Document contains too many painted items".into());
             }
-            let (line, metrics) = text.break_line(start, length, flow.width)?;
+            let line_width =
+                if matches!(flow.text.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+                    1.0e7
+                } else {
+                    flow.width
+                };
+            let (line, metrics) = text.break_line(start, length, line_width)?;
             let first_atom = atom_cursor;
             while atom_cursor < atoms.len() && atoms[atom_cursor].0 < metrics.next {
                 atom_cursor += 1;
@@ -2662,5 +2742,66 @@ mod form_style_tests {
             .unwrap();
         assert!((30..50).contains(&bottom), "{bottom}");
         assert!(differs(&f, 6, 4, 60, 20, WHITE) > 10);
+    }
+}
+
+#[cfg(test)]
+mod text_flow_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    fn frame(body: &str) -> Frame {
+        let html = format!("<body style='margin:0;font:16px Helvetica'>{body}");
+        render(html.as_bytes(), 200, 120, 1.0).unwrap()
+    }
+
+    fn rows_with_ink(frame: &Frame) -> Vec<usize> {
+        (0..120)
+            .filter(|&y| (0..200).any(|x| frame.pixels[(y * 200 + x) * 4..][..4] != WHITE))
+            .collect()
+    }
+
+    fn bands(rows: &[usize]) -> usize {
+        rows.windows(2).filter(|w| w[1] != w[0] + 1).count() + usize::from(!rows.is_empty())
+    }
+
+    #[test]
+    fn preformatted_text_keeps_newlines_and_indentation() {
+        let pre = frame("<div style='white-space:pre'>one\n  two\nthree</div>");
+        assert!(bands(&rows_with_ink(&pre)) >= 3);
+        let normal = frame("<div>one\n  two\nthree</div>");
+        assert_eq!(bands(&rows_with_ink(&normal)), 1);
+    }
+
+    #[test]
+    fn nowrap_keeps_a_long_sentence_on_one_line() {
+        let long = "word ".repeat(30);
+        let wrapped = frame(&format!("<div>{long}</div>"));
+        let nowrap = frame(&format!("<div style='white-space:nowrap'>{long}</div>"));
+        assert!(rows_with_ink(&wrapped).len() > rows_with_ink(&nowrap).len() * 2);
+    }
+
+    #[test]
+    fn text_transform_changes_the_painted_glyphs() {
+        let lower = frame("<div>abc</div>");
+        let upper = frame("<div style='text-transform:uppercase'>abc</div>");
+        assert_ne!(lower.pixels, upper.pixels);
+        let again = frame("<div>ABC</div>");
+        assert_eq!(upper.pixels, again.pixels);
+    }
+
+    #[test]
+    fn line_through_draws_a_strike_across_the_text() {
+        let plain = frame("<div>strike</div>");
+        let struck = frame("<div style='text-decoration:line-through'>strike</div>");
+        let ink = |f: &Frame| f.pixels.iter().filter(|&&b| b != 255).count();
+        assert!(
+            ink(&struck) > ink(&plain),
+            "{} {}",
+            ink(&struck),
+            ink(&plain)
+        );
     }
 }

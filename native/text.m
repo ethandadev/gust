@@ -162,6 +162,9 @@ void *gust_text_new(const GustTextRun *runs, size_t count) {
                 (__bridge NSString *)kCTUnderlineStyleAttributeName:
                     @((run.flags & 4) ? kCTUnderlineStyleSingle : kCTUnderlineStyleNone),
             } mutableCopy];
+            if (run.flags & 32) {
+                attributes[@"GustStrike"] = @YES;
+            }
             if (run.letter_spacing != 0) {
                 attributes[(__bridge NSString *)kCTKernAttributeName] = @(run.letter_spacing);
             }
@@ -253,6 +256,24 @@ void gust_canvas_line(void *canvas, void *line, double x, double baseline) {
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextSetTextPosition(context, 0, 0);
     CTLineDraw(line, context);
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    for (CFIndex index = 0; index < CFArrayGetCount(runs); ++index) {
+        CTRunRef run = CFArrayGetValueAtIndex(runs, index);
+        CFDictionaryRef attributes = CTRunGetAttributes(run);
+        if (!CFDictionaryContainsKey(attributes, CFSTR("GustStrike")) || CTRunGetGlyphCount(run) == 0) {
+            continue;
+        }
+        CGPoint origin;
+        CTRunGetPositions(run, CFRangeMake(0, 1), &origin);
+        CGFloat ascent = 0;
+        double width = CTRunGetTypographicBounds(run, CFRangeMake(0, 0), &ascent, NULL, NULL);
+        CGColorRef color = (CGColorRef)CFDictionaryGetValue(attributes, kCTForegroundColorAttributeName);
+        if (color) {
+            CGContextSetFillColorWithColor(context, color);
+        }
+        CGFloat thickness = MAX(1.0, ascent / 14.0);
+        CGContextFillRect(context, CGRectMake(origin.x, -ascent * 0.32 - thickness / 2, width, thickness));
+    }
     CGContextRestoreGState(context);
 }
 
