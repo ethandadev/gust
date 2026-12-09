@@ -14,3 +14,4 @@
 
 pub mod json;
 pub mod match_patterns;
+pub mod manifest;
