@@ -132,6 +132,33 @@ static NSString *stringFromBytes(const uint8_t *bytes, size_t len) {
 @implementation GustPage
 @end
 
+// The first page request starts before AppKit finishes launching, so its network round trips
+// overlap process and window setup. navigate: adopts the result once, and only for the same URL
+// in the first tab; any other navigation loads normally. Download claims behave as in a normal
+// load because gust_run_browser enables them before this starts.
+@interface GustEarlyLoad : NSObject
+@property(copy) NSString *url;
+@property(strong) GustPage *page;
+@property(strong) dispatch_semaphore_t done;
+@end
+@implementation GustEarlyLoad
++ (instancetype)startWithURL:(NSString *)url {
+    GustEarlyLoad *load = [[GustEarlyLoad alloc] init];
+    load.url = url;
+    load.page = [[GustPage alloc] init];
+    load.done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        gust_rust_load(url.UTF8String, (__bridge void *)load.page);
+        dispatch_semaphore_signal(load.done);
+    });
+    return load;
+}
+- (GustPage *)wait {
+    dispatch_semaphore_wait(self.done, DISPATCH_TIME_FOREVER);
+    return self.page;
+}
+@end
+
 @interface GustFormResult : NSObject
 @property(copy) NSString *value;
 @property BOOL password;
@@ -879,6 +906,7 @@ static BOOL ReduceMotionPreferred(void) {
 @interface GustBrowser : NSObject <NSApplicationDelegate, NSWindowDelegate, GustChromeViewDelegate,
                                    NSTextFieldDelegate, GustDownloadsControllerDelegate>
 @property(copy) NSString *initialURL;
+@property(strong) GustEarlyLoad *earlyLoad;
 @property(strong) GustChromeView *chrome;
 @property(strong) NSMutableArray<GustTab *> *tabs;
 @property(strong) GustTab *activeTab;
@@ -2034,13 +2062,21 @@ static NSRect inlineVideoRect(NSArray *entry) {
     self.status.stringValue = @"Loading…";
     self.status.hidden = YES;
 
+    GustEarlyLoad *early = self.earlyLoad;
+    self.earlyLoad = nil;
+    if (postBody || ![early.url isEqualToString:url]) early = nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        GustPage *page = [[GustPage alloc] init];
-        if (postBody) {
-            gust_rust_post_form(url.UTF8String, documentURL.UTF8String, postBody.UTF8String,
-                                (__bridge void *)page);
+        GustPage *page;
+        if (early) {
+            page = [early wait];
         } else {
-            gust_rust_load(url.UTF8String, (__bridge void *)page);
+            page = [[GustPage alloc] init];
+            if (postBody) {
+                gust_rust_post_form(url.UTF8String, documentURL.UTF8String, postBody.UTF8String,
+                                    (__bridge void *)page);
+            } else {
+                gust_rust_load(url.UTF8String, (__bridge void *)page);
+            }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (navigation != tab.navigation || ![self.tabs containsObject:tab]) {
@@ -2695,6 +2731,13 @@ void gust_run_browser(const char *url, uint64_t setupNS) {
         }
         browser.prefersMetal = !browser.snapshotPath.length &&
             ![environment[@"GUST_RENDERER"] isEqualToString:@"cpu"];
+        if ([browser.initialURL.lowercaseString hasPrefix:@"https://"]) {
+            // The fixture trust above is already in place. Claims are normally enabled by
+            // connectDownloads; do it first so an attachment is handed to the downloads manager
+            // exactly as it would be by a load that starts after launch.
+            GustDownloadsEnableNavigationClaims();
+            browser.earlyLoad = [GustEarlyLoad startWithURL:browser.initialURL];
+        }
         NSApp.delegate = browser;
         [NSApp run];
         (void)browser;
