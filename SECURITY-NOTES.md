@@ -1,8 +1,8 @@
 # Security notes
 
 This file records the networking, security and sandboxing audit of the transport layer
-(`src/net.rs`, `platform/macos/net/net.m`, `src/socket.rs`, `platform/macos/net/socket.m`, `platform/macos/net/page-socket.*`,
-`platform/macos/net/modules.*`, `src/apple.rs`) and the risks that remain. Each fixed issue has a
+(`crates/gust-net/src/net.rs`, `platform/macos/net/net.m`, `crates/gust-net/src/socket.rs`, `platform/macos/net/socket.m`, `platform/macos/net/page-socket.*`,
+`platform/macos/net/modules.*`, `crates/gust/src/apple.rs`) and the risks that remain. Each fixed issue has a
 regression test under `tests/support/`.
 
 ## What the transport guarantees
@@ -30,7 +30,7 @@ regression test under `tests/support/`.
   `Accept-Encoding`, revalidates with `ETag` and `Last-Modified`, drops the entry for a
   URL that receives a form POST and never stores the POST result, and re-applies every
   policy (origin, MIME type, size, CSP flags) to a cached response.
-- Every `extern "C"` function in `src/apple.rs` refuses null pointers, non-UTF-8 text and
+- Every `extern "C"` function in `crates/gust/src/apple.rs` refuses null pointers, non-UTF-8 text and
   oversized lengths, and the ones that run renderer code are wrapped in `catch_unwind`.
 
 ## Risks that remain

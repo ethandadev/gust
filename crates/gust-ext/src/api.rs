@@ -4,7 +4,7 @@
 //!
 //! # What the statuses mean
 //!
-//! * `Implemented`: the decision logic is written and unit-tested in `src/ext`. It still
+//! * `Implemented`: the decision logic is written and unit-tested in `crates/gust-ext`. It still
 //!   has to be bound to JavaScript by the JS agent (see `docs/EXTENSIONS.md`).
 //! * `Stub`: the shim answers with a canned value or does nothing; there is no logic behind it.
 //! * `Missing`: the member does not exist; calling it must throw `TypeError`-style
@@ -20,7 +20,7 @@ use super::permissions::{lookup, Engine};
 
 pub const RUNTIME_STATE: &str =
     "No extension API is exposed to scripts yet: the statuses below describe the Rust \
-foundation in src/ext, not what a page can call. Binding it needs the hooks in docs/EXTENSIONS.md.";
+foundation in crates/gust-ext, not what a page can call. Binding it needs the hooks in docs/EXTENSIONS.md.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiStatus {

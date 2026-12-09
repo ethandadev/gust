@@ -12,7 +12,7 @@ typedef struct {
     size_t len;
 } RustwebBytes;
 
-// Keep this layout identical to NativeResponse in src/net.rs.
+// Keep this layout identical to NativeResponse in crates/gust-net/src/net.rs.
 typedef struct {
     const void *owner;
     RustwebBytes url;
@@ -32,7 +32,7 @@ typedef struct {
     uint8_t cache_state;
 } RustwebFetchResponse;
 
-// Keep these values identical to ErrorKind::from_native in src/net.rs.
+// Keep these values identical to ErrorKind::from_native in crates/gust-net/src/net.rs.
 enum {
     RustwebErrorOther = 0,
     RustwebErrorInvalidURL = 1,
@@ -51,7 +51,7 @@ enum {
     RustwebErrorCancelled = 14,
 };
 
-// Keep these values identical to CacheState in src/net.rs.
+// Keep these values identical to CacheState in crates/gust-net/src/net.rs.
 enum {
     RustwebCacheNetwork = 0,
     RustwebCacheFresh = 1,

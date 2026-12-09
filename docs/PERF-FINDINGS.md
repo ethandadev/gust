@@ -75,7 +75,7 @@ build time or semantic risk, so `Cargo.toml` is unchanged.
 | `opt-level = "s"` | 2.24 MB | 7.13 | 18.29 | 18.36 |
 | `opt-level = 3` | n/a | | | (JS micro-loop: 7.7 vs 8.2 ms, noise) |
 
-`panic = "abort"` is rejected on semantics, not speed: `src/apple.rs` wraps
+`panic = "abort"` is rejected on semantics, not speed: `crates/gust/src/apple.rs` wraps
 every FFI entry in `catch_unwind` so a renderer or fetch panic becomes an error
 instead of killing the browser process.
 
@@ -158,14 +158,14 @@ What changed:
   paragraph was quadratic. Paragraphs over 4,096 UTF-16 units are broken
   through a sliding window with an adaptive chunk size; offsets stay
   paragraph-absolute.
-- **Line memory (platform/macos/graphics/text.m, src/render.rs).** A `CTLine` keeps its shaped
+- **Line memory (platform/macos/graphics/text.m, crates/gust-render/src/lib.rs).** A `CTLine` keeps its shaped
   glyph arrays (about 4 KB for an 80-character line). After layout has taken
   the offsets it needs, lines are compacted to their attributed text and are
   shaped again on draw, with a 192-entry shared ring of recently drawn lines.
   Right-to-left and astral-plane lines are never compacted.
-- **Inline decorations (src/render.rs).** Decoration ranges were rescanned for
+- **Inline decorations (crates/gust-render/src/lib.rs).** Decoration ranges were rescanned for
   every line of a paragraph; they are now entered and left once per paragraph.
-- **Style (src/render/css.rs, selectors.rs).** Rules are bucketed by the id,
+- **Style (crates/gust-render/src/css.rs, selectors.rs).** Rules are bucketed by the id,
   class or tag their rightmost compound needs; sibling-position pseudo-classes
   and `+`/`~` use positions computed once per style pass for parents with more
   than 24 children; `parse_sheet` no longer searches the whole remaining sheet
@@ -248,7 +248,7 @@ with the same 12 frameworks. ld-prime (Xcode 26) rejects `-lazy_framework`, so
 the build alone cannot defer them. Options: split headless commands into a
 second small binary linked only to Foundation, CoreGraphics, CoreText and
 ImageIO, or `dlopen` the window frameworks from `apple::run_browser`
-(touches `src/apple.rs`, `src/main.rs`, `platform/macos/window/app.m`). Worth about 1.5-2 ms
+(touches `crates/gust/src/apple.rs`, `crates/gust/src/main.rs`, `platform/macos/window/app.m`). Worth about 1.5-2 ms
 of the 18 ms headless run; low priority since the target is met 11x over.
 
 ### D. tools/bench/perf_gate.py cannot see sub-10 ms changes or Gust's real memory
