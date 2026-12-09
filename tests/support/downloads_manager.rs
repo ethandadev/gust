@@ -771,3 +771,173 @@ fn reveal_in_finder_targets_the_file_the_partial_file_or_the_folder() {
     // SAFETY: clearing the callback makes the context unused.
     unsafe { manager.set_reveal_callback(None, std::ptr::null_mut()) };
 }
+
+fn persistent_manager(fixture: &Fixture, directory: &TempDir, state: &Path) -> Manager {
+    let manager = Manager::new(directory.path(), Some(state), 4, 1 << 30);
+    manager.set_fixture_root(&fixture.ca_der);
+    manager
+}
+
+#[test]
+fn the_list_survives_a_relaunch_and_interrupted_downloads_resume() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("persist");
+    let support = TempDir::new("persist-state");
+    let state = support.join("Gust/downloads.json");
+    let size = 1_500_000;
+
+    let (done_id, paused_id, failed_id, cancelled_id, running_id);
+    let (done_before, paused_before);
+    {
+        let manager = persistent_manager(&fixture, &directory, &state);
+        done_id = manager
+            .start(&fixture.url("/file/5000?cd=attachment%3B%20filename%3Dsetup.exe"), None)
+            .expect("done");
+        done_before = wait_for_state(&manager, &done_id, State::Completed);
+
+        paused_id = manager
+            .start(&fixture.url(&format!("/file/{size}?lm=1&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dpaused.bin")), None)
+            .expect("paused");
+        wait_for_bytes(&manager, &paused_id, 200_000);
+        assert!(manager.pause(&paused_id));
+        paused_before = manager.info(&paused_id).expect("info");
+
+        failed_id = manager.start(&fixture.url("/status/404"), None).expect("failed");
+        wait_for_state(&manager, &failed_id, State::Failed);
+
+        cancelled_id = manager
+            .start(&fixture.url("/file/1000000?chunk=20000&delay=30"), None)
+            .expect("cancelled");
+        wait_for_bytes(&manager, &cancelled_id, 20_000);
+        assert!(manager.cancel(&cancelled_id));
+
+        // Still transferring when the app quits.
+        running_id = manager
+            .start(&fixture.url(&format!("/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Drunning.bin")), None)
+            .expect("running");
+        wait_for_bytes(&manager, &running_id, 150_000);
+    } // dropping the manager is the app quitting: it stops transfers and saves the list
+
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&state).expect("state file").permissions());
+    assert_eq!(mode & 0o777, 0o600, "the list contains URLs, so it is private");
+    assert!(std::fs::read_to_string(&state).expect("state").contains("\"version\""));
+
+    let manager = persistent_manager(&fixture, &directory, &state);
+    let done = manager.info(&done_id).expect("completed entry survives");
+    assert_eq!(done.state, State::Completed);
+    assert_eq!(done.filename, "setup.exe");
+    assert_eq!(done.path, done_before.path);
+    assert!(done.dangerous && done.quarantined);
+    assert_eq!(done.received, 5000);
+
+    let paused = manager.info(&paused_id).expect("paused entry survives");
+    assert_eq!(paused.state, State::Paused);
+    assert_eq!(paused.received, paused_before.received);
+    assert!(paused.resumable);
+
+    let failed = manager.info(&failed_id).expect("failed entry survives");
+    assert_eq!(failed.state, State::Failed);
+    assert!(failed.error.contains("404"));
+
+    assert_eq!(manager.info(&cancelled_id).expect("cancelled entry survives").state, State::Cancelled);
+
+    let running = manager.info(&running_id).expect("interrupted entry survives");
+    assert_eq!(running.state, State::Paused, "an interrupted transfer comes back paused");
+    assert!(running.received >= 150_000);
+    assert_eq!(
+        partial_size(&directory.join("running.bin.download")),
+        running.received as u64,
+        "the counter comes from the file on disk"
+    );
+
+    // Order is preserved and ids are stable.
+    let list = manager.list_json();
+    let positions: Vec<usize> = [&done_id, &paused_id, &failed_id, &cancelled_id, &running_id]
+        .iter()
+        .map(|id| list.find(id.as_str()).expect("id in list"))
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{list}");
+
+    // Both unfinished downloads continue with Range requests and finish byte for byte.
+    assert!(manager.resume(&paused_id));
+    assert!(manager.resume(&running_id));
+    wait_for_state(&manager, &paused_id, State::Completed);
+    wait_for_state(&manager, &running_id, State::Completed);
+    assert_eq!(std::fs::read(directory.join("paused.bin")).expect("read"), expected(size));
+    assert_eq!(std::fs::read(directory.join("running.bin")).expect("read"), expected(size));
+    let requests = fixture.requests();
+    assert!(requests.iter().any(|line| line.contains(&format!("range=bytes={}-", paused_before.received))), "{requests:?}");
+    assert!(requests.iter().any(|line| line.contains(&format!("range=bytes={}-", running.received))), "{requests:?}");
+    assert!(!directory.files().iter().any(|name| name.ends_with(".download")));
+}
+
+#[test]
+fn a_missing_partial_file_means_the_download_starts_again() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("lostpartial");
+    let support = TempDir::new("lostpartial-state");
+    let state = support.join("downloads.json");
+    let size = 1_000_000;
+    let id;
+    {
+        let manager = persistent_manager(&fixture, &directory, &state);
+        id = manager
+            .start(&fixture.url(&format!("/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dlost.bin")), None)
+            .expect("start");
+        wait_for_bytes(&manager, &id, 100_000);
+        assert!(manager.pause(&id));
+    }
+    std::fs::remove_file(directory.join("lost.bin.download")).expect("user deleted the partial file");
+
+    let manager = persistent_manager(&fixture, &directory, &state);
+    let info = manager.info(&id).expect("entry");
+    assert_eq!(info.state, State::Paused);
+    assert_eq!(info.received, 0);
+    assert!(!info.resumable);
+    let before = fixture.requests().len();
+    assert!(manager.resume(&id));
+    wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(std::fs::read(directory.join("lost.bin")).expect("read"), expected(size));
+    assert!(fixture.requests()[before..].iter().all(|line| line.contains("range=-")));
+}
+
+#[test]
+fn a_damaged_or_forged_list_cannot_inject_downloads() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("forged");
+    let support = TempDir::new("forged-state");
+    let state = support.join("downloads.json");
+
+    for garbage in ["", "not json", "[]", "{\"downloads\": 7}", "{\"downloads\": [1, \"two\", null]}"] {
+        std::fs::write(&state, garbage).expect("write list");
+        let manager = persistent_manager(&fixture, &directory, &state);
+        assert_eq!(manager.list_json(), "[]", "{garbage:?}");
+    }
+
+    let entry = |id: &str, url: &str, directory: &str, filename: &str, state: u32| {
+        format!(
+            "{{\"id\":\"{id}\",\"url\":\"{url}\",\"directory\":\"{directory}\",\"filename\":\"{filename}\",\"state\":{state},\"received\":5,\"total\":10}}"
+        )
+    };
+    let dir = directory.path().to_string_lossy().into_owned();
+    let list = [
+        entry("good", "https://example.com/a.bin", &dir, "a.bin", 3),
+        entry("downgraded", "http://example.com/a.bin", &dir, "a.bin", 3),
+        entry("credentials", "https://user:pw@example.com/a.bin", &dir, "a.bin", 3),
+        entry("traversal", "https://example.com/a.bin", &dir, "../../etc/passwd", 2),
+        entry("slash", "https://example.com/a.bin", &dir, "sub/a.bin", 2),
+        entry("hidden", "https://example.com/a.bin", &dir, ".ssh", 2),
+        entry("relative", "https://example.com/a.bin", "relative/dir", "a.bin", 3),
+        entry("badstate", "https://example.com/a.bin", &dir, "a.bin", 99),
+        entry("good", "https://example.com/dup.bin", &dir, "dup.bin", 3),
+    ]
+    .join(",");
+    std::fs::write(&state, format!("{{\"version\":1,\"downloads\":[{list}]}}")).expect("write list");
+
+    let manager = persistent_manager(&fixture, &directory, &state);
+    let json = manager.list_json();
+    assert_eq!(json.matches("\"id\":").count(), 1, "{json}");
+    let good = manager.info("good").expect("the valid entry loads");
+    assert_eq!(good.state, State::Completed);
+    assert!(manager.info("traversal").is_none() && manager.info("downgraded").is_none());
+}

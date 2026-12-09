@@ -879,6 +879,7 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     NSMutableDictionary<NSNumber *, GustDownloadItem *> *_tasks;
     dispatch_queue_t _callbackQueue;
     NSString *_stateFile;
+    BOOL _saveScheduled;
     dispatch_source_t _ticker;
     BOOL _invalidated;
 }
@@ -1683,14 +1684,205 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
             self->_ticker = nil;
         }
         [self saveLocked];
+        self->_saveScheduled = NO;
         [self->_session invalidateAndCancel];
     }];
 }
 
-// ---- Persistence (filled in below) ------------------------------------------
-- (void)loadStateLocked {
+// ---- Persistence -------------------------------------------------------------
+
+static const NSUInteger kStateFileVersion = 1;
+static const off_t kMaxStateFileBytes = 8 * 1024 * 1024;
+
+static id JSONValue(id value) {
+    return value ?: [NSNull null];
 }
+
+- (NSDictionary *)persistentRepresentation:(GustDownloadItem *)item {
+    return @{
+        @"id": item.identifier,
+        @"url": item.URLString,
+        @"directory": item.directory,
+        @"filename": item.filename ?: @"",
+        @"state": @(item.state),
+        @"received": @(item.receivedBytes),
+        @"total": @(item.totalBytes),
+        @"mimeType": item.mimeType ?: @"",
+        @"validator": JSONValue(item.validator),
+        @"dangerous": @(item.dangerous),
+        @"quarantined": @(item.quarantined),
+        @"resumable": @(item.resumable),
+        @"error": JSONValue(item.error),
+        @"requestedName": JSONValue(item.requestedName),
+        @"createdAt": @(item.createdAt.timeIntervalSince1970),
+        @"completedAt": item.completedAt ? @(item.completedAt.timeIntervalSince1970) : [NSNull null],
+    };
+}
+
+// Writes the list now: a private temporary file in the same folder, fsync, then rename, so
+// a crash leaves either the old list or the new one.
+- (void)writeStateLocked {
+    if (_stateFile.length == 0) {
+        return;
+    }
+    NSMutableArray *list = [NSMutableArray arrayWithCapacity:_items.count];
+    for (GustDownloadItem *item in _items) {
+        [list addObject:[self persistentRepresentation:item]];
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version": @(kStateFileVersion), @"downloads": list}
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:NULL];
+    if (json == nil) {
+        return;
+    }
+    NSString *folder = [_stateFile stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:folder
+                              withIntermediateDirectories:YES
+                                               attributes:@{NSFilePosixPermissions: @0700}
+                                                    error:NULL];
+    NSString *temporary = [NSString stringWithFormat:@"%@.%d.tmp", _stateFile, getpid()];
+    int fd = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    int savedErrno = 0;
+    BOOL ok = WriteFully(fd, json.bytes, json.length, &savedErrno) && fsync(fd) == 0;
+    close(fd);
+    if (!ok || rename(temporary.fileSystemRepresentation, _stateFile.fileSystemRepresentation) != 0) {
+        unlink(temporary.fileSystemRepresentation);
+    }
+}
+
+// Coalesces bursts of changes into one write about a quarter second later.
 - (void)saveLocked {
+    if (_stateFile.length == 0) {
+        return;
+    }
+    if (_invalidated) {
+        [self writeStateLocked];
+        return;
+    }
+    if (_saveScheduled) {
+        return;
+    }
+    _saveScheduled = YES;
+    __weak GustDownloadManager *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), _queue, ^{
+        GustDownloadManager *strongSelf = weakSelf;
+        if (strongSelf != nil && strongSelf->_saveScheduled) {
+            strongSelf->_saveScheduled = NO;
+            [strongSelf writeStateLocked];
+        }
+    });
+}
+
+// Names written by this manager are sanitized (<= 200 bytes) plus a " (n)" suffix.
+static BOOL IsSafeStoredFilename(NSString *name) {
+    if (name.length == 0 || [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 240 ||
+        [name hasPrefix:@"."] || [name containsString:@"/"] || [name containsString:@"\\"] ||
+        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
+        return NO;
+    }
+    NSString *prefix = [name substringToIndex:MIN(name.length, (NSUInteger)64)];
+    return [GustDownloadSanitizeFilename(prefix) isEqualToString:prefix];
+}
+
+static NSString *StringField(NSDictionary *entry, NSString *key) {
+    id value = entry[key];
+    return [value isKindOfClass:NSString.class] ? value : nil;
+}
+
+static NSNumber *NumberField(NSDictionary *entry, NSString *key) {
+    id value = entry[key];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+// Rebuilds the list from disk. Everything in the file is untrusted input: bad entries are
+// dropped, names are re-validated, and sizes are re-read from the partial files.
+- (void)loadStateLocked {
+    if (_stateFile.length == 0) {
+        return;
+    }
+    struct stat info;
+    if (stat(_stateFile.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_size <= 0 || info.st_size > kMaxStateFileBytes) {
+        return;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:_stateFile options:NSDataReadingMappedIfSafe error:NULL];
+    id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    NSArray *entries = [root isKindOfClass:NSDictionary.class] ? ((NSDictionary *)root)[@"downloads"] : nil;
+    if (![entries isKindOfClass:NSArray.class]) {
+        return;
+    }
+    NSMutableSet *seen = [NSMutableSet set];
+    for (id raw in entries) {
+        if (_items.count >= kMaxListedDownloads) {
+            break;
+        }
+        if (![raw isKindOfClass:NSDictionary.class]) {
+            continue;
+        }
+        NSDictionary *entry = raw;
+        NSString *identifier = StringField(entry, @"id");
+        NSString *urlString = StringField(entry, @"url");
+        NSString *directory = StringField(entry, @"directory");
+        NSString *filename = StringField(entry, @"filename") ?: @"";
+        NSNumber *stateNumber = NumberField(entry, @"state");
+        if (identifier.length == 0 || identifier.length > 64 || [seen containsObject:identifier] ||
+            ValidatedHTTPSURL(urlString, NULL) == nil || ![directory hasPrefix:@"/"] || stateNumber == nil ||
+            stateNumber.integerValue < GustDownloadStateQueued || stateNumber.integerValue > GustDownloadStateCancelled) {
+            continue;
+        }
+        // A stored name must already be a clean single component, or the entry is forged.
+        if (filename.length && !IsSafeStoredFilename(filename)) {
+            continue;
+        }
+        GustDownloadItem *item = [GustDownloadItem new];
+        item.identifier = identifier;
+        item.URLString = urlString;
+        item.directory = [directory stringByStandardizingPath];
+        item.filename = filename;
+        item.state = (GustDownloadState)stateNumber.integerValue;
+        item.mimeType = StringField(entry, @"mimeType") ?: @"";
+        item.validator = StringField(entry, @"validator");
+        item.requestedName = StringField(entry, @"requestedName");
+        item.error = StringField(entry, @"error");
+        item.dangerous = NumberField(entry, @"dangerous").boolValue;
+        item.quarantined = NumberField(entry, @"quarantined").boolValue;
+        item.resumable = NumberField(entry, @"resumable").boolValue;
+        item.receivedBytes = MAX(NumberField(entry, @"received").longLongValue, 0);
+        item.totalBytes = MAX(NumberField(entry, @"total").longLongValue, -1);
+        NSNumber *created = NumberField(entry, @"createdAt");
+        item.createdAt = [NSDate dateWithTimeIntervalSince1970:created ? created.doubleValue : 0];
+        NSNumber *completed = NumberField(entry, @"completedAt");
+        item.completedAt = completed ? [NSDate dateWithTimeIntervalSince1970:completed.doubleValue] : nil;
+
+        if (item.state == GustDownloadStateQueued || item.state == GustDownloadStateDownloading) {
+            // The app quit mid-transfer. The user decides whether to continue.
+            item.state = GustDownloadStatePaused;
+        }
+        if (item.state == GustDownloadStatePaused || item.state == GustDownloadStateFailed) {
+            struct stat partial;
+            if (item.filename.length && lstat(item.partialPath.fileSystemRepresentation, &partial) == 0 &&
+                S_ISREG(partial.st_mode)) {
+                item.receivedBytes = partial.st_size;  // the file, not the saved counter, is the truth
+            } else {
+                item.filename = @"";
+                item.receivedBytes = 0;
+                item.validator = nil;
+                item.resumable = NO;
+            }
+        }
+        if (item.state == GustDownloadStateCancelled) {
+            item.filename = @"";
+            item.receivedBytes = 0;
+        }
+        if (item.receivedBytes == 0 && item.state != GustDownloadStateCompleted) {
+            item.totalBytes = -1;
+        }
+        [seen addObject:identifier];
+        [_items addObject:item];
+    }
 }
 @end
 
