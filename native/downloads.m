@@ -133,7 +133,9 @@ static NSString *TruncateFilename(NSString *name, NSUInteger limit) {
     __block NSUInteger used = 0;
     [stem enumerateSubstringsInRange:NSMakeRange(0, stem.length)
                              options:NSStringEnumerationByComposedCharacterSequences
-                          usingBlock:^(NSString *piece, NSRange r, NSRange er, BOOL *stop) {
+                          usingBlock:^(NSString *piece, NSRange range, NSRange enclosing, BOOL *stop) {
+        (void)range;
+        (void)enclosing;
         NSUInteger bytes = [piece lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
         if (used + bytes > budget) {
             *stop = YES;

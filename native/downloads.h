@@ -14,14 +14,12 @@
 #import <Foundation/Foundation.h>
 
 // Objective-C forms of the string helpers (same behavior as the gust_download_* C functions).
-NS_ASSUME_NONNULL_BEGIN
-FOUNDATION_EXPORT NSString *GustDownloadSanitizeFilename(NSString *_Nullable name);
-FOUNDATION_EXPORT NSString *_Nullable GustDownloadFilenameFromContentDisposition(NSString *_Nullable header,
-                                                                                BOOL *_Nullable isAttachment);
-FOUNDATION_EXPORT BOOL GustDownloadIsDangerousFilename(NSString *_Nullable name, NSString *_Nullable mimeType);
-FOUNDATION_EXPORT BOOL GustDownloadShouldHandleResponse(NSString *_Nullable contentType,
-                                                       NSString *_Nullable contentDisposition);
-NS_ASSUME_NONNULL_END
+FOUNDATION_EXPORT NSString *GustDownloadSanitizeFilename(NSString *name);
+FOUNDATION_EXPORT NSString *GustDownloadFilenameFromContentDisposition(NSString *header,
+                                                                                BOOL *isAttachment);
+FOUNDATION_EXPORT BOOL GustDownloadIsDangerousFilename(NSString *name, NSString *mimeType);
+FOUNDATION_EXPORT BOOL GustDownloadShouldHandleResponse(NSString *contentType,
+                                                       NSString *contentDisposition);
 #endif
 
 #ifdef __cplusplus
