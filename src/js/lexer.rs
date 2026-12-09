@@ -207,10 +207,17 @@ impl Lexer<'_> {
                 cooked = Some(self.string(quote, start)?);
                 Tag::String
             }
-            Some(ch) if identifier_start(ch) => {
-                self.advance();
-                self.consume_while(identifier_part);
-                keyword(&self.source[start..self.cursor])
+            Some(ch)
+                if identifier_start(ch)
+                    || (ch == '\\' && self.source[start + 1..].starts_with('u')) =>
+            {
+                let (name, escaped) = self.identifier_name(start)?;
+                if escaped {
+                    cooked = Some(name);
+                    Tag::Identifier
+                } else {
+                    keyword(&self.source[start..self.cursor])
+                }
             }
             Some('#')
                 if self.source[start + 1..]
@@ -580,6 +587,70 @@ impl Lexer<'_> {
         Ok(tag)
     }
 
+    /// Scans an identifier name that may contain `\\u` escapes; returns the decoded
+    /// name and whether any escape was present.
+    fn identifier_name(&mut self, start: usize) -> Result<(String, bool), Error> {
+        let mut name = String::new();
+        let mut escaped = false;
+        loop {
+            let Some(ch) = self.peek() else { break };
+            if ch == '\\' {
+                if !self.source[self.cursor + 1..].starts_with('u') {
+                    return Err(Error::syntax(start, "invalid escape in identifier"));
+                }
+                self.cursor += 2;
+                let code = self.identifier_escape(start)?;
+                let Some(decoded) = char::from_u32(code) else {
+                    return Err(Error::syntax(start, "invalid Unicode escape in identifier"));
+                };
+                let valid = if name.is_empty() {
+                    identifier_start(decoded)
+                } else {
+                    identifier_part(decoded)
+                };
+                if !valid {
+                    return Err(Error::syntax(start, "invalid identifier escape"));
+                }
+                name.push(decoded);
+                escaped = true;
+            } else if (name.is_empty() && identifier_start(ch)) || (!name.is_empty() && identifier_part(ch)) {
+                self.advance();
+                name.push(ch);
+            } else {
+                break;
+            }
+        }
+        Ok((name, escaped))
+    }
+
+    /// After `\\u`: four hex digits or a braced code point.
+    fn identifier_escape(&mut self, start: usize) -> Result<u32, Error> {
+        if self.peek() == Some('{') {
+            self.advance();
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            while let Some(digit) = self.peek().and_then(|ch| ch.to_digit(16)) {
+                self.advance();
+                value = value.saturating_mul(16).saturating_add(digit);
+                digits += 1;
+            }
+            if digits == 0 || self.peek() != Some('}') || value > 0x10FFFF {
+                return Err(Error::syntax(start, "invalid Unicode escape in identifier"));
+            }
+            self.advance();
+            return Ok(value);
+        }
+        let mut value = 0;
+        for _ in 0..4 {
+            let Some(digit) = self.peek().and_then(|ch| ch.to_digit(16)) else {
+                return Err(Error::syntax(start, "invalid Unicode escape in identifier"));
+            };
+            self.advance();
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
     fn consume_while(&mut self, predicate: impl Fn(char) -> bool) {
         while self.peek().is_some_and(&predicate) {
             self.advance();
@@ -611,6 +682,18 @@ fn identifier_part(ch: char) -> bool {
 
 fn line_break(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Words that can never be identifiers, even when written with escapes.
+pub(super) fn is_reserved_word(word: &str) -> bool {
+    matches!(
+        word,
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
+            | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
+            | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null"
+            | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
+            | "var" | "void" | "while" | "with"
+    )
 }
 
 fn keyword(word: &str) -> Tag {

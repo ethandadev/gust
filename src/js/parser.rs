@@ -1811,6 +1811,7 @@ impl<'a> Parser<'a> {
         }
         let kind = match self.peek() {
             Tag::Identifier => {
+                self.check_escaped_reserved(self.cursor)?;
                 let name = self.take_text();
                 if self.strict
                     && name != "arguments"
@@ -2541,6 +2542,7 @@ strict: true,
         if self.peek() != Tag::Identifier {
             return Err(self.syntax("expected an identifier"));
         }
+        self.check_escaped_reserved(self.cursor)?;
         let name = self.take_text();
         if (self.strict && is_strict_binding_name(&name))
             || (self.await_count.is_some() && name == "await")
@@ -2556,7 +2558,7 @@ strict: true,
         if !self.source[token.start..token.end]
             .chars()
             .next()
-            .is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphabetic())
+            .is_some_and(|ch| ch == '_' || ch == '$' || ch == '\\' || ch.is_alphabetic())
         {
             return Err(self.syntax("expected a property name"));
         }
@@ -2567,7 +2569,21 @@ strict: true,
         let index = self.cursor;
         self.advance();
         let token = &self.tokens[index];
-        self.source[token.start..token.end].to_owned()
+        match (&token.tag, &token.cooked) {
+            (Tag::Identifier, Some(name)) => name.clone(),
+            _ => self.source[token.start..token.end].to_owned(),
+        }
+    }
+
+    /// An escaped identifier may not spell a reserved word where a name is bound or read.
+    fn check_escaped_reserved(&self, index: usize) -> Result<(), Error> {
+        let token = &self.tokens[index];
+        match (&token.tag, &token.cooked) {
+            (Tag::Identifier, Some(name)) if super::lexer::is_reserved_word(name) => {
+                Err(self.syntax(format_args!("keyword {name} must not contain escapes")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn end_of_statement(&self) -> bool {

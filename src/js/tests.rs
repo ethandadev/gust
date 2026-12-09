@@ -1720,3 +1720,28 @@ out.join('|')
         )
     );
 }
+
+#[test]
+fn identifiers_decode_unicode_escapes_but_never_become_keywords() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var \u0061bc = 5; out.push(abc, \u{61}bc);
+var o = { \u0069f: 1, br\u0065ak: 2, \u0061sync: 3, get: 4 };
+out.push(o.if, o.\u0062reak, o.async);
+var v\u0061r_ = 7; out.push(v\u0061r_);
+class \u0041 { m\u0031() { return 'm1'; } }
+out.push(new A().m1());
+try { eval('var v\\u0061r = 1;'); out.push('no'); } catch (e) { out.push(e.name); }
+try { eval('\\u0069f (1) {}'); out.push('no'); } catch (e) { out.push(e.name); }
+try { eval('var \\u0069f;'); out.push('no'); } catch (e) { out.push(e.name); }
+var \u0061sync = 9; out.push(async);
+function f(\u0061, b) { return a + b; } out.push(f(1, 2));
+var \u{1D49C} = 4; out.push(\u{1D49C});
+out.join('|')
+"#
+        ),
+        Value::String("5|5|1|2|3|7|m1|SyntaxError|SyntaxError|SyntaxError|9|3|4".into())
+    );
+}
