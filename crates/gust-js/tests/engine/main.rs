@@ -5,6 +5,7 @@
 use gust_js::{Realm, Value};
 
 mod globals;
+mod host;
 mod lexing;
 mod limits;
 mod stacks;

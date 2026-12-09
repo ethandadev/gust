@@ -100,6 +100,14 @@ impl Default for Realm {
 }
 
 impl Realm {
+    /// `Object.prototype`, which the builtin table places right after the constructors.
+    fn object_prototype_id(&self) -> ObjectId {
+        ObjectId {
+            realm: self.id,
+            index: Builtin::ALL.len(),
+        }
+    }
+
     pub fn new() -> Self {
         let mut global = Environment::new(None, 0);
         for (name, value) in [
@@ -2581,11 +2589,23 @@ impl<'a> Evaluator<'a> {
                 "right operand of instanceof is not callable",
             ));
         }
-        let Value::Object(mut current) = value else {
-            return Ok(Value::Bool(false));
+        let host_start = match &value {
+            Value::HostFunction(_) => self.realm.function_prototype,
+            Value::HostObject(_) => Some(self.realm.object_prototype_id()),
+            _ => None,
         };
         let Value::Object(prototype) = self.get_property(&Value::Object(id), "prototype")? else {
             return Err(Error::type_error("constructor prototype is not an object"));
+        };
+        if let Some(start) = host_start {
+            // A host value inherits from Function.prototype / Object.prototype.
+            if start == prototype {
+                return Ok(Value::Bool(true));
+            }
+            return self.instanceof(Value::Object(start), constructor);
+        }
+        let Value::Object(mut current) = value else {
+            return Ok(Value::Bool(false));
         };
         loop {
             let next = if let Some((target, handler)) = self.proxy_ref(current)? {
@@ -2724,13 +2744,28 @@ impl<'a> Evaluator<'a> {
                         return Ok(self.realm.builtin(builtin));
                     }
                 }
+                if value == Value::Undefined {
+                    // `hasOwnProperty`, `toString`, `valueOf`, ... come from Object.prototype.
+                    return self.primitive_property(
+                        Some(self.realm.object_prototype_id()),
+                        base,
+                        key,
+                    );
+                }
                 Ok(value)
             }
-            Value::HostFunction(id) => self
-                .host
-                .get_function(*id, key)
-                .map_err(Error::host)
-                .and_then(check_size),
+            Value::HostFunction(id) => {
+                let value = self
+                    .host
+                    .get_function(*id, key)
+                    .map_err(Error::host)
+                    .and_then(check_size)?;
+                if value == Value::Undefined {
+                    // `call`, `apply`, `bind`, `toString`, ...: a host function is a Function.
+                    return self.primitive_property(self.realm.function_prototype, base, key);
+                }
+                Ok(value)
+            }
             Value::Null | Value::Undefined => Err(Error::type_error(format_args!(
                 "cannot read {key} from {base}"
             ))),
@@ -4596,7 +4631,11 @@ impl<'a> Evaluator<'a> {
                             && self.realm.objects[self.engine_global().index]
                                 .properties
                                 .contains_key(&key_name);
-                        global || self.host.has_property(*id, &key_name).unwrap_or(false)
+                        global
+                            || match self.host.own_keys(*id).map_err(Error::host)? {
+                                Some(keys) => keys.contains(&key_name),
+                                None => self.host.has_property(*id, &key_name).unwrap_or(false),
+                            }
                     }
                     Value::String(text) => {
                         if matches!(key, Value::Symbol(..)) {
@@ -4806,6 +4845,19 @@ impl<'a> Evaluator<'a> {
                             } else {
                                 None
                             }
+                        }
+                    }
+                    Value::HostObject(_) if !matches!(key, Value::Symbol(..)) => {
+                        let owned = self.call_builtin(
+                            Builtin::ObjectHasOwnProperty,
+                            target.clone(),
+                            std::slice::from_ref(key),
+                        )?;
+                        if owned == Value::Bool(true) {
+                            let value = self.get_property(target, &key_name)?;
+                            Some((Some(value), None, true, true, true))
+                        } else {
+                            None
                         }
                     }
                     Value::String(text) if !matches!(key, Value::Symbol(..)) => {
@@ -5178,7 +5230,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn own_property_names(&self, value: &Value) -> Result<Vec<String>, Error> {
+    fn own_property_names(&mut self, value: &Value) -> Result<Vec<String>, Error> {
         if let Value::Object(id) = value {
             if let Ok(Some((target, _))) = self.proxy_ref(*id) {
                 return self.own_property_names(&Value::Object(target));
@@ -5221,7 +5273,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn own_keys(&self, value: &Value) -> Result<Vec<String>, Error> {
+    fn own_keys(&mut self, value: &Value) -> Result<Vec<String>, Error> {
         if let Value::Object(id) = value {
             if let Ok(Some((target, _))) = self.proxy_ref(*id) {
                 return self.own_keys(&Value::Object(target));
@@ -5265,8 +5317,29 @@ impl<'a> Evaluator<'a> {
             Value::Float32Array(data) => Ok((0..data.borrow().len())
                 .map(|index| index.to_string())
                 .collect()),
+            Value::HostObject(id) => self.host_own_keys(*id),
             _ => Err(Error::type_error("cannot enumerate host object")),
         }
+    }
+
+    /// The own enumerable keys of a host object: those the host reports, plus (for the host's
+    /// global object) the variables and functions scripts have created.
+    fn host_own_keys(&mut self, id: u64) -> Result<Vec<String>, Error> {
+        let reported = self.host.own_keys(id).map_err(Error::host)?;
+        let is_global = self.host.is_global_object(id);
+        if reported.is_none() && !is_global {
+            return Err(Error::type_error("cannot enumerate host object"));
+        }
+        let mut keys = reported.unwrap_or_default();
+        if is_global {
+            let global = Value::Object(self.engine_global());
+            for key in self.own_keys(&global)? {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        Ok(keys)
     }
 
     fn array_callback(

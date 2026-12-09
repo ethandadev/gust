@@ -1,4 +1,44 @@
 //! Gust's original ECMAScript interpreter and its browser-host boundary.
+//!
+//! # Embedding
+//!
+//! A [`Realm`] is a persistent set of globals; [`Realm::eval`] runs a classic script in it and
+//! [`Realm::call`] invokes a callback the host retained. Everything the script can reach beyond
+//! the language itself is supplied by a [`Host`].
+//!
+//! # Host objects and host functions
+//!
+//! A host exposes opaque things as [`Value::HostObject`] and [`Value::HostFunction`] ids. The
+//! engine makes them behave like ordinary JavaScript values:
+//!
+//! * A host function is a `Function`: `f.call`, `f.apply`, `f.bind`, `f.toString`,
+//!   `Function.prototype.call.call(f, ...)`, `Reflect.apply(f, ...)` and `f instanceof Function`
+//!   all work. [`Host::get_function`] supplies its own properties (`name`, `length`,
+//!   `prototype`, statics) and wins over the `Function.prototype` fallback.
+//! * A host object inherits `Object.prototype` (`hasOwnProperty`, `toString`, `valueOf`, ...)
+//!   for any name [`Host::get`] leaves `undefined`, and `obj instanceof Object` is true.
+//! * [`Host::own_keys`] makes a host object enumerable: `for-in`, `Object.keys/values/entries`,
+//!   spread, `Object.assign`, `JSON.stringify`, `hasOwnProperty`, `Object.hasOwn` and
+//!   `Object.getOwnPropertyDescriptor` all use it. Without it a host object has no own
+//!   properties that can be listed (DOM nodes, whose state lives on accessors, need nothing).
+//! * A host constructor is a [`Value::HostFunction`] for which [`Host::construct`] returns the
+//!   new object; [`Host::has_instance`] answers `x instanceof Ctor`, and
+//!   `Ctor.prototype` is whatever [`Host::get_function`] returns for `"prototype"` (a
+//!   [`Value::HostObject`] is fine). Subclassing a host constructor with `class extends` is not
+//!   supported: script objects cannot also be host objects.
+//! * Making the host's `window` the global object: return it from [`Host::global_object`] and
+//!   from [`Host::get_global`]. Then `window === globalThis`, top-level `this === window`,
+//!   `var x` and `function f` declarations become properties of `window`, and `window.y = 1`
+//!   creates a global `y`. Names the host owns (as reported by [`Host::has_property`]) stay with
+//!   the host.
+//! * Float32 typed arrays passed to host functions arrive as [`Value::Float32Array`]; other
+//!   binary data goes through [`Host::buffer_source_argument`].
+//!
+//! # Errors
+//!
+//! Failures the host returns as `Err(String)` surface as catchable errors named `HostError`.
+//! Script errors carry a V8-style `stack` (`Error.captureStackTrace`, `Error.stackTraceLimit`);
+//! pass a URL to [`Realm::eval_with_url`] to see it in the frames.
 
 mod lexer;
 mod parser;
@@ -173,6 +213,15 @@ pub trait Host {
     /// Deletes a host property, returning whether the operation succeeded.
     fn delete(&mut self, _object: u64, _name: &str) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// The own enumerable string-keyed properties of a host object, in order, or `None` when
+    /// the object does not enumerate (the default). The engine uses it for `for-in`,
+    /// `Object.keys/values/entries/assign`, spread, `JSON.stringify`, `hasOwnProperty`,
+    /// `Object.hasOwn` and `Object.getOwnPropertyDescriptor`. A name reported here is an own
+    /// property whose value `get` returns.
+    fn own_keys(&mut self, _object: u64) -> Result<Option<Vec<String>>, String> {
+        Ok(None)
     }
 
     /// Reports whether a host property exists, including inherited properties.

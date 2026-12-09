@@ -494,11 +494,28 @@ impl Evaluator<'_> {
             }
             Value::String(text) => json_quote(text, output),
             Value::Undefined | Value::Symbol(..) | Value::HostFunction(_) => return Ok(false),
-            Value::HostObject(_) | Value::Float32Array(_) => output.push_str("{}"),
-            Value::Object(id) => {
+            Value::Float32Array(_) => output.push_str("{}"),
+            Value::Object(_) | Value::HostObject(_) => {
                 if self.is_callable(&value) {
                     return Ok(false);
                 }
+                // A host object serializes its own enumerable properties when the host
+                // reports them; otherwise (DOM nodes and the like) it is `{}`.
+                let id = match &value {
+                    Value::Object(id) => *id,
+                    Value::HostObject(host) => {
+                        if self.host.own_keys(*host).map_err(Error::host)?.is_none() {
+                            output.push_str("{}");
+                            return Ok(true);
+                        }
+                        ObjectId {
+                            realm: u64::MAX,
+                            index: *host as usize,
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let id = &id;
                 if stack.contains(id) {
                     return Err(Error::type_error("converting circular structure to JSON"));
                 }
@@ -507,10 +524,13 @@ impl Evaluator<'_> {
                 }
                 stack.push(*id);
                 let inner_indent = format!("{indent}{gap}");
-                let is_array = matches!(
-                    self.realm.objects[self.realm.check_object(*id)?].kind,
-                    ObjectKind::Array { .. }
-                );
+                let is_array = match &value {
+                    Value::Object(object) => matches!(
+                        self.realm.objects[self.realm.check_object(*object)?].kind,
+                        ObjectKind::Array { .. }
+                    ),
+                    _ => false,
+                };
                 if is_array {
                     let length = self.length_of(&value)?;
                     if length == 0 {

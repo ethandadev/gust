@@ -179,6 +179,33 @@ module imports per document is capped.
 5. **Test hooks.** Debug builds, and builds made with the `test-hooks` feature, can trust one extra
    loopback root certificate. Release builds compile that out (`SECURITY.md`, "Test hooks").
 
+## The JavaScript engine's host boundary
+
+`gust-js` is an embeddable interpreter. Its only view of the outside world is the `Host` trait
+(`crates/gust-js/src/lib.rs`, documented there in full). The pieces a DOM or Web API layer
+needs:
+
+- **Host values.** `Value::HostObject(id)` and `Value::HostFunction(id)` carry host-chosen ids.
+  Property access, assignment, deletion, calls and construction are forwarded to `Host::get`,
+  `set`, `delete`, `call` and `construct`. Missing names fall back to `Object.prototype` /
+  `Function.prototype`, so `hasOwnProperty`, `call`, `apply` and `bind` work on them.
+- **Enumeration.** `Host::own_keys` lists a host object's own enumerable string keys; `for-in`,
+  `Object.keys`, spread, `Object.assign`, `JSON.stringify` and descriptor queries use it.
+- **Classes.** A host function acts as a constructor through `Host::construct`, `instanceof`
+  through `Host::has_instance`, and exposes `prototype` through `Host::get_function`.
+- **The global object.** `Host::global_object` makes `window` the engine's global object:
+  `window === globalThis`, global `var`/`function` declarations are `window` properties and
+  `window.x = 1` makes `x` a global. `Host::is_global_object` marks it; `has_property` marks the
+  names the host keeps for itself.
+- **Binary data.** The engine owns `ArrayBuffer`, every integer/float typed array and `DataView`.
+  `Float32Array` arguments reach host functions as `Value::Float32Array`; other buffer sources
+  are copied out through `Host::buffer_source_argument`.
+- **Safety.** The engine runs on its own 512 MiB lazily-committed stack with recursion guards,
+  accepts sources up to 16 MiB and 4,000,000 tokens, and bounds steps, objects and storage, so a
+  hostile page can fail a script but not the process.
+- **Diagnostics.** Errors carry V8-style `stack` strings; `Realm::eval_with_url` names the
+  script in the frames.
+
 ## What is not connected yet
 
 - `gust-ext` is a tested data model and decision logic for WebExtensions. No code path in the
