@@ -409,3 +409,25 @@ fn script_socket_and_media_policy_apply_independently() {
         assert_eq!(response.restricts_media, restricts_media, "{name}");
     }
 }
+
+/// Live-network measurement of connection reuse and the in-memory cache.
+/// Run with `cargo test --release live_script_cache -- --ignored --nocapture`.
+#[test]
+#[ignore = "uses the public network"]
+fn live_script_cache() {
+    use std::time::Instant;
+    let document = "https://www.python.org/";
+    let src = "/static/js/libs/modernizr.js";
+    let mut times = Vec::new();
+    let mut first = None;
+    for _ in 0..4 {
+        let started = Instant::now();
+        let script = fetch_script(document, src).expect("fetch script");
+        times.push(started.elapsed());
+        match &first {
+            None => first = Some(script),
+            Some(first) => assert_eq!(first, &script),
+        }
+    }
+    eprintln!("live_script_cache fetch times: {times:?}");
+}

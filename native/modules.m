@@ -30,6 +30,15 @@ NSString *const GustModuleErrorRequestIndexKey = @"GustModuleErrorRequestIndex";
 @implementation GustModuleResponse
 @end
 
+// One module request that started before the depth-first walk reached it.
+@interface GustModuleFetch : NSObject
+@property(strong) dispatch_semaphore_t done;
+@property(strong) GustModuleResponse *response;
+@end
+
+@implementation GustModuleFetch
+@end
+
 void gust_set_module_response(void *context, const uint8_t *url, size_t urlLen,
                               const uint8_t *source, size_t sourceLen) {
     GustModuleResponse *response = (__bridge GustModuleResponse *)context;
@@ -138,6 +147,16 @@ static NSError *ModuleError(GustModuleError code, NSURLComponents *url, NSUInteg
 @property NSUInteger bytes;
 @property NSUInteger edges;
 @property NSUInteger requests;
+// Speculative loading. The depth-first walk below stays the authority: it visits modules in the
+// same order, counts the same requests and reports the same errors and limits as a sequential
+// load. Meanwhile each arriving module's validated same-origin imports are requested at once, so
+// the waiting overlaps instead of adding up. Speculation stops at the depth limit, never leaves
+// the document's origin, and starts at most MaxModuleRequests requests in all. Anything it
+// fetches that the walk never needs is dropped.
+@property(strong) NSLock *lock;
+@property NSMutableDictionary<NSString *, GustModuleFetch *> *prefetched;
+@property NSMutableSet<NSString *> *requested;
+@property NSUInteger networkRequests;
 @property NSError *error;
 @property(copy) BOOL (^isCancelled)(void);
 - (NSString *)loadURL:(NSURLComponents *)target depth:(NSUInteger)depth;
@@ -162,8 +181,25 @@ static NSError *ModuleError(GustModuleError code, NSURLComponents *url, NSUInteg
         return nil;
     }
     self.requests++;
-    GustModuleResponse *response = [GustModuleResponse new];
-    gust_rust_fetch_module(self.document.string.UTF8String, requestKey.UTF8String, (__bridge void *)response);
+    GustModuleResponse *response;
+    GustModuleFetch *started;
+    [self.lock lock];
+    started = self.prefetched[requestKey];
+    [self.prefetched removeObjectForKey:requestKey];
+    if (started == nil) {
+        [self.requested addObject:requestKey];
+        self.networkRequests++;
+    }
+    [self.lock unlock];
+    if (started != nil) {
+        while (dispatch_semaphore_wait(started.done, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+            if (self.isCancelled && self.isCancelled()) return nil;
+        }
+        response = started.response;
+    } else {
+        response = [GustModuleResponse new];
+        gust_rust_fetch_module(self.document.string.UTF8String, requestKey.UTF8String, (__bridge void *)response);
+    }
     if (self.isCancelled && self.isCancelled()) return nil;
     if (response.failure != 0) {
         self.error = ModuleError(response.failure, target, self.requests);
@@ -199,6 +235,62 @@ static NSError *ModuleError(GustModuleError code, NSURLComponents *url, NSUInteg
         return nil;
     }
     return key;
+}
+
+// Starts requests for validated same-origin imports of a module at `depth`. Runs on the walk's
+// thread and on the speculative workers.
+- (void)prefetchTargets:(NSArray<NSURLComponents *> *)targets depth:(NSUInteger)depth {
+    if (depth + 1 > MaxModuleDepth || (self.isCancelled && self.isCancelled())) return;
+    NSString *document = self.document.string;
+    for (NSURLComponents *target in targets) {
+        NSString *requestKey = target.string;
+        GustModuleFetch *fetch = [GustModuleFetch new];
+        fetch.done = dispatch_semaphore_create(0);
+        fetch.response = [GustModuleResponse new];
+        [self.lock lock];
+        BOOL start = ![self.requested containsObject:requestKey] && self.networkRequests < MaxModuleRequests;
+        if (start) {
+            [self.requested addObject:requestKey];
+            self.prefetched[requestKey] = fetch;
+            self.networkRequests++;
+        }
+        [self.lock unlock];
+        if (!start) continue;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            gust_rust_fetch_module(document.UTF8String, requestKey.UTF8String, (__bridge void *)fetch.response);
+            dispatch_semaphore_signal(fetch.done);
+            [self speculateImportsOf:fetch.response depth:depth + 1];
+        });
+    }
+}
+
+// Reads the imports of a module that just arrived and requests them. Every check the walk makes
+// is made here too; on any doubt this simply stops, and the walk reports the error itself.
+- (void)speculateImportsOf:(GustModuleResponse *)response depth:(NSUInteger)depth {
+    if (response.failure != 0 || response.error != nil || response.url == nil || response.source == nil ||
+        depth + 1 > MaxModuleDepth) {
+        return;
+    }
+    NSURLComponents *resolved = CanonicalHTTPSURL(response.url, nil, YES);
+    NSData *data = [response.source dataUsingEncoding:NSUTF8StringEncoding];
+    if (resolved == nil || !SameOrigin(resolved, self.document) || data == nil ||
+        data.length > MaxModuleSourceBytes) {
+        return;
+    }
+    GustModuleResponse *parsed = [GustModuleResponse new];
+    parsed.dependencies = [NSMutableArray array];
+    const uint8_t *bytes = data.length == 0 ? (const uint8_t *)"" : data.bytes;
+    if (!gust_rust_module_dependencies(bytes, data.length, (__bridge void *)parsed) || parsed.failure != 0 ||
+        parsed.dependencies.count > MaxModuleEdges) {
+        return;
+    }
+    NSMutableArray<NSURLComponents *> *targets = [NSMutableArray arrayWithCapacity:parsed.dependencies.count];
+    for (NSString *specifier in parsed.dependencies) {
+        NSURLComponents *target = CanonicalHTTPSURL(specifier, resolved.URL, YES);
+        if (target == nil || !SameOrigin(target, self.document)) return;
+        [targets addObject:target];
+    }
+    [self prefetchTargets:targets depth:depth];
 }
 
 - (BOOL)loadSource:(NSString *)source key:(NSString *)key url:(NSURLComponents *)url
@@ -248,6 +340,7 @@ static NSError *ModuleError(GustModuleError code, NSURLComponents *url, NSUInteg
     // Reserve the record before traversing edges so a cycle reuses the same module.
     self.records[key] = record;
     [self.orderedRecords addObject:record];
+    [self prefetchTargets:targets depth:depth];
     for (NSUInteger index = 0; index < targets.count; index++) {
         NSString *resolved = [self loadURL:targets[index] depth:depth + 1];
         if (resolved == nil) {
@@ -276,6 +369,9 @@ static NSArray *LoadModuleGraph(NSString *documentURL, NSString *input, BOOL inl
     graph.aliases = [NSMutableDictionary dictionary];
     graph.records = [NSMutableDictionary dictionary];
     graph.orderedRecords = [NSMutableArray array];
+    graph.lock = [NSLock new];
+    graph.prefetched = [NSMutableDictionary dictionary];
+    graph.requested = [NSMutableSet set];
     NSString *key;
     if (inlineModule) {
         key = [NSString stringWithFormat:@"inline-module:%lu:%@", (unsigned long)slot, documentURL];

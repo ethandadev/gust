@@ -57,9 +57,14 @@ regression test under `tests/support/`.
   `sameHTTPSOrigin` in `app.m` does not check the port range or userinfo itself; the
   loaders do, so a bad URL still fails, but only after the check passes. It is outside
   this audit's files, and the page WebSocket now enforces the document origin on its own.
-- **Module graphs can block for a long time.** A graph may make 32 requests in sequence,
-  each with a 10 s budget, and they run synchronously. A hostile same-origin server can
-  hold a load for several minutes. The limits bound the work but not the wall-clock time.
+- **Module graphs can block for a long time.** A graph may make 32 requests, each with a
+  10 s budget, and they run synchronously. A hostile same-origin server can hold a load
+  for a while. The limits bound the work but not the wall-clock time. Imports are now
+  requested in parallel (speculatively, as each module arrives), which shortens an honest
+  load a lot but keeps the same limits: same-origin only, depth 12, at most 32 requests
+  started, and the sequential walk still decides what is accepted and which error is
+  reported. A hostile server that answers each request after nearly the full budget now
+  costs about one budget per graph level rather than per module.
 
 ### Low
 
