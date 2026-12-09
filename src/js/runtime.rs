@@ -49,6 +49,7 @@ use async_function::AsyncContinuation;
 
 mod binary;
 mod classes;
+mod coroutine;
 mod iterators;
 mod json;
 mod library;
