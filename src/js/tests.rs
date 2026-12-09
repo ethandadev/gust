@@ -1567,3 +1567,19 @@ fn async_generators_for_await_and_await_in_loops_and_try() {
         )
     );
 }
+
+#[test]
+fn classic_for_loops_accept_destructuring_declarations() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var out = [], fns = [];
+            for (let [a, b] = [1, 2]; a < 4; a++) { out.push(a + b); fns.push(() => a); }
+            for (const { x, y = 7 } = { x: 5 }; out.length < 5; out.push(x + y)) {}
+            for (var [p, q] = [8, 9]; p < 9; p++) {}
+            out.join() + '/' + fns.map(f => f()).join() + '/' + p + q
+            "#
+        ),
+        Value::String("3,4,5,12,12/1,2,3/99".into())
+    );
+}

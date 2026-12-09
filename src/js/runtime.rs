@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::parser::{
     self, collect_variables, has_use_strict_directive, ArrayItem, Binary, Bindings, Declaration,
-    declarator_names, Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function,
+    declarator_names, Declarator, Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function,
     FunctionKind, Pattern, Stmt, SwitchCase, Unary,
 };
 use super::{
@@ -1291,26 +1291,7 @@ impl<'a> Evaluator<'a> {
                 Completion::Normal(None)
             }
             Stmt::Destructure(mode, declarators) => {
-                let target = if *mode == Declaration::Var {
-                    self.realm.environments[frame.env].variables
-                } else {
-                    frame.env
-                };
-                for declarator in declarators {
-                    let value = match &declarator.init {
-                        Some(init) => {
-                            let value = self.expression(init, frame)?;
-                            if let (Pattern::Name(name), ExprKind::Function(_)) =
-                                (&declarator.target, &init.kind)
-                            {
-                                self.name_function(&value, &Value::String(name.clone()))?;
-                            }
-                            value
-                        }
-                        None => Value::Undefined,
-                    };
-                    self.bind_pattern(&declarator.target, value, frame, Some(target))?;
-                }
+                self.destructure_declarations(*mode, declarators, frame)?;
                 Completion::Normal(None)
             }
             Stmt::Block(statements) => return self.execute_block(statements, frame),
@@ -1397,6 +1378,35 @@ impl<'a> Evaluator<'a> {
             Stmt::Continue(label) => Completion::Continue(label.clone(), None),
             Stmt::Label(_, _) => return self.labelled_statement(statement, frame),
         })
+    }
+
+    fn destructure_declarations(
+        &mut self,
+        mode: Declaration,
+        declarators: &[Declarator],
+        frame: &Frame,
+    ) -> Result<(), Error> {
+        let target = if mode == Declaration::Var {
+            self.realm.environments[frame.env].variables
+        } else {
+            frame.env
+        };
+        for declarator in declarators {
+            let value = match &declarator.init {
+                Some(init) => {
+                    let value = self.expression(init, frame)?;
+                    if let (Pattern::Name(name), ExprKind::Function(_)) =
+                        (&declarator.target, &init.kind)
+                    {
+                        self.name_function(&value, &Value::String(name.clone()))?;
+                    }
+                    value
+                }
+                None => Value::Undefined,
+            };
+            self.bind_pattern(&declarator.target, value, frame, Some(target))?;
+        }
+        Ok(())
     }
 
     fn execute_block(&mut self, statements: &[Stmt], frame: &Frame) -> Result<Completion, Error> {
@@ -1601,6 +1611,16 @@ impl<'a> Evaluator<'a> {
                 } else {
                     None
                 }
+            }
+            Some(ForInitializer::Destructure(mode, declarators, names)) => {
+                if *mode != Declaration::Var {
+                    frame.env = self.realm.environment(outer.env, false)?;
+                    for name in declarator_names(declarators) {
+                        self.define(frame.env, name, *mode, None)?;
+                    }
+                }
+                self.destructure_declarations(*mode, declarators, &frame)?;
+                (*mode == Declaration::Let).then_some(names)
             }
             Some(ForInitializer::Expression(initializer)) => {
                 self.expression(initializer, &frame)?;

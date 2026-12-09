@@ -59,6 +59,8 @@ pub(super) enum ForOfTarget {
 
 pub(super) enum ForInitializer {
     Declare(Declaration, Bindings),
+    /// A declaration with destructuring patterns, plus the names it binds.
+    Destructure(Declaration, Vec<Declarator>, Bindings),
     Expression(Expr),
 }
 
@@ -971,9 +973,8 @@ impl<'a> Parser<'a> {
                     body,
                 }));
             }
-            // A classic loop with a destructuring initializer is not supported.
+            // A classic loop with a destructuring initializer: reparse generically below.
             self.cursor = start;
-            return Err(self.syntax("destructuring declarations are not supported in for(;;)"));
         }
         if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Var)
             && self.peek_offset(1) == Tag::Identifier
@@ -1015,8 +1016,28 @@ impl<'a> Parser<'a> {
             Ok(match self.peek() {
                 Tag::Semicolon => None,
                 Tag::Let | Tag::Const | Tag::Var => {
-                    let (mode, bindings) = self.declaration_head()?;
-                    Some(ForInitializer::Declare(mode, bindings))
+                    let (mode, declarators) = self.declarators()?;
+                    if declarators
+                        .iter()
+                        .all(|declarator| matches!(declarator.target, Pattern::Name(_)))
+                    {
+                        let bindings = declarators
+                            .into_iter()
+                            .map(|declarator| {
+                                let Pattern::Name(name) = declarator.target else {
+                                    unreachable!()
+                                };
+                                (name, declarator.init)
+                            })
+                            .collect();
+                        Some(ForInitializer::Declare(mode, bindings))
+                    } else {
+                        let names = declarator_names(&declarators)
+                            .into_iter()
+                            .map(|name| (name.to_owned(), None))
+                            .collect();
+                        Some(ForInitializer::Destructure(mode, declarators, names))
+                    }
                 }
                 _ => Some(ForInitializer::Expression(self.sequence()?)),
             })
@@ -1064,8 +1085,10 @@ impl<'a> Parser<'a> {
         };
         self.expect(Tag::RightParen)?;
         let body = self.loop_body()?;
-        if let Some(ForInitializer::Declare(Declaration::Let | Declaration::Const, bindings)) =
-            &initializer
+        if let Some(
+            ForInitializer::Declare(Declaration::Let | Declaration::Const, bindings)
+            | ForInitializer::Destructure(Declaration::Let | Declaration::Const, _, bindings),
+        ) = &initializer
         {
             let mut names = HashSet::new();
             collect_variables(std::slice::from_ref(body.as_ref()), &mut names);
@@ -2676,8 +2699,14 @@ pub(super) fn collect_variables<'a>(statements: &'a [Stmt], names: &mut HashSet<
             Stmt::For(ForLoop {
                 initializer, body, ..
             }) => {
-                if let Some(ForInitializer::Declare(Declaration::Var, declarations)) = initializer {
-                    names.extend(declarations.iter().map(|(name, _)| name.as_str()));
+                match initializer {
+                    Some(ForInitializer::Declare(Declaration::Var, declarations)) => {
+                        names.extend(declarations.iter().map(|(name, _)| name.as_str()));
+                    }
+                    Some(ForInitializer::Destructure(Declaration::Var, declarators, _)) => {
+                        names.extend(declarator_names(declarators));
+                    }
+                    _ => {}
                 }
                 collect_variables(std::slice::from_ref(body.as_ref()), names);
             }
