@@ -197,6 +197,76 @@ module imports per document is capped.
 5. **Test hooks.** Debug builds, and builds made with the `test-hooks` feature, can trust one extra
    loopback root certificate. Release builds compile that out (`SECURITY.md`, "Test hooks").
 
+## The page library (Web API surface)
+
+Everything a page sees beyond the DOM tree itself is JavaScript that runs in the page's realm
+before any page script: `crates/gust-render/src/script/prelude/*.js` (core, util, url, blob,
+fetch, window, dom), concatenated by `prelude.rs` into one function that receives `window` and
+the hidden `__gust` bridge object. After it ran, the name `__gust` stops resolving.
+
+Layering, from the page down:
+
+1. The page library (JavaScript): events (`Event` hierarchy, `EventTarget` and dispatch),
+   timers/rAF/rIC, `AbortController`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`,
+   `atob`/`btoa`, `crypto`, `Blob`/`File`/`FileReader`/`FormData`, `Headers`/`Request`/`Response`,
+   streams, `fetch`, `XMLHttpRequest`, `console`, `performance`, `location`, `history`,
+   `screen`, `navigator` properties, `localStorage`/`sessionStorage`, `structuredClone`,
+   `MessageChannel`/`BroadcastChannel`/`postMessage`, `matchMedia`, the DOM methods written in
+   JavaScript, `MutationObserver`, `IntersectionObserver`, `ResizeObserver`, `Range`,
+   `Selection`, `TreeWalker`, `DOMParser`, CSSOM sheets, `customElements` registry and the
+   stubs pages feature-detect (`Worker`, `AudioContext`, `FontFace`, canvas classes, ...).
+2. The bridge, `script/native.rs`: a table of natives (`method`, `entry`, `proto`, `dom`,
+   `navigate`, `storage`, `netSend`, ...). `method(class, name, fn)` makes a JavaScript function
+   the value of `name` on every host object of a class (`Node`, `Element`, `Document`,
+   `DOMTokenList`, ...); `entry(name, fn)` publishes a function Rust calls back into
+   (`viewport`, `colorScheme`, `mutations`, `loaded`, `accessorSet`, `netDone`, ...).
+3. The Rust host (`script.rs`, `script/dom_ops.rs`, `dom.rs`): the DOM tree, the properties that
+   must be computed from it (`innerHTML`, `classList`, `dataset`, `attributes`, geometry), the
+   mutation log, the request queue and the outbox.
+
+Host objects are opaque ids to the interpreter, so JavaScript cannot define getters on them.
+The split follows from that: methods can be JavaScript (`method`), properties that read the tree
+are Rust (`get_ext`), and anything that must run page code later goes through `entry`.
+
+### Embedder interface (`RenderDocument`)
+
+Setters, called before `run_scripts`: `set_document_url`, `set_user_agent`, `set_referrer`,
+`set_script_viewport` (also notifies a running page: `resize`, media-query change events),
+`set_dark`, `set_local_storage`.
+Queues the embedder drains after every turn of the page:
+
+| Method | What it carries |
+|--------|-----------------|
+| `take_net_requests` / `take_net_aborts` | `fetch`/XHR/`Image.src` requests: method, URL, headers, credentials mode, body bytes |
+| `complete_net_request` / `progress_net_request` | the response (status, headers, bytes) or a network error; chunked progress for streaming reads |
+| `take_navigations` | `location.assign/replace/reload/href=`; hash-only changes stay in the document |
+| `take_storage_writes` | `localStorage` set/remove/clear for the origin, in order |
+| `take_cookie_writes` | raw `document.cookie = ...` strings (the jar itself stays with the embedder) |
+
+Geometry: after each layout the renderer publishes border boxes of block-level elements
+through the shared `PageInfo::rects`; `getBoundingClientRect`, `offset*`, `client*`,
+`IntersectionObserver` and `ResizeObserver` read the last layout. Boxes of inline elements and
+anything before the first layout read as zero.
+
+### What the library needs from the other agents
+
+These are the interfaces the library is coded against, with the fallback used today.
+
+| Needs | Owner | Fallback now |
+|-------|-------|--------------|
+| `new ArrayBuffer(n)` / typed-array construction from a host function, `Uint8Array.subarray/slice/set`, `DataView`, `Int32Array`, `Uint32Array`, `Float64Array`, `Uint8ClampedArray` | engine | `Blob`, `fetch` bodies, `TextEncoder` and `crypto` use plain arrays plus `toArrayBuffer`; `ImageData.data` is a plain array |
+| `class X extends HTMLElement` and `new X()` returning a host node (custom elements) | engine | `customElements.define` records the class and calls its `connectedCallback` once with `this` bound to existing matching elements; instances are not upgraded |
+| Getters on host objects that run JavaScript with a realm (`Host::get` receives no realm) | engine | data-derived properties are written in Rust |
+| `Symbol.iterator` on host collections (`for (x of document.querySelectorAll(...))`) | engine | `forEach`, `values()` arrays, `Array.from` |
+| `.call/.apply/.bind` on host functions | engine | JavaScript-implemented methods are real functions and support them |
+| `Intl`, `BigInt`, `WebAssembly` | engine | absent |
+| Cookie jar integration (`Cookie` header on fetch/XHR, `Set-Cookie` into `document.cookie`) | pipeline | `PageInfo::cookie` seeds `document.cookie`; script writes go to `take_cookie_writes` |
+| CORS/CSP/mixed-content policy for the request queue | pipeline | the queue forwards every request; the embedder decides |
+| Persisting `localStorage`; loading it into `PageInfo::local_storage` | pipeline | in-memory per document plus `take_storage_writes` |
+| Executing script elements inserted at runtime | pipeline | not wired |
+| Navigations: acting on `take_navigations` | pipeline | not wired |
+| External stylesheet text for `getComputedStyle` | pipeline | inline and user-agent styles only |
+
 ## What is not connected yet
 
 - `gust-ext` is a tested data model and decision logic for WebExtensions. No code path in the

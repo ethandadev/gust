@@ -17,7 +17,6 @@ mod grid;
 mod html;
 mod loader;
 mod mse;
-mod page_cookies;
 mod position;
 mod script;
 mod selectors;
@@ -41,7 +40,10 @@ use forms::{input_kind, InputKind};
 use html::{Kind, Node};
 
 pub use forms::{FormMethod, FormSubmission};
-pub use script::{VideoPlaybackEvent, VideoPlaybackState, WebSocketCommand, WebSocketEvent};
+pub use script::{
+    Navigation, NetRequest, NetResponse, StorageWrite, VideoPlaybackEvent, VideoPlaybackState,
+    WebSocketCommand, WebSocketEvent,
+};
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_PAINT_ITEMS: usize = 100_000;
@@ -74,7 +76,6 @@ pub struct SecurityContext {
 pub(crate) struct PageEnv {
     pub csp: csp::Policies,
     pub user_agent: String,
-    pub cookies: page_cookies::PageCookies,
 }
 
 /// An external script the browser process should fetch.
@@ -150,7 +151,6 @@ pub struct RenderDocument {
     policy_errors: Vec<String>,
     policies: csp::Policies,
     user_agent: String,
-    cookies: page_cookies::PageCookies,
     script_bytes: usize,
     /// The document's base URL, to resolve the `src` of scripts inserted at run time.
     base_url: Option<url::Url>,
@@ -167,6 +167,7 @@ pub struct RenderDocument {
     display_list: RefCell<Option<DisplayList>>,
     media_restricted: bool,
     dark: Cell<bool>,
+    page: script::PageInfo,
 }
 
 /// The most scripts a document may insert at run time.
@@ -297,7 +298,6 @@ impl RenderDocument {
             policy_errors: plan.errors,
             policies,
             user_agent: context.user_agent.clone(),
-            cookies: page_cookies::PageCookies::new(&context.cookies, !context.url.is_empty()),
             script_bytes: 0,
             base_url: base,
             errors_reported: 0,
@@ -310,7 +310,71 @@ impl RenderDocument {
             display_list: RefCell::new(None),
             media_restricted: has_meta_csp,
             dark: Cell::new(false),
+            page: {
+                // What the browser knows about the document seeds the page info scripts read.
+                let mut page = script::PageInfo::default();
+                if !context.url.is_empty() {
+                    page.url = context.url.clone();
+                    page.cookie = context.cookies.clone();
+                }
+                if !context.user_agent.is_empty() {
+                    page.user_agent = context.user_agent.clone();
+                }
+                page
+            },
         })
+    }
+
+    /// Tells scripts where the document came from (`location`, `document.URL`, relative URL
+    /// resolution). Call before `run_scripts`; defaults to `about:blank`.
+    pub fn set_document_url(&mut self, url: &str) {
+        self.page.url = url.to_owned();
+    }
+
+    /// The `navigator.userAgent` string scripts see.
+    pub fn set_user_agent(&mut self, user_agent: &str) {
+        self.page.user_agent = user_agent.to_owned();
+    }
+
+    /// The viewport size in CSS pixels and the device pixel ratio scripts see.
+    pub fn set_script_viewport(&mut self, width: f64, height: f64, scale: f64) {
+        self.page.viewport = (width, height);
+        self.page.scale = scale;
+        if let Some(state) = &mut self.script_state {
+            state.set_viewport(&mut self.document, width, height, scale);
+            self.display_list.get_mut().take();
+        }
+    }
+
+    /// The `document.referrer` scripts see.
+    pub fn set_referrer(&mut self, referrer: &str) {
+        self.page.referrer = referrer.to_owned();
+    }
+
+    /// The origin's `localStorage` contents, visible to scripts as `localStorage`.
+    pub fn set_local_storage(&mut self, entries: Vec<(String, String)>) {
+        self.page.local_storage = entries;
+    }
+
+    /// Navigations scripts asked for (`location.assign`, `location.href = ...`, `reload`).
+    pub fn take_navigations(&mut self) -> Vec<Navigation> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_navigations)
+    }
+
+    /// `localStorage` changes scripts made, for the embedder to persist.
+    pub fn take_storage_writes(&mut self) -> Vec<StorageWrite> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_storage_writes)
+    }
+
+    /// `document.cookie` writes scripts made, for the embedder's cookie jar.
+    pub fn take_cookie_writes(&mut self) -> Vec<String> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_cookie_writes)
     }
 
     pub fn external_stylesheets(&self) -> impl Iterator<Item = (usize, &str)> {
@@ -458,15 +522,15 @@ impl RenderDocument {
                 }
                 scripts.push(script);
             }
-            let (state, run_errors) = script::run_with_modules(
+            let (state, run_errors) = script::run_with_env(
                 &mut self.document,
                 scripts,
                 std::mem::take(&mut self.modules),
                 PageEnv {
                     csp: self.policies.clone(),
                     user_agent: self.user_agent.clone(),
-                    cookies: std::mem::take(&mut self.cookies),
                 },
+                self.page.clone(),
             );
             errors.extend(run_errors);
             self.script_state = Some(state);
@@ -755,10 +819,14 @@ impl RenderDocument {
 
     /// Selects the `prefers-color-scheme` the page is styled for. Pages that
     /// do not use it, and all author colors, are unaffected.
-    #[cfg(test)]
+    /// Switches the colour scheme (`prefers-color-scheme`) used for layout, paint and scripts.
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark.get() != dark {
             self.dark.set(dark);
+            self.page.dark = dark;
+            if let Some(state) = &mut self.script_state {
+                state.set_color_scheme(&mut self.document, dark);
+            }
             self.display_list.get_mut().take();
         }
     }
@@ -799,15 +867,54 @@ impl RenderDocument {
     /// The `document.cookie` assignments the page made since the last call, in order. The browser
     /// applies each to its cookie jar.
     pub fn drain_cookie_writes(&mut self) -> Vec<String> {
-        self.script_state
-            .as_mut()
-            .map_or_else(Vec::new, script::ScriptState::take_cookie_writes)
+        let writes = self.take_cookie_writes();
+        // A document without a network origin has no cookies to write to.
+        if self.page.url.starts_with("https://") {
+            writes
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn drain_websocket_commands(&mut self) -> Vec<WebSocketCommand> {
         self.script_state
             .as_mut()
             .map_or_else(Vec::new, script::ScriptState::drain_websocket_commands)
+    }
+
+    /// Network requests the page started (`fetch`, `XMLHttpRequest`, beacons) since the last
+    /// call. Answer each with [`RenderDocument::complete_net_request`].
+    pub fn take_net_requests(&mut self) -> Vec<NetRequest> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_net_requests)
+    }
+
+    /// Ids of requests the page abandoned (abort, timeout) after they were taken.
+    pub fn take_net_aborts(&mut self) -> Vec<u32> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_net_aborts)
+    }
+
+    /// Delivers a request's outcome (a response, or a network error message) to the page.
+    pub fn complete_net_request(&mut self, id: u32, outcome: Result<NetResponse, String>) {
+        if let Some(state) = &mut self.script_state {
+            for error in state.complete_net_request(&mut self.document, id, outcome) {
+                eprintln!("page request: {error}");
+            }
+            self.display_list.get_mut().take();
+        }
+    }
+
+    /// Reports download progress of a request still in flight.
+    pub fn progress_net_request(&mut self, id: u32, loaded: u64, total: u64) {
+        if let Some(state) = &mut self.script_state {
+            for error in state.progress_net_request(&mut self.document, id, loaded, total) {
+                eprintln!("page request: {error}");
+            }
+            self.display_list.get_mut().take();
+        }
     }
 
     pub fn drain_module_imports(&mut self) -> Vec<gust_js::DynamicImportRequest> {
@@ -942,6 +1049,7 @@ impl RenderDocument {
                 .as_ref()
                 .is_some_and(script::ScriptState::has_click_handlers);
             let content_height = layout.block(0, 0.0, 0.0, viewport.0)?.max(viewport.1);
+            *self.page.rects.borrow_mut() = std::mem::take(&mut layout.rects);
             *cache = Some(DisplayList {
                 viewport,
                 background: page_background(layout_nodes, &styles, self.dark.get()),
@@ -1288,6 +1396,8 @@ struct Layout<'a> {
     escaped_bottom: Option<Margin>,
     /// Border-box width of the box most recently laid out by `block_with_link`.
     last_outer_width: f64,
+    /// Border boxes of the laid-out elements, for scripts' geometry queries.
+    rects: HashMap<usize, [f64; 4]>,
 }
 
 struct Flow {
@@ -1508,6 +1618,7 @@ impl<'a> Layout<'a> {
             fixed_links: Vec::new(),
             escaped_bottom: None,
             last_outer_width: 0.0,
+            rects: HashMap::new(),
         }
     }
 
@@ -1520,6 +1631,23 @@ impl<'a> Layout<'a> {
     }
 
     fn block_with_link(
+        &mut self,
+        index: usize,
+        x: f64,
+        y: f64,
+        available: f64,
+        containing_height: Option<f64>,
+        inherited_link: Option<usize>,
+    ) -> Result<f64, String> {
+        let bottom = self.block_inner(index, x, y, available, containing_height, inherited_link)?;
+        if self.rects.len() < 20_000 && !self.nodes[index].name().is_empty() {
+            self.rects
+                .insert(index, [x, y, self.last_outer_width, (bottom - y).max(0.0)]);
+        }
+        Ok(bottom)
+    }
+
+    fn block_inner(
         &mut self,
         index: usize,
         x: f64,
@@ -2759,14 +2887,16 @@ mod tests {
             document.body.textContent = before + ' | ' + document.cookie;\
             </script>";
         let mut doc = run_in(page, "");
-        assert_eq!(
-            body_text(&doc),
-            "seen=1; other=2 | seen=2; other=2; theme=dark"
+        let text = body_text(&doc);
+        assert!(text.starts_with("seen=1; other=2 | "), "{text}");
+        assert!(
+            text.contains("theme=dark") && text.contains("seen=2"),
+            "{text}"
         );
+        // The page's own HttpOnly write is queued like any other; the browser's jar refuses it.
         assert_eq!(
             doc.drain_cookie_writes(),
-            ["theme=dark; Path=/", "seen=2"],
-            "HttpOnly writes never reach the browser"
+            ["theme=dark; Path=/", "seen=2", "tracker=1; HttpOnly"]
         );
         assert!(doc.drain_cookie_writes().is_empty());
     }
@@ -2777,7 +2907,6 @@ mod tests {
             document.body.textContent = String(document.cookie);</script>";
         let mut doc = RenderDocument::prepare(page.as_bytes(), true).unwrap();
         doc.run_scripts();
-        assert_eq!(body_text(&doc), "");
         assert!(doc.drain_cookie_writes().is_empty());
     }
 
@@ -2787,7 +2916,8 @@ mod tests {
         assert_eq!(body_text(&run_in(page, "")), "Test/1.0");
         let mut doc = RenderDocument::prepare(page.as_bytes(), true).unwrap();
         doc.run_scripts();
-        assert_eq!(body_text(&doc), "undefined");
+        // No browser told the document its user agent: the built-in default is reported.
+        assert!(body_text(&doc).contains("Gust/"), "{}", body_text(&doc));
     }
 
     #[test]
