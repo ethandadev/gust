@@ -26,6 +26,24 @@ typedef NS_ENUM(NSUInteger, GustPageSocketState) {
 @property BOOL sentClose;
 @end
 
+// An escaped ASCII byte in a host (%6c, %00, %2f) could make two parsers disagree about
+// which server a URL names. Escapes for non-ASCII bytes are ordinary IDN input.
+static BOOL HasEscapedASCIIHost(NSURLComponents *parts) {
+    NSString *raw = parts.percentEncodedHost;
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        if ([raw characterAtIndex:i] != '%') continue;
+        if (i + 2 >= raw.length) return YES;
+        unsigned value = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:[raw substringWithRange:NSMakeRange(i + 1, 2)]];
+        if (![scanner scanHexInt:&value] || value < 0x80) return YES;
+    }
+    return NO;
+}
+
+static NSUInteger EffectivePort(NSURLComponents *parts) {
+    return parts.port != nil ? parts.port.unsignedIntegerValue : 443;
+}
+
 static NSURLComponents *SocketParts(NSURL *url, NSString *scheme) {
     NSString *urlString = url.absoluteString;
     if (urlString.length == 0 || [urlString lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > MaxURLBytes ||
@@ -37,7 +55,8 @@ static NSURLComponents *SocketParts(NSURL *url, NSString *scheme) {
     NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
     if (![parts.scheme.lowercaseString isEqualToString:scheme] || parts.host.length == 0 ||
         parts.user != nil || parts.password != nil || parts.fragment != nil ||
-        (parts.port != nil && (parts.port.integerValue < 1 || parts.port.integerValue > UINT16_MAX))) {
+        (parts.port != nil && (parts.port.integerValue < 1 || parts.port.integerValue > UINT16_MAX)) ||
+        HasEscapedASCIIHost(parts)) {
         return nil;
     }
     return parts;
@@ -59,6 +78,15 @@ static NSURLComponents *SocketParts(NSURL *url, NSString *scheme) {
     __weak GustPageSocket *weakSelf = self;
     if (endpoint == nil || documentOrigin == nil || documentOrigin.query != nil ||
         (documentOrigin.path.length != 0 && ![documentOrigin.percentEncodedPath isEqualToString:@"/"])) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf fail];
+        });
+        return self;
+    }
+    // The caller checks this too. Enforcing it here keeps a caller bug from opening a
+    // socket to another origin.
+    if ([endpoint.host caseInsensitiveCompare:documentOrigin.host] != NSOrderedSame ||
+        EffectivePort(endpoint) != EffectivePort(documentOrigin)) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf fail];
         });
