@@ -257,6 +257,8 @@ natives! {
     InternalCaptureStack("__gustCaptureStack", 2),
     InternalUtf8Encode("__gustUtf8Encode", 1),
     InternalUtf8Decode("__gustUtf8Decode", 3),
+    InternalTimeZone("__gustTimeZone", 0),
+    InternalZoneAbbr("__gustZoneAbbr", 1),
 }
 
 impl Native {

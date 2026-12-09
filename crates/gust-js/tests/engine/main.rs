@@ -8,6 +8,7 @@ mod bigint;
 mod eval_scope;
 mod globals;
 mod host;
+mod intl;
 mod lexing;
 mod limits;
 mod stacks;

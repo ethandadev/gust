@@ -56,7 +56,7 @@ fn local_offset(t: f64) -> f64 {
     }
 }
 
-fn zone_name(t: f64) -> String {
+pub(super) fn zone_name(t: f64) -> String {
     let seconds = (t / 1000.0).floor() as i64;
     let mut tm = Tm {
         sec: 0,
@@ -80,6 +80,26 @@ fn zone_name(t: f64) -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+/// The IANA name of the host time zone ("America/New_York"), or "UTC" when it cannot be
+/// determined. Read from `TZ`, else from the target of the `/etc/localtime` link.
+pub(super) fn host_time_zone() -> String {
+    if let Ok(zone) = std::env::var("TZ") {
+        let zone = zone.trim_start_matches(':');
+        if !zone.is_empty() {
+            return zone.to_owned();
+        }
+    }
+    if let Ok(target) = std::fs::read_link("/etc/localtime") {
+        let target = target.to_string_lossy();
+        if let Some((_, name)) = target.split_once("zoneinfo/") {
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+    }
+    "UTC".to_owned()
 }
 
 fn local_time(t: f64) -> f64 {

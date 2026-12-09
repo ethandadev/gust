@@ -239,6 +239,11 @@ impl Evaluator<'_> {
                 }
                 Ok(Value::String(String::from_utf8_lossy(bytes).into_owned()))
             }
+            Native::InternalTimeZone => Ok(Value::String(date::host_time_zone())),
+            Native::InternalZoneAbbr => {
+                let time = self.coerce_number(&arg(0))?;
+                Ok(Value::String(date::zone_name(time)))
+            }
             Native::InternalDefineGlobal => {
                 self.realm.global_binding(&arg(0).to_js_string(), arg(1));
                 Ok(Value::Undefined)

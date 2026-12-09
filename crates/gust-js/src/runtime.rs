@@ -406,9 +406,11 @@ impl Realm {
 
     /// Evaluates the JavaScript half of the standard library, then drops its hook.
     fn run_prelude(&mut self) {
-        const PRELUDE: &str = include_str!("prelude.js");
-        if let Err(error) = self.eval_with_url(PRELUDE, PRELUDE_URL, &mut ()) {
-            panic!("standard library prelude failed: {error:?}");
+        const PRELUDES: [&str; 2] = [include_str!("prelude.js"), include_str!("prelude_intl.js")];
+        for prelude in PRELUDES {
+            if let Err(error) = self.eval_with_url(prelude, PRELUDE_URL, &mut ()) {
+                panic!("standard library prelude failed: {error:?}");
+            }
         }
         if let Some(global) = self.global_object {
             let object = &mut self.objects[global.index];
@@ -417,6 +419,8 @@ impl Realm {
                 "__gustCaptureStack",
                 "__gustUtf8Encode",
                 "__gustUtf8Decode",
+                "__gustTimeZone",
+                "__gustZoneAbbr",
             ] {
                 object.properties.remove(hook);
                 object.property_order.retain(|name| name != hook);
