@@ -531,7 +531,7 @@ fn reports_errors_and_bounds_work() {
         ("[].length = -1", "RangeError"),
         ("while (true);", "execution steps"),
         ("for (;;);", "execution steps"),
-        ("function recur() { return recur(); } recur()", "call depth"),
+        ("function recur() { return recur(); } recur()", "RangeError: Maximum call stack"),
     ] {
         let error = realm.eval(source, &mut ()).unwrap_err();
         assert!(error.to_string().contains(message), "{source}: {error}");
@@ -563,7 +563,7 @@ fn reports_errors_and_bounds_work() {
         .eval(&blocks, &mut ())
         .unwrap_err()
         .to_string()
-        .contains("execution nesting"));
+        .contains("Maximum call stack"));
 }
 
 #[test]
@@ -1156,4 +1156,16 @@ fn exponent_operator_is_right_associative_and_follows_javascript_special_cases()
     for source in ["-2 ** 2", "typeof 2 ** 2"] {
         assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
     }
+}
+
+#[test]
+fn recursion_has_practical_depth_and_overflow_is_a_catchable_range_error() {
+    assert_eq!(
+        evaluate("function f(n) { return n ? 1 + f(n - 1) : 0; } f(250)"),
+        Value::Number(250.0)
+    );
+    assert_eq!(
+        evaluate("function g() { return g(); } let name = ''; try { g(); } catch (e) { name = e.name; } name"),
+        Value::String("RangeError".into())
+    );
 }

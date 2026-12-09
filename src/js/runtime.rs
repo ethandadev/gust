@@ -14,12 +14,14 @@ use super::parser::{
 };
 use super::{Error, Failure, Host, ObjectId, Value, MAX_SOURCE_BYTES, MAX_STEPS, MAX_STRING_BYTES};
 
-const MAX_ENVIRONMENTS: usize = 16_384;
-const MAX_OBJECTS: usize = 16_384;
-const MAX_PROPERTIES: usize = 4_096;
+const MAX_ENVIRONMENTS: usize = 262_144;
+const MAX_OBJECTS: usize = 262_144;
+const MAX_PROPERTIES: usize = 65_536;
 const MAX_STORAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CALL_DEPTH: usize = 32;
-const MAX_EXECUTION_NESTING: usize = 128;
+const MAX_CALL_DEPTH: usize = 400;
+const MAX_EXECUTION_NESTING: usize = 6_000;
+/// Native stack kept free for the host and for unwinding when scripts recurse.
+const STACK_RESERVE: usize = 256 * 1024;
 
 static SYMBOL_REGISTRY: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
@@ -956,6 +958,33 @@ struct Evaluator<'a, H: ?Sized> {
     steps: usize,
     calls: usize,
     nesting: usize,
+    /// Lowest stack address the interpreter may use before it throws a RangeError.
+    stack_floor: usize,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_get_stackaddr_np(thread: usize) -> usize;
+    fn pthread_get_stacksize_np(thread: usize) -> usize;
+}
+
+/// Address below which the current thread's stack is considered exhausted.
+fn stack_floor() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: these queries only read the calling thread's own stack bounds.
+        let (top, size) = unsafe {
+            let thread = pthread_self();
+            (pthread_get_stackaddr_np(thread), pthread_get_stacksize_np(thread))
+        };
+        if top != 0 && size != 0 {
+            let reserve = STACK_RESERVE.min(size / 4);
+            return top.saturating_sub(size).saturating_add(reserve);
+        }
+    }
+    let marker = 0u8;
+    (&marker as *const u8 as usize).saturating_sub(512 * 1024)
 }
 
 impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
@@ -966,6 +995,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             steps: MAX_STEPS,
             calls: 0,
             nesting: 0,
+            stack_floor: stack_floor(),
         }
     }
 
@@ -978,8 +1008,9 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
     }
 
     fn nested<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        if self.nesting >= MAX_EXECUTION_NESTING {
-            return Err(Error::limit("execution nesting"));
+        let marker = 0u8;
+        if self.nesting >= MAX_EXECUTION_NESTING || (&marker as *const u8 as usize) < self.stack_floor {
+            return Err(Error::range("Maximum call stack size exceeded"));
         }
         self.nesting += 1;
         let result = run(self);
@@ -2834,7 +2865,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             _ => return Err(Error::type_error("value is not callable")),
         };
         if self.calls >= MAX_CALL_DEPTH {
-            return Err(Error::limit("call depth"));
+            return Err(Error::range("Maximum call stack size exceeded"));
         }
         self.calls += 1;
         let result = if closure.function.asynchronous {

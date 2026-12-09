@@ -19,9 +19,9 @@ pub fn module_dependencies(source: &str) -> Result<Vec<String>, Error> {
         .collect())
 }
 
-const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NESTING: usize = 64;
-const MAX_STEPS: usize = 100_000;
+const MAX_STEPS: usize = 3_000_000;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
