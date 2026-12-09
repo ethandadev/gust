@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use css::{Display, Length, Style, TextAlign, TextStyle};
+use css::{Display, Length, Style, TextAlign, TextStyle, VerticalAlign};
 use forms::{input_kind, InputKind};
 use html::{Kind, Node};
 
@@ -795,6 +795,11 @@ struct Layout<'a> {
     links: Vec<Link>,
     track_hits: bool,
     dark: bool,
+    /// Set while laying out an inline-level box so an `auto` width shrinks to
+    /// its content.
+    shrink_to_fit: bool,
+    /// Border-box width of the box most recently laid out by `block_with_link`.
+    last_outer_width: f64,
 }
 
 struct Flow {
@@ -824,15 +829,26 @@ struct Run {
     style: TextStyle,
     link: Option<usize>,
     element: Option<usize>,
+    /// Set for inline-level boxes (inline-block, replaced elements, form
+    /// controls): the run is one placeholder character reserving the box.
+    atom: Option<Atom>,
+}
+
+struct Atom {
+    width: f64,
+    ascent: f64,
+    descent: f64,
+    fragment: flex::Fragment,
 }
 
 impl Inline {
     fn push(&mut self, text: &str, style: TextStyle, link: Option<usize>, element: Option<usize>) {
-        if let Some(last) = self
-            .runs
-            .last_mut()
-            .filter(|last| last.style == style && last.link == link && last.element == element)
-        {
+        if let Some(last) = self.runs.last_mut().filter(|last| {
+            last.atom.is_none()
+                && last.style == style
+                && last.link == link
+                && last.element == element
+        }) {
             last.text.push_str(text);
         } else {
             self.runs.push(Run {
@@ -840,8 +856,30 @@ impl Inline {
                 style,
                 link,
                 element,
+                atom: None,
             });
         }
+    }
+
+    fn push_atom(
+        &mut self,
+        atom: Atom,
+        style: TextStyle,
+        link: Option<usize>,
+        element: Option<usize>,
+    ) {
+        if let Some((style, link, element)) = self.space.take() {
+            if !self.runs.is_empty() {
+                self.push(" ", style, link, element);
+            }
+        }
+        self.runs.push(Run {
+            text: "\u{fffc}".to_owned(),
+            style,
+            link,
+            element,
+            atom: Some(atom),
+        });
     }
 
     fn append(
@@ -890,6 +928,8 @@ impl<'a> Layout<'a> {
             links: Vec::new(),
             track_hits: false,
             dark: false,
+            shrink_to_fit: false,
+            last_outer_width: 0.0,
         }
     }
 
@@ -917,8 +957,15 @@ impl<'a> Layout<'a> {
             .margin
             .map(|value| self.length(value, available, style));
         let auto_width = available - ml.unwrap_or(0.0) - mr.unwrap_or(0.0) - left - right;
+        let shrink = std::mem::take(&mut self.shrink_to_fit);
         let mut preferred_width = self.length(style.width, available, style);
-        if preferred_width.is_none() && self.nodes[index].name() == "button" {
+        if preferred_width.is_none()
+            && (shrink || self.nodes[index].name() == "button")
+            && self
+                .preferred_media_size(index, None, None, available)
+                .0
+                .is_none()
+        {
             preferred_width = Some(self.intrinsic_width(index)?.min(auto_width.max(0.0)));
         }
         let preferred_height = self.definite(style.height, containing_height, style);
@@ -943,6 +990,7 @@ impl<'a> Layout<'a> {
                 unused.max(0.0)
             }
         });
+        self.last_outer_width = width + left + right;
         let area = flex::BoxArea {
             x,
             y,
@@ -961,12 +1009,18 @@ impl<'a> Layout<'a> {
         if style.display == Display::None {
             return Ok(());
         }
-        if matches!(style.display, Display::Block | Display::Flex)
-            || matches!(
-                self.nodes[index].name(),
-                "svg" | "canvas" | "video" | "button" | "input"
-            )
+        let replaced = matches!(
+            self.nodes[index].name(),
+            "svg" | "canvas" | "video" | "button" | "input" | "select" | "textarea"
+        );
+        if matches!(
+            style.display,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        ) || (replaced && style.display == Display::Inline)
         {
+            return self.inline_atom(index, flow, link);
+        }
+        if !matches!(style.display, Display::Inline) {
             self.flush(flow)?;
             let top = self
                 .length(style.margin[0], flow.width, style)
@@ -1012,16 +1066,69 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Lays an inline-level box out on its own and queues it on the line.
+    fn inline_atom(
+        &mut self,
+        index: usize,
+        flow: &mut Flow,
+        link: Option<usize>,
+    ) -> Result<(), String> {
+        if self.paint.len() >= MAX_PAINT_ITEMS {
+            return Err("Document contains too many painted items".into());
+        }
+        let style = self.styles[index];
+        let margin = style
+            .margin
+            .map(|value| self.length(value, flow.width, style).unwrap_or(0.0));
+        let paint_start = self.paint.len();
+        let links_start = self.links.len();
+        self.shrink_to_fit = true;
+        let end = self.block_with_link(index, 0.0, margin[0], flow.width, None, link)?;
+        self.shrink_to_fit = false;
+        let width = self.last_outer_width + margin[1] + margin[3];
+        let fragment = flex::Fragment {
+            paint: self.paint.split_off(paint_start),
+            links: self.links.split_off(links_start),
+        };
+        let height = end + margin[2];
+        let media = matches!(self.nodes[index].name(), "svg" | "canvas" | "video" | "img");
+        let text_baseline = (!media)
+            .then(|| {
+                fragment.paint.iter().rev().find_map(|item| match item {
+                    Paint::Line { baseline, .. } => Some(*baseline),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let ascent = match (style.vertical_align, text_baseline) {
+            (VerticalAlign::Middle, _) => height / 2.0 + style.text.size * 0.25,
+            (_, Some(baseline)) => baseline,
+            (_, None) => height - margin[2],
+        };
+        let atom = Atom {
+            width,
+            ascent: ascent.max(0.0),
+            descent: (height - ascent).max(0.0),
+            fragment,
+        };
+        let element = if self.track_hits { Some(index) } else { None };
+        flow.inline.push_atom(atom, flow.text, link, element);
+        Ok(())
+    }
+
     fn flush(&mut self, flow: &mut Flow) -> Result<(), String> {
         flow.inline.space = None;
         if flow.inline.runs.is_empty() {
             return Ok(());
         }
         flow.advance_margin();
-        let runs = std::mem::take(&mut flow.inline.runs);
+        let mut runs = std::mem::take(&mut flow.inline.runs);
         if flow.width <= 0.0 {
             return Ok(());
         }
+        let atoms = atom_offsets(&runs);
+        let mut atom_cursor = 0;
+        let strut = font_metrics(flow.text.size, flow.text.flags);
         let (native_runs, spans, elements, length) = text_runs(&runs);
         let text = Paragraph::new(&native_runs)?;
         let mut start = 0;
@@ -1032,14 +1139,28 @@ impl<'a> Layout<'a> {
                 return Err("Document contains too many painted items".into());
             }
             let (line, metrics) = text.break_line(start, length, flow.width)?;
-            let glyph_height = metrics.ascent + metrics.descent;
-            let line_height = flow
+            let first_atom = atom_cursor;
+            while atom_cursor < atoms.len() && atoms[atom_cursor].0 < metrics.next {
+                atom_cursor += 1;
+            }
+            let has_atoms = atom_cursor > first_atom;
+            let (mut ascent, mut descent) = (metrics.ascent, metrics.descent);
+            if has_atoms {
+                // The parent's strut always contributes to the line box.
+                ascent = ascent.max(strut.0);
+                descent = descent.max(strut.1);
+            }
+            let glyph_height = ascent + descent;
+            let mut line_height = flow
                 .text
                 .line_height
                 .resolve(flow.text.size)
                 .unwrap_or(glyph_height + metrics.leading.max(0.0))
                 .max(1.0);
-            let baseline = flow.y + metrics.ascent + (line_height - glyph_height) / 2.0;
+            if has_atoms {
+                line_height = line_height.max(glyph_height);
+            }
+            let baseline = flow.y + ascent + (line_height - glyph_height) / 2.0;
             let extra_width = (flow.width - metrics.width).max(0.0);
             let x = flow.x
                 + match flow.text.align {
@@ -1081,12 +1202,38 @@ impl<'a> Layout<'a> {
                 }
             }
             start = metrics.next;
+            let places: Vec<(f64, usize)> = atoms[first_atom..atom_cursor]
+                .iter()
+                .map(|&(offset, run)| (line.offset(offset), run))
+                .collect();
             self.paint.push(Paint::Line {
                 x,
                 baseline,
                 line,
                 targets,
             });
+            for (offset, run) in places {
+                if let Some(mut atom) = runs[run].atom.take() {
+                    let mut fragment = std::mem::replace(
+                        &mut atom.fragment,
+                        flex::Fragment {
+                            paint: Vec::new(),
+                            links: Vec::new(),
+                        },
+                    );
+                    flex::move_items(
+                        &mut fragment.paint,
+                        &mut fragment.links,
+                        x + offset,
+                        baseline - atom.ascent,
+                    );
+                    if self.paint.len() + fragment.paint.len() > MAX_PAINT_ITEMS {
+                        return Err("Document contains too many painted items".into());
+                    }
+                    self.paint.append(&mut fragment.paint);
+                    self.links.append(&mut fragment.links);
+                }
+            }
             flow.y += line_height;
         }
         Ok(())
@@ -1128,6 +1275,22 @@ fn add_span(spans: &mut Vec<Span>, id: Option<usize>, start: usize, end: usize) 
     }
 }
 
+fn atom_offsets(runs: &[Run]) -> Vec<(usize, usize)> {
+    let mut offsets = Vec::new();
+    let mut start = 0;
+    for (index, run) in runs.iter().enumerate() {
+        if run.atom.is_some() {
+            offsets.push((start, index));
+        }
+        start += if run.text.is_ascii() {
+            run.text.len()
+        } else {
+            run.text.encode_utf16().count()
+        };
+    }
+    offsets
+}
+
 fn text_runs(runs: &[Run]) -> (Vec<NativeRun>, Vec<Span>, Vec<Span>, usize) {
     let mut native = Vec::with_capacity(runs.len());
     let mut spans = Vec::new();
@@ -1139,7 +1302,11 @@ fn text_runs(runs: &[Run]) -> (Vec<NativeRun>, Vec<Span>, Vec<Span>, usize) {
             length: run.text.len(),
             size: run.style.size,
             color: run.style.color,
-            flags: run.style.flags,
+            flags: run.style.flags | if run.atom.is_some() { 64 } else { 0 },
+            letter_spacing: run.style.letter_spacing,
+            atom_width: run.atom.as_ref().map_or(0.0, |atom| atom.width),
+            atom_ascent: run.atom.as_ref().map_or(0.0, |atom| atom.ascent),
+            atom_descent: run.atom.as_ref().map_or(0.0, |atom| atom.descent),
         });
         let length = if run.text.is_ascii() {
             run.text.len()
@@ -1154,6 +1321,13 @@ fn text_runs(runs: &[Run]) -> (Vec<NativeRun>, Vec<Span>, Vec<Span>, usize) {
     (native, spans, elements, start)
 }
 
+/// Ascent and descent of the font a run with these properties uses.
+fn font_metrics(size: f64, flags: u32) -> (f64, f64) {
+    let mut out = [0.0; 3];
+    unsafe { gust_font_metrics(size, flags, out.as_mut_ptr()) };
+    (out[0], out[1])
+}
+
 #[repr(C)]
 struct NativeRun {
     text: *const u8,
@@ -1161,6 +1335,10 @@ struct NativeRun {
     size: f64,
     color: u32,
     flags: u32,
+    letter_spacing: f64,
+    atom_width: f64,
+    atom_ascent: f64,
+    atom_descent: f64,
 }
 
 #[repr(C)]
@@ -1189,6 +1367,7 @@ unsafe extern "C" {
     );
     fn gust_canvas_line(canvas: *mut c_void, line: *mut c_void, x: f64, baseline: f64);
     fn gust_text_new(runs: *const NativeRun, count: usize) -> *mut c_void;
+    fn gust_font_metrics(size: f64, flags: u32, out: *mut f64);
     fn gust_text_line(
         text: *mut c_void,
         start: usize,
@@ -1597,7 +1776,7 @@ mod tests {
 
     #[test]
     fn webgl_canvas_clear_composites_and_keeps_context_across_scripts() {
-        let page = br#"<body style='margin:0;background:#ffffff'><canvas id='c' width='4' height='3' style='width:8px;height:6px'></canvas><script>
+        let page = br#"<body style='margin:0;background:#ffffff'><canvas id='c' width='4' height='3' style='display:block;width:8px;height:6px'></canvas><script>
         let c = document.getElementById('c');
         let gl = c.getContext('webgl');
         gl.clearColor(1, 0, 0, 0.5);
@@ -1735,5 +1914,91 @@ mod tests {
         assert_eq!(pixel(54), &[153, 153, 153, 255]);
         assert_eq!(pixel(55), &[255, 255, 255, 255]);
         assert_eq!(pixel(80), &[255, 255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod atom_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+
+    fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
+        let offset = (y * 200 + x) * 4;
+        frame.pixels[offset..offset + 4].try_into().unwrap()
+    }
+
+    fn page(body: &str) -> Frame {
+        let html = format!("<body style='margin:0;font:16px/20px Helvetica'>{body}");
+        render(html.as_bytes(), 200, 80, 1.0).unwrap()
+    }
+
+    #[test]
+    fn inline_blocks_share_a_line_and_shrink_to_fit() {
+        let frame = page(
+            "<span style='display:inline-block;width:30px;height:20px;background:red'></span>\
+             <span style='display:inline-block;width:30px;height:20px;background:blue'></span>",
+        );
+        let row = (0..60).find(|&y| pixel(&frame, 10, y) == RED).unwrap();
+        // The second box starts after the first plus one collapsed space.
+        let blue = (0..200)
+            .find(|&x| pixel(&frame, x, row + 5) == BLUE)
+            .unwrap();
+        assert!((30..45).contains(&blue), "{blue}");
+        assert_eq!(pixel(&frame, 100, row + 5), WHITE);
+    }
+
+    #[test]
+    fn inline_block_height_grows_the_line_box() {
+        let frame = page(
+            "<span style='display:inline-block;width:10px;height:50px;background:red'></span>x<div style='width:10px;height:10px;background:blue'></div>",
+        );
+        let below = (0..80).find(|&y| pixel(&frame, 5, y) == BLUE).unwrap();
+        assert!(below >= 50, "{below}");
+    }
+
+    #[test]
+    fn inline_blocks_wrap_to_the_next_line_when_the_row_is_full() {
+        let frame = page(
+            "<span style='display:inline-block;width:120px;height:10px;background:red'></span>\
+             <span style='display:inline-block;width:120px;height:10px;background:blue'></span>",
+        );
+        let red = (0..80).find(|&y| pixel(&frame, 5, y) == RED).unwrap();
+        let blue = (0..80).find(|&y| pixel(&frame, 5, y) == BLUE).unwrap();
+        assert!(blue >= red + 10, "{red} {blue}");
+    }
+
+    #[test]
+    fn replaced_elements_sit_on_the_text_baseline() {
+        let frame =
+            page("A<svg width='10' height='10'><rect width='10' height='10' fill='red'/></svg>B");
+        let top = (0..80)
+            .find(|&y| (10..14).any(|x| pixel(&frame, x, y) == RED))
+            .unwrap();
+        let bottom = (0..80)
+            .rev()
+            .find(|&y| (10..14).any(|x| pixel(&frame, x, y) == RED))
+            .unwrap();
+        assert!((8..=9).contains(&(bottom - top)), "{top} {bottom}");
+        // The glyph baseline of a 20px line with a 16px font is about 15px down.
+        assert!((10..=18).contains(&(bottom + 1)), "{bottom}");
+    }
+
+    #[test]
+    fn inputs_and_buttons_flow_inline_with_their_labels() {
+        let frame = page(
+            "<label>Name <input style='width:50px;height:20px;background:red;border:0'></label>",
+        );
+        let row = (0..80)
+            .find(|&y| (40..100).any(|x| pixel(&frame, x, y) == RED))
+            .unwrap();
+        assert!(row < 20, "{row}");
+        let left = (0..200)
+            .find(|&x| pixel(&frame, x, row + 5) == RED)
+            .unwrap();
+        assert!(left > 30, "{left}");
     }
 }

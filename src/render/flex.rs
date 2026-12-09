@@ -51,9 +51,9 @@ struct Item {
     natural: Option<Fragment>,
 }
 
-struct Fragment {
-    paint: Vec<Paint>,
-    links: Vec<Link>,
+pub(super) struct Fragment {
+    pub(super) paint: Vec<Paint>,
+    pub(super) links: Vec<Link>,
 }
 
 struct RowItem {
@@ -233,7 +233,7 @@ impl Layout<'_> {
                 self.link(x, x + area.width, y, height, link);
             }
             height
-        } else if style.display == Display::Flex {
+        } else if matches!(style.display, Display::Flex | Display::InlineFlex) {
             self.flex(index, x, y, area.width, height, link)?
         } else {
             let mut flow = Flow {
@@ -321,6 +321,7 @@ impl Layout<'_> {
 
         if width.min(height) >= 24.0 {
             let run = Run {
+                atom: None,
                 text: "▶".into(),
                 style: TextStyle {
                     size: 20.0,
@@ -384,6 +385,7 @@ impl Layout<'_> {
             return Ok(());
         }
         let run = Run {
+            atom: None,
             text,
             style,
             link: None,
@@ -861,7 +863,7 @@ fn resize_background(style: Style, paint: &mut [Paint], new_height: f64) {
     let _ = style;
 }
 
-fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
+pub(super) fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
@@ -910,7 +912,7 @@ mod tests {
     fn row_grows_items_and_keeps_the_gap_and_cross_alignment() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 210px; height: 60px; gap: 10px; align-items: center; }
               div { height: 20px; }
               .one { flex: 1 1 40px; background: red; }
@@ -930,7 +932,7 @@ mod tests {
     fn video_regions_follow_flow_and_flex_alignment() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 400px; height: 100px;
                      justify-content: end; align-items: center; }
             </style>
@@ -961,7 +963,7 @@ mod tests {
     fn shrinking_uses_scaled_factors_and_redistributes_after_a_minimum() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 130px; gap: 10px; }
               div { height: 20px; }
               .one { flex: 0 1 100px; min-width: 90px; background: red; }
@@ -981,7 +983,7 @@ mod tests {
     fn grows_from_the_base_until_the_target_reaches_its_minimum() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 200px; }
               div { height: 20px; flex: 1 1 20px; }
               .one { min-width: 50px; background: red; }
@@ -998,7 +1000,7 @@ mod tests {
     fn column_reverse_uses_justify_content_and_align_self() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; flex-direction: column-reverse; width: 60px;
                      height: 100px; justify-content: space-between; align-items: center; }
               div { width: 20px; height: 20px; }
@@ -1018,7 +1020,7 @@ mod tests {
     fn column_auto_items_keep_their_links_when_moved() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; flex-direction: column; width: 100px; gap: 15px; padding: 10px; }
             </style>
             <body><main><a href="/first">One</a><a href="/second">Two</a></main></body>
