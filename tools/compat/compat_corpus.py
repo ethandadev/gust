@@ -10,8 +10,21 @@ For every HTTPS URL in a list (default docs/compat-sites.txt) this:
   4. optionally (--chrome) screenshots the live URL in Chrome and scores how
      similar the two images are,
 
+  5. unless --no-policy-check, loads the live URL with `gust report`, which applies the
+     response's headers (Content-Security-Policy), sends cookies and fetches and runs the
+     page's classic scripts, and records how many scripts the policy refused and what the
+     scripts that did run threw,
+
 then writes machine-readable JSON (target/compat/report.json) and a Markdown
 report (docs/COMPAT-REPORT.md) with a pass rate.
+
+Why step 5 exists: step 2 renders a saved file, which has no response headers
+and runs no external scripts, so a script-driven site (category "app") can look
+fine there because the server sent a rendered skeleton, while in the browser its
+scripts are blocked by policy or fail. For "app" sites the verdict therefore also
+needs the scripts to have loaded, to have been allowed by the policy and to have
+run without an uncaught error: "scripts_blocked" means the policy refused one,
+"scripts_failed" means a script could not be fetched or threw.
 
 What this does and does not measure: `gust screenshot` renders one local HTML
 file. It does not fetch the page's stylesheets, scripts, fonts or images, so a
@@ -64,7 +77,11 @@ GRID = (64, 48)
 # "robots" (disallowed) are not Gust failures and are excluded from the engine
 # pass rate, but are reported.
 PASS = "pass"
-FAILURE_CLASSES = ("render_crash", "render_timeout", "render_error", "blank")
+FAILURE_CLASSES = ("render_crash", "render_timeout", "render_error", "blank",
+                   "scripts_blocked", "scripts_failed")
+# Categories whose pages are meant to be driven by their scripts. A server-rendered skeleton
+# is not a pass for these.
+SCRIPT_DRIVEN_CATEGORIES = ("app",)
 EXCLUDED_CLASSES = ("unreachable", "robots")
 
 
@@ -326,6 +343,34 @@ def render_site(gust, html, png, args, env):
     return record
 
 
+def policy_report(gust, site, args, env):
+    """Runs `gust report` on the live URL and returns its JSON object plus the process status."""
+    result = run_limited([str(gust), "report", site["url"]], args.render_timeout, env=env)
+    stderr = text(result["stderr"])
+    status = process_outcome(result, stderr)
+    record = {"status": status, "elapsed_s": round(result["elapsed_s"], 3)}
+    if status != "ok":
+        record["error"] = last_line(stderr) or status
+        return record
+    try:
+        detail = json.loads(text(result["stdout"]))
+    except ValueError:
+        record["status"] = "error"
+        record["error"] = "gust report printed no JSON"
+        return record
+    record.update({
+        "scripts_allowed": detail.get("scripts_allowed"),
+        "external_scripts": detail.get("external_scripts", 0),
+        "external_scripts_fetched": detail.get("external_scripts_fetched", 0),
+        "scripts_blocked_by_policy": detail.get("scripts_blocked_by_policy", 0),
+        "policy_errors": [e[:200] for e in detail.get("policy_errors", [])[:5]],
+        "fetch_errors": [e[:200] for e in detail.get("fetch_errors", [])[:5]],
+        "script_errors": [e[:200] for e in detail.get("script_errors", [])[:5]],
+        "csp": bool(detail.get("csp")),
+    })
+    return record
+
+
 def chrome_screenshot(chrome, url, png, args, env):
     png.unlink(missing_ok=True)
     profile = png.parent / (png.stem + "-profile")
@@ -360,6 +405,12 @@ def classify(record):
         return "render_error"
     if record.get("blank", {}).get("blank", True):
         return "blank"
+    policy = record.get("policy")
+    if policy and policy.get("status") == "ok" and record["category"] in SCRIPT_DRIVEN_CATEGORIES:
+        if policy["scripts_allowed"] is False or policy["scripts_blocked_by_policy"] > 0:
+            return "scripts_blocked"
+        if policy["fetch_errors"] or policy["script_errors"]:
+            return "scripts_failed"
     return PASS
 
 
@@ -385,6 +436,9 @@ def check_site(ctx, site):
         record["verdict"] = classify(record)
         return record
 
+    if not args.no_policy_check:
+        ctx.limiter.wait(site["host"])
+        record["policy"] = policy_report(ctx.gust, site, args, ctx.env)
     record["render"] = render_site(ctx.gust, html, png, args, ctx.env)
     if record["render"]["status"] == "ok":
         try:
@@ -519,6 +573,8 @@ def render_markdown(meta, summary, records):
     labels = {
         PASS: "pass", "blank": "rendered but blank", "render_error": "render error (non-zero exit)",
         "render_timeout": "render timeout (hang)", "render_crash": "render crash (signal, panic, memory cap)",
+        "scripts_blocked": "script-driven site whose scripts were blocked by policy",
+        "scripts_failed": "script-driven site whose scripts failed to load or threw",
         "unreachable": "not fetched (network, TLS, HTTP error, timeout)", "robots": "skipped (robots.txt)",
     }
     for key, label in labels.items():
@@ -557,7 +613,11 @@ def render_markdown(meta, summary, records):
     if problems:
         lines += ["", "## Gust failures (needs investigation)", ""]
         for r in problems:
-            detail = r.get("render", {}).get("error") or ("blank screenshot" if r["verdict"] == "blank" else "")
+            policy = r.get("policy", {})
+            detail = (r.get("render", {}).get("error")
+                      or ("blank screenshot" if r["verdict"] == "blank" else "")
+                      or (policy.get("policy_errors") or policy.get("fetch_errors")
+                          or policy.get("script_errors") or [""])[0])
             lines.append(f"- `{r['url']}`: {r['verdict']}" + (f" ({md_cell(detail, 120)})" if detail else ""))
     unreachable = [r for r in records if r["verdict"] == "unreachable"]
     if unreachable:
@@ -653,6 +713,8 @@ def parse_args():
     p.add_argument("--chrome", nargs="?", const="auto", metavar="PATH",
                    help="also screenshot the live URL in Chrome and score similarity")
     p.add_argument("--chrome-timeout", type=float, default=60.0)
+    p.add_argument("--no-policy-check", action="store_true",
+                   help="skip the `gust report` step (one extra request per site)")
     p.add_argument("--no-robots", action="store_true", help="do not consult robots.txt (not recommended)")
     p.add_argument("--fresh", action="store_true", help="discard saved results and start over")
     p.add_argument("--refetch", action="store_true", help="re-download pages even if a saved copy exists")
