@@ -958,7 +958,20 @@ impl<'a> Layout<'a> {
             .map(|value| self.length(value, available, style));
         let auto_width = available - ml.unwrap_or(0.0) - mr.unwrap_or(0.0) - left - right;
         let shrink = std::mem::take(&mut self.shrink_to_fit);
-        let mut preferred_width = self.length(style.width, available, style);
+        let (ml, mr) = if shrink {
+            (Some(ml.unwrap_or(0.0)), Some(mr.unwrap_or(0.0)))
+        } else {
+            (ml, mr)
+        };
+        let preferred_width = self.length(style.width, available, style);
+        let preferred_height = self.definite(style.height, containing_height, style);
+        let (extra_width, extra_height) = if style.border_box {
+            (left + right, padding[0] + padding[2])
+        } else {
+            (0.0, 0.0)
+        };
+        let mut preferred_width = preferred_width.map(|w| (w - extra_width).max(0.0));
+        let preferred_height = preferred_height.map(|h| (h - extra_height).max(0.0));
         if preferred_width.is_none()
             && (shrink || self.nodes[index].name() == "button")
             && self
@@ -968,14 +981,6 @@ impl<'a> Layout<'a> {
         {
             preferred_width = Some(self.intrinsic_width(index)?.min(auto_width.max(0.0)));
         }
-        let preferred_height = self.definite(style.height, containing_height, style);
-        let (extra_width, extra_height) = if style.border_box {
-            (left + right, padding[0] + padding[2])
-        } else {
-            (0.0, 0.0)
-        };
-        let preferred_width = preferred_width.map(|w| (w - extra_width).max(0.0));
-        let preferred_height = preferred_height.map(|h| (h - extra_height).max(0.0));
         let (preferred_width, preferred_height) =
             self.preferred_media_size(index, preferred_width, preferred_height, available);
         let width = self
