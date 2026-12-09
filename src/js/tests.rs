@@ -1190,3 +1190,37 @@ fn released_call_environments_do_not_break_closures_or_arguments() {
         Value::Bool(true)
     );
 }
+
+#[test]
+fn object_literals_support_accessors_computed_keys_spread_and_proto() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let key = 'dyn', sym = Symbol('s'), calls = 0;
+            let base = { a: 1, b: 2 };
+            let o = {
+                get x() { calls++; return this.v; },
+                set x(value) { this.v = value * 2; },
+                [key + '1']: 5,
+                [sym]: 6,
+                ...base,
+                a: 10,
+                'quoted-key': 7,
+                8: 'eight',
+                async am() {},
+                if: 1,
+                __proto__: { inherited: 'yes' },
+                f: function () {},
+                g: () => 1,
+                [key]() { return 4; }
+            };
+            o.x = 4;
+            o.x === 8 && calls === 1 && o.dyn1 === 5 && o[sym] === 6 && o.b === 2 && o.a === 10 &&
+                o['quoted-key'] === 7 && o[8] === 'eight' && o.if === 1 && o.inherited === 'yes' &&
+                o.f.name === 'f' && o.g.name === 'g' && o.dyn() === 4 && o.dyn.name === 'dyn' &&
+                Object.keys(o)[0] === '8' && Object.keys(o)[1] === 'x' && Object.keys(o).length === 12
+            "#
+        ),
+        Value::Bool(true)
+    );
+}

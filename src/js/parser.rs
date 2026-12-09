@@ -134,7 +134,7 @@ pub(super) enum ExprKind {
     ImportMeta,
     DynamicImport(Box<Expr>, Rc<str>),
     Array(Vec<ArrayItem>),
-    Object(Vec<(String, Expr)>),
+    Object(Vec<ObjectMember>),
     Function(Rc<Function>),
     Unary(Unary, Box<Expr>),
     Await(Box<Expr>),
@@ -149,6 +149,21 @@ pub(super) enum ExprKind {
     OptionalCall(Box<Expr>, Vec<Expr>),
     Chain(Box<Expr>),
     New(Box<Expr>, Vec<Expr>),
+}
+
+pub(super) enum PropKey {
+    Name(String),
+    Computed(Box<Expr>),
+}
+
+pub(super) enum ObjectMember {
+    Value(PropKey, Expr),
+    Getter(PropKey, Rc<Function>),
+    Setter(PropKey, Rc<Function>),
+    Spread(Expr),
+    Proto(Expr),
+    /// `{ a = 1 }` is only valid when the literal is reinterpreted as a pattern.
+    CoverInit(String, Expr),
 }
 
 pub(super) enum ArrayItem {
@@ -1489,48 +1504,139 @@ impl<'a> Parser<'a> {
         Expr::enclosing(ExprKind::Array(items), height)
     }
 
-    fn object(&mut self) -> Result<Expr, Error> {
-        self.expect(Tag::LeftBrace)?;
-        let mut fields = Vec::new();
-        let mut height = 0;
-        while self.peek() != Tag::RightBrace {
-            let short = self.peek() == Tag::Identifier;
-            let name = match self.peek() {
-                Tag::String => {
-                    let index = self.cursor;
-                    self.advance();
+    fn property_key(&mut self) -> Result<PropKey, Error> {
+        match self.peek() {
+            Tag::LeftBracket => {
+                self.advance();
+                let old_allow_in = std::mem::replace(&mut self.allow_in, true);
+                let key = self.assignment();
+                self.allow_in = old_allow_in;
+                let key = key?;
+                self.expect(Tag::RightBracket)?;
+                Ok(PropKey::Computed(Box::new(key)))
+            }
+            Tag::String => {
+                let index = self.cursor;
+                self.advance();
+                Ok(PropKey::Name(
                     self.tokens[index]
                         .cooked
                         .take()
-                        .expect("string token value")
-                }
-                Tag::Number => {
-                    let index = self.cursor;
-                    self.advance();
-                    super::number_string(self.number(&self.tokens[index])?)
-                }
-                _ => self.property_name()?,
-            };
-            let value = if self.eat(Tag::Colon) {
-                self.assignment()?
-            } else if self.peek() == Tag::LeftParen {
-                let params = self.function_parameters(false)?;
-                let function =
-                    self.function_body(Some(name.clone()), params, FunctionKind::Method, false)?;
-                Expr::leaf(ExprKind::Function(function))
-            } else if short {
-                Expr::leaf(ExprKind::Variable(name.clone()))
+                        .expect("string token value"),
+                ))
+            }
+            Tag::Number => {
+                let index = self.cursor;
+                self.advance();
+                Ok(PropKey::Name(super::number_string(
+                    self.number(&self.tokens[index])?,
+                )))
+            }
+            _ => Ok(PropKey::Name(self.property_name()?)),
+        }
+    }
+
+    /// True when the token at `offset` can begin a property key.
+    fn key_start(&self, offset: usize) -> bool {
+        !matches!(
+            self.peek_offset(offset),
+            Tag::Comma
+                | Tag::Colon
+                | Tag::LeftParen
+                | Tag::RightBrace
+                | Tag::Assign
+                | Tag::Semicolon
+                | Tag::End
+        )
+    }
+
+    fn method_function(
+        &mut self,
+        key: &PropKey,
+        asynchronous: bool,
+    ) -> Result<Rc<Function>, Error> {
+        let name = match key {
+            PropKey::Name(name) => Some(name.clone()),
+            PropKey::Computed(_) => None,
+        };
+        let params = self.function_parameters(asynchronous)?;
+        self.function_body(name, params, FunctionKind::Method, asynchronous)
+    }
+
+    fn object(&mut self) -> Result<Expr, Error> {
+        self.expect(Tag::LeftBrace)?;
+        let mut members = Vec::new();
+        let mut height = 0;
+        while self.peek() != Tag::RightBrace {
+            if members.len() >= 4096 {
+                return Err(Error::limit("object literal size"));
+            }
+            if self.eat(Tag::Spread) {
+                let value = self.assignment()?;
+                height = height.max(value.height);
+                members.push(ObjectMember::Spread(value));
             } else {
-                return Err(self.syntax("expected a property value"));
-            };
-            height = height.max(value.height);
-            fields.push((name, value));
+                let mut asynchronous = false;
+                let mut accessor = None;
+                if self.word_at(0, "async")
+                    && !self.tokens[self.cursor + 1].line_break_before
+                    && self.key_start(1)
+                {
+                    self.advance();
+                    asynchronous = true;
+                } else if (self.word_at(0, "get") || self.word_at(0, "set")) && self.key_start(1) {
+                    accessor = Some(self.word_at(0, "get"));
+                    self.advance();
+                }
+                let short = self.peek() == Tag::Identifier;
+                let key = self.property_key()?;
+                if let Some(is_getter) = accessor {
+                    let function = self.method_function(&key, false)?;
+                    members.push(if is_getter {
+                        ObjectMember::Getter(key, function)
+                    } else {
+                        ObjectMember::Setter(key, function)
+                    });
+                } else if self.peek() == Tag::LeftParen {
+                    let function = self.method_function(&key, asynchronous)?;
+                    members.push(ObjectMember::Value(
+                        key,
+                        Expr::leaf(ExprKind::Function(function)),
+                    ));
+                } else if asynchronous {
+                    return Err(self.syntax("expected a method"));
+                } else if self.eat(Tag::Colon) {
+                    let value = self.assignment()?;
+                    height = height.max(value.height);
+                    if matches!(&key, PropKey::Name(name) if name == "__proto__") {
+                        members.push(ObjectMember::Proto(value));
+                    } else {
+                        members.push(ObjectMember::Value(key, value));
+                    }
+                } else if short {
+                    let PropKey::Name(name) = key else {
+                        unreachable!()
+                    };
+                    if self.eat(Tag::Assign) {
+                        let value = self.assignment()?;
+                        height = height.max(value.height);
+                        members.push(ObjectMember::CoverInit(name, value));
+                    } else {
+                        members.push(ObjectMember::Value(
+                            PropKey::Name(name.clone()),
+                            Expr::leaf(ExprKind::Variable(name)),
+                        ));
+                    }
+                } else {
+                    return Err(self.syntax("expected a property value"));
+                }
+            }
             if !self.eat(Tag::Comma) {
                 break;
             }
         }
         self.expect(Tag::RightBrace)?;
-        Expr::enclosing(ExprKind::Object(fields), height)
+        Expr::enclosing(ExprKind::Object(members), height)
     }
 
     fn number(&self, token: &Token) -> Result<f64, Error> {

@@ -45,6 +45,7 @@ use async_function::AsyncContinuation;
 
 mod binary;
 mod json;
+mod objects;
 mod trusted_types;
 pub use trusted_types::TrustedType;
 use trusted_types::{TrustedTypePolicy, TrustedTypes};
@@ -1737,14 +1738,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 self.dynamic_import(specifier, referrer)
             }
             ExprKind::Array(items) => self.array_literal(items, frame),
-            ExprKind::Object(fields) => {
-                let object = self.realm.new_object(ObjectKind::Ordinary)?;
-                for (name, field) in fields {
-                    let value = self.expression(field, frame)?;
-                    self.set_property(&object, name, value)?;
-                }
-                Ok(object)
-            }
+            ExprKind::Object(members) => self.object_literal(members, frame),
             ExprKind::Function(function) => self.make_function(function, frame, true),
             ExprKind::Unary(op, operand) => self.unary(*op, operand, frame),
             ExprKind::Await(_) => unreachable!("await must be evaluated by an async continuation"),
