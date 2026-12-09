@@ -1,0 +1,107 @@
+{
+ "1:1207": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 675956
+ },
+ "1:1298": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 1241719
+ },
+ "1:1321": {
+  "kind": "css",
+  "failure": "slow",
+  "input_bytes": 316924
+ },
+ "1:1636": {
+  "kind": "html",
+  "failure": "hang",
+  "input_bytes": 1389393
+ },
+ "1:200": {
+  "kind": "screenshot",
+  "failure": "slow",
+  "input_bytes": 300000
+ },
+ "1:2032": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 674601
+ },
+ "1:2080": {
+  "kind": "screenshot",
+  "failure": "hang",
+  "input_bytes": 300000
+ },
+ "1:2289": {
+  "kind": "html",
+  "failure": "hang",
+  "input_bytes": 1982586
+ },
+ "1:2414": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 1061760
+ },
+ "1:2449": {
+  "kind": "html",
+  "failure": "hang",
+  "input_bytes": 1028826
+ },
+ "1:2471": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 1049779
+ },
+ "1:2497": {
+  "kind": "css",
+  "failure": "slow",
+  "input_bytes": 1147698
+ },
+ "1:2583": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 314285
+ },
+ "1:2627": {
+  "kind": "screenshot",
+  "failure": "hang",
+  "input_bytes": 300000
+ },
+ "1:2655": {
+  "kind": "css",
+  "failure": "slow",
+  "input_bytes": 973779
+ },
+ "1:2686": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 1875256
+ },
+ "1:2950": {
+  "kind": "css",
+  "failure": "slow",
+  "input_bytes": 783699
+ },
+ "1:527": {
+  "kind": "screenshot",
+  "failure": "slow",
+  "input_bytes": 270044
+ },
+ "1:638": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 1027569
+ },
+ "1:81": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 1056082
+ },
+ "1:824": {
+  "kind": "html",
+  "failure": "slow",
+  "input_bytes": 1331934
+ }
+}
