@@ -1,0 +1,109 @@
+name: CI
+
+# Gust uses Core Text, Core Graphics, Metal and Foundation networking through
+# Objective-C, so everything runs on macOS. See docs/TESTING.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: "Also run the network compatibility corpus, the WPT subset and the fuzz smoke test"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: build, test, fmt, clippy
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      # Includes the local HTTPS fixture tests, which need python3 and the
+      # system openssl, both present on the runner. No external network.
+      - name: Tests
+        run: cargo test --locked
+
+      # Cheap guard: the Python tooling at least parses and shows its help.
+      - name: Test tooling smoke
+        run: |
+          python3 -m py_compile scripts/*.py
+          python3 scripts/compat_corpus.py --help > /dev/null
+          python3 scripts/wpt_runner.py --help > /dev/null
+          python3 scripts/fuzz_smoke.py --help > /dev/null
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: gust-release
+          path: target/release/gust
+          if-no-files-found: error
+
+  # Not run on push or pull request. Start it from the Actions tab with
+  # "extended" ticked. It uses the live internet (compat corpus, WPT clone) and
+  # its results move with the world, so it must never gate a merge.
+  extended:
+    name: extended (network corpus, WPT, fuzz)
+    if: github.event_name == 'workflow_dispatch' && inputs.extended
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+      - name: WPT subset (pinned revision, regression baseline)
+        run: python3 scripts/wpt_runner.py --check-baseline --report target/wpt-report.md
+
+      - name: Fuzz smoke test (seeded; known findings listed in tests/data/fuzz-known.json)
+        run: python3 scripts/fuzz_smoke.py --cases 600 --time-budget 600
+
+      - name: Compatibility corpus (live sites, polite rate limits)
+        run: python3 scripts/compat_corpus.py --report target/compat-report.md --min-pass-rate 0.5
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: extended-reports
+          path: |
+            target/wpt-report.md
+            target/wpt-results.json
+            target/fuzz-report.json
+            target/fuzz-findings/
+            target/compat-report.md
+            target/compat/report.json
+          if-no-files-found: ignore
