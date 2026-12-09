@@ -1,9 +1,29 @@
-# Security notes
+# Security
 
-This file records the networking, security and sandboxing audit of the transport layer
-(`crates/gust-net/src/net.rs`, `platform/macos/net/net.m`, `crates/gust-net/src/socket.rs`, `platform/macos/net/socket.m`, `platform/macos/net/page-socket.*`,
-`platform/macos/net/modules.*`, `crates/gust/src/apple.rs`) and the risks that remain. Each fixed issue has a
-regression test under `tests/support/`.
+## Reporting a vulnerability
+
+Please report security problems privately through GitHub private vulnerability reporting:
+open the repository's **Security** tab and choose **Report a vulnerability**. Do not open a
+public issue or pull request for a suspected vulnerability.
+
+Include the commit or version, the macOS version, what you did, what you expected and what
+happened. A page, URL or file that reproduces the problem is the most useful thing you can send.
+Gust is a young project with no release process or support window, so there is no fixed response
+time. Reports are read and handled as soon as practical, and please give a confirmed issue time to
+be fixed before describing it in public.
+
+In scope: the browser and renderer processes, the transport and cache, the downloads manager,
+the sandbox and entitlements, and the packaging script. Out of scope: anything that needs a
+modified build (including a build made with the `test-hooks` feature, see below), local access to
+the user's account, or a flaw in macOS itself.
+
+## Security notes
+
+This part records the networking, security and sandboxing audit of the transport layer
+(`crates/gust-net/src/net.rs`, `platform/macos/net/net.m`, `crates/gust-net/src/socket.rs`,
+`platform/macos/net/socket.m`, `platform/macos/net/page-socket.*`, `platform/macos/net/modules.*`,
+`crates/gust/src/apple.rs`) and the risks that remain. Each fixed issue has a regression test under
+`crates/gust-net/src/tests/`. `docs/ARCHITECTURE.md` describes the process and trust boundaries.
 
 ## What the transport guarantees
 
@@ -30,8 +50,34 @@ regression test under `tests/support/`.
   `Accept-Encoding`, revalidates with `ETag` and `Last-Modified`, drops the entry for a
   URL that receives a form POST and never stores the POST result, and re-applies every
   policy (origin, MIME type, size, CSP flags) to a cached response.
+- Test-only trust hooks are compiled out of release builds (next section).
 - Every `extern "C"` function in `crates/gust/src/apple.rs` refuses null pointers, non-UTF-8 text and
   oversized lengths, and the ones that run renderer code are wrapped in `catch_unwind`.
+
+## Test hooks
+
+Scripted tests need to drive the real window and the loaders against a local HTTPS server whose
+certificate authority is not in the system trust store. For that the native code has a few
+test-only hooks: the `GUST_TEST_FIXTURE_ROOT` environment variable read by the app,
+`gust_set_test_fixture_root` in `net.m`, `GustDownloadManager.fixtureRootCertificate` and
+`gust_downloads_set_fixture_root` in `downloads.m`, and the per-request fixture anchor that the
+Rust loaders pass to `net.m`, `socket.m` and `downloads.m`. Each adds one extra root, for loopback
+hosts only, and keeps the normal TLS policy including hostname checks.
+
+They are controlled by the compile-time switch `GUST_TEST_HOOKS` (`platform/macos/test-hooks.h`):
+
+- It is 1 in debug and test builds, so `cargo test` and `cargo build` keep working with the
+  fixtures.
+- It is 0 in a release build, unless the `test-hooks` cargo feature is on. A release app ignores
+  `GUST_TEST_FIXTURE_ROOT`, the setters do nothing, the downloads manager does not implement its
+  certificate challenge handler, and the loaders drop any anchor a caller passes. The strings
+  `GUST_TEST_FIXTURE_ROOT` and `fixtureRootCertificate` are absent from the release binary.
+- `tools/package/package.sh --test-hooks` builds a hooks app into a separate directory
+  (`target/test-hooks/release/Gust.app`) for the app-driving scripts in `tools/`
+  (`verify_downloads_app.py`, `perf_scroll.py`, `perf_modules.py`). Never distribute that bundle.
+- `cargo test --release` fails the fixture tests unless it is given `--features test-hooks`
+  (`cargo test --release -p gust-net --features test-hooks`). That failure is the check that a
+  release build really does ignore the hooks.
 
 ## Risks that remain
 
@@ -71,9 +117,6 @@ regression test under `tests/support/`.
 - **HTTP/2 is automatic and unverified.** `NSURLSession` negotiates `h2` with ALPN and the
   `GUST_NET` timing line reports the protocol, but no HTTP/2 server was available to test
   against, so the negotiated protocol is only observed, not asserted.
-- **Fixture trust is compiled into release builds.** The test-anchor path exists only for
-  requests that pass a fixture root, which only tests do, and it refuses non-loopback
-  hosts. Removing it from release builds would need a build flag.
 - **The cache is process-wide, not partitioned by top-level site.** Two documents on
   different sites that load the same subresource share one cache entry. This is
   detectable timing, as in browsers before cache partitioning.
