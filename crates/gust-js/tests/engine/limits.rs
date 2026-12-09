@@ -102,3 +102,23 @@ fn source_over_the_cap_is_refused() {
     let error = failure(&source);
     assert!(error.contains("source size"), "{error}");
 }
+
+#[test]
+fn maps_and_sets_with_many_entries_stay_fast_and_correct() {
+    // Lookups are hashed: 60k insertions would take minutes with a linear scan.
+    let source = "
+        var m = new Map(), s = new Set();
+        for (var i = 0; i < 30000; i++) { m.set('k' + i, i); s.add(i); s.add(i); }
+        var ok = m.size === 30000 && s.size === 30000 && m.get('k29999') === 29999;
+        m.delete('k5'); s.delete(5);
+        ok = ok && !m.has('k5') && !s.has(5) && m.size === 29999 && s.size === 29999;
+        m.set('k5', 'again'); s.add(5); s.add(NaN); s.add(NaN); s.add(-0);
+        var o = {}, o2 = {}; m.set(o, 1); m.set(o2, 2);
+        ok = ok && m.get('k5') === 'again' && s.has(NaN) && s.has(0) && s.size === 30001
+            && m.get(o) === 1 && m.get(o2) === 2 && m.get({}) === undefined;
+        m.clear(); s.clear();
+        m.set(1n, 'a'); for (var i = 0; i < 30; i++) m.set(i + 0.5, i);
+        ok && m.size === 0 + 31 && m.get(1n) === 'a' && m.get(2n) === undefined && !s.has(1)
+    ";
+    assert_eq!(text(source), "true");
+}

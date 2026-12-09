@@ -677,6 +677,104 @@ struct Object {
     /// become ordinary own properties the first time a script observes or changes them
     /// through reflection, so that they can be deleted and redefined.
     function_props_realized: bool,
+    /// For Map and Set once they grow past a few entries: key to position in the entry list,
+    /// so that lookups are constant time. Always kept in step with the entries when present.
+    lookup: Option<Box<HashMap<CollectionKey, usize>>>,
+}
+
+/// A hashable stand-in for a Map or Set key, equal exactly when SameValueZero is.
+#[derive(PartialEq, Eq, Hash)]
+enum CollectionKey {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(u64),
+    String(String),
+    Symbol(u64),
+    BigInt(String),
+    Object(u64, usize),
+    Host(u64),
+    HostFunction(u64),
+    Float32(usize),
+}
+
+impl CollectionKey {
+    fn of(value: &Value) -> Self {
+        match value {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Bool(flag) => Self::Bool(*flag),
+            Value::Number(number) if number.is_nan() => Self::Number(f64::NAN.to_bits()),
+            Value::Number(number) if *number == 0.0 => Self::Number(0),
+            Value::Number(number) => Self::Number(number.to_bits()),
+            Value::String(text) => Self::String(text.clone()),
+            Value::Symbol(id, _) => Self::Symbol(*id),
+            Value::BigInt(_) => Self::BigInt(value.to_js_string()),
+            Value::Object(id) => Self::Object(id.realm, id.index),
+            Value::HostObject(id) => Self::Host(*id),
+            Value::HostFunction(id) => Self::HostFunction(*id),
+            Value::Float32Array(data) => Self::Float32(Rc::as_ptr(data) as *const () as usize),
+        }
+    }
+}
+
+/// Entries beyond which a Map or Set builds its hash index.
+const LOOKUP_THRESHOLD: usize = 16;
+
+impl Object {
+    fn collection_len(&self) -> usize {
+        match &self.kind {
+            ObjectKind::MapCollection { entries } => entries.len(),
+            ObjectKind::Set { values } => values.len(),
+            _ => 0,
+        }
+    }
+
+    fn collection_key_at(&self, position: usize) -> Option<&Value> {
+        match &self.kind {
+            ObjectKind::MapCollection { entries } => entries
+                .get(position)
+                .and_then(|entry| entry.as_ref())
+                .map(|(key, _)| key),
+            ObjectKind::Set { values } => values.get(position).and_then(|value| value.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// The position of `key` among the entries of a Map or Set (SameValueZero).
+    fn collection_find(&mut self, key: &Value) -> Option<usize> {
+        let length = self.collection_len();
+        if length <= LOOKUP_THRESHOLD {
+            return (0..length).find(|&position| {
+                self.collection_key_at(position)
+                    .is_some_and(|stored| same_value_zero(stored, key))
+            });
+        }
+        if self.lookup.is_none() {
+            let mut table = HashMap::with_capacity(length);
+            for position in 0..length {
+                if let Some(stored) = self.collection_key_at(position) {
+                    table.insert(CollectionKey::of(stored), position);
+                }
+            }
+            self.lookup = Some(Box::new(table));
+        }
+        self.lookup
+            .as_ref()
+            .and_then(|table| table.get(&CollectionKey::of(key)).copied())
+    }
+
+    fn collection_added(&mut self, key: &Value, position: usize) {
+        if let Some(table) = self.lookup.as_mut() {
+            table.insert(CollectionKey::of(key), position);
+        }
+    }
+
+    fn collection_removed(&mut self, key: &Value) {
+        if let Some(table) = self.lookup.as_mut() {
+            table.remove(&CollectionKey::of(key));
+        }
+    }
 }
 
 impl Object {
@@ -693,6 +791,7 @@ impl Object {
             module_exports: None,
             extensible: true,
             function_props_realized: false,
+            lookup: None,
         }
     }
 }
@@ -4403,15 +4502,17 @@ impl<'a> Evaluator<'a> {
                     return Err(Error::type_error("Map method requires Map"));
                 };
                 let index = self.realm.check_object(id)?;
-                let ObjectKind::MapCollection { entries } = &self.realm.objects[index].kind else {
+                if !matches!(
+                    self.realm.objects[index].kind,
+                    ObjectKind::MapCollection { .. }
+                ) {
                     return Err(Error::type_error("Map method requires Map"));
-                };
+                }
                 let key = args.first().cloned().unwrap_or(Value::Undefined);
-                let found = entries.iter().position(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|(k, _)| same_value_zero(k, &key))
-                });
+                let found = self.realm.objects[index].collection_find(&key);
+                let ObjectKind::MapCollection { entries } = &self.realm.objects[index].kind else {
+                    unreachable!()
+                };
                 match builtin {
                     Builtin::MapGet => Ok(found
                         .and_then(|i| entries[i].as_ref().map(|(_, v)| v.clone()))
@@ -4432,14 +4533,14 @@ impl<'a> Evaluator<'a> {
                         if let Some(i) = found {
                             entries[i].as_mut().unwrap().1 = value;
                         } else {
-                            entries.push(Some((
-                                if matches!(key, Value::Number(n) if n == 0.0) {
-                                    Value::Number(0.0)
-                                } else {
-                                    key
-                                },
-                                value,
-                            )));
+                            let key = if matches!(key, Value::Number(n) if n == 0.0) {
+                                Value::Number(0.0)
+                            } else {
+                                key
+                            };
+                            let position = entries.len();
+                            entries.push(Some((key.clone(), value)));
+                            self.realm.objects[index].collection_added(&key, position);
                         }
                         Ok(Value::Object(id))
                     }
@@ -4451,6 +4552,7 @@ impl<'a> Evaluator<'a> {
                                 unreachable!()
                             };
                             entries[i] = None;
+                            self.realm.objects[index].collection_removed(&key);
                         }
                         Ok(Value::Bool(found.is_some()))
                     }
@@ -4463,6 +4565,7 @@ impl<'a> Evaluator<'a> {
                         for entry in entries {
                             *entry = None;
                         }
+                        self.realm.objects[index].lookup = None;
                         Ok(Value::Undefined)
                     }
                     Builtin::MapEntries | Builtin::MapKeys | Builtin::MapValues => {
@@ -4648,12 +4751,13 @@ impl<'a> Evaluator<'a> {
                 };
                 let index = self.realm.check_object(id)?;
                 let value = args.first().cloned().unwrap_or(Value::Undefined);
-                let ObjectKind::Set { values } = &self.realm.objects[index].kind else {
+                if !matches!(self.realm.objects[index].kind, ObjectKind::Set { .. }) {
                     return Err(Error::type_error("Set method requires a Set receiver"));
+                }
+                let found = self.realm.objects[index].collection_find(&value);
+                let ObjectKind::Set { values } = &self.realm.objects[index].kind else {
+                    unreachable!()
                 };
-                let found = values
-                    .iter()
-                    .position(|v| v.as_ref().is_some_and(|v| same_value_zero(v, &value)));
                 match builtin {
                     Builtin::SetHas => Ok(Value::Bool(found.is_some())),
                     Builtin::SetAdd => {
@@ -4666,11 +4770,14 @@ impl<'a> Evaluator<'a> {
                             else {
                                 unreachable!()
                             };
-                            values.push(Some(if matches!(value, Value::Number(n) if n == 0.0) {
+                            let value = if matches!(value, Value::Number(n) if n == 0.0) {
                                 Value::Number(0.0)
                             } else {
                                 value
-                            }));
+                            };
+                            let position = values.len();
+                            values.push(Some(value.clone()));
+                            self.realm.objects[index].collection_added(&value, position);
                         }
                         Ok(Value::Object(id))
                     }
@@ -4681,6 +4788,7 @@ impl<'a> Evaluator<'a> {
                                 unreachable!()
                             };
                             values[pos] = None;
+                            self.realm.objects[index].collection_removed(&value);
                         }
                         Ok(Value::Bool(found.is_some()))
                     }
@@ -4691,6 +4799,7 @@ impl<'a> Evaluator<'a> {
                         for value in values {
                             *value = None;
                         }
+                        self.realm.objects[index].lookup = None;
                         Ok(Value::Undefined)
                     }
                     Builtin::SetValues => self
