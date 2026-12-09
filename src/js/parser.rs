@@ -320,7 +320,9 @@ pub(super) enum Binary {
 pub(super) fn parse(source: &str, url: &str) -> Result<Vec<Stmt>, Error> {
     let mut parser = Parser::new(source, url)?;
     parser.strict = parser.directive_prologue_is_strict(0);
-    parser.statements(Tag::End)
+    let body = parser.statements(Tag::End)?;
+    parser.check_scope(&[&body], true, None)?;
+    Ok(body)
 }
 
 pub(super) struct Module {
@@ -806,6 +808,15 @@ impl<'a> Parser<'a> {
                         None
                     };
                     let mut body = self.block()?;
+                    if let Some(name) = &binding {
+                        let mut lexical = Vec::new();
+                        lexical_names(&body, &mut lexical);
+                        if lexical.contains(&name.as_str()) && pattern.is_none() {
+                            return Err(self.syntax(format_args!(
+                                "identifier {name} has already been declared"
+                            )));
+                        }
+                    }
                     if let Some(target) = pattern {
                         body.insert(
                             0,
@@ -915,6 +926,8 @@ impl<'a> Parser<'a> {
             cases.push(SwitchCase { test, body });
         }
         self.expect(Tag::RightBrace)?;
+        let lists: Vec<&[Stmt]> = cases.iter().map(|case| case.body.as_slice()).collect();
+        self.check_scope(&lists, false, None)?;
         Ok(cases)
     }
 
@@ -1188,8 +1201,26 @@ impl<'a> Parser<'a> {
     }
 
     fn block(&mut self) -> Result<Vec<Stmt>, Error> {
+        let body = self.block_unchecked()?;
+        self.check_scope(&[&body], false, None)?;
+        Ok(body)
+    }
+
+    fn block_unchecked(&mut self) -> Result<Vec<Stmt>, Error> {
         self.expect(Tag::LeftBrace)?;
         self.statements(Tag::RightBrace)
+    }
+
+    /// Early errors for one declaration scope: duplicate lexical names and
+    /// lexical names that collide with `var` names or parameters.
+    fn check_scope(
+        &self,
+        lists: &[&[Stmt]],
+        function_level: bool,
+        parameters: Option<&HashSet<String>>,
+    ) -> Result<(), Error> {
+        check_lexical_scope(lists, function_level, self.strict, parameters)
+            .map_err(|name| self.syntax(format_args!("identifier {name} has already been declared")))
     }
 
     fn function(
@@ -1240,6 +1271,14 @@ impl<'a> Parser<'a> {
         }
         let extras = std::mem::take(&mut self.params_extra);
         let has_defaults = extras.non_simple || params.iter().any(|(_, init)| init.is_some());
+        let mut every_parameter: HashSet<String> =
+            params.iter().map(|(name, _)| name.clone()).collect();
+        every_parameter.extend(extras.rest.iter().cloned());
+        for statement in &extras.prologue {
+            if let Stmt::Destructure(_, declarators) = statement {
+                every_parameter.extend(declarator_names(declarators).into_iter().map(str::to_owned));
+            }
+        }
         let mut parameter_names: HashSet<String> = HashSet::new();
         let body_strict = self.strict || self.body_has_use_strict();
         if (body_strict || kind != FunctionKind::Ordinary || has_defaults)
@@ -1282,7 +1321,13 @@ impl<'a> Parser<'a> {
             self.assignment()
                 .map(|value| vec![Stmt::Return(Some(value))])
         } else {
-            self.block()
+            self.block_unchecked()
+        };
+        let body = match body {
+            Ok(body) => self
+                .check_scope(&[&body], true, Some(&every_parameter))
+                .map(|()| body),
+            Err(error) => Err(error),
         };
         let await_count = std::mem::replace(&mut self.await_count, old_await_count);
         self.strict = old_strict;
@@ -2780,6 +2825,69 @@ pub(super) fn has_use_strict_directive(body: &[Stmt]) -> bool {
             _ => None,
         })
         .any(|strict| strict)
+}
+
+/// Names bound by `let`, `const` and `class` declarations directly in `statements`.
+fn lexical_names<'a>(statements: &'a [Stmt], names: &mut Vec<&'a str>) {
+    for statement in statements {
+        match statement {
+            Stmt::Declare(mode, bindings) if *mode != Declaration::Var => {
+                names.extend(bindings.iter().map(|(name, _)| name.as_str()));
+            }
+            Stmt::Destructure(mode, declarators) if *mode != Declaration::Var => {
+                names.extend(declarator_names(declarators));
+            }
+            Stmt::Class(class) => names.extend(class.name.as_deref()),
+            _ => {}
+        }
+    }
+}
+
+/// Checks one declaration scope (a block, a switch's case block, a function body
+/// or a script); returns the first offending name.
+fn check_lexical_scope(
+    lists: &[&[Stmt]],
+    function_level: bool,
+    strict: bool,
+    parameters: Option<&HashSet<String>>,
+) -> Result<(), String> {
+    let mut lexical: Vec<(&str, bool)> = Vec::new();
+    let mut vars: HashSet<&str> = HashSet::new();
+    for list in lists {
+        collect_variables(list, &mut vars);
+        let mut plain = Vec::new();
+        lexical_names(list, &mut plain);
+        for name in plain {
+            if lexical.iter().any(|(existing, _)| *existing == name) {
+                return Err(name.to_owned());
+            }
+            lexical.push((name, false));
+        }
+        for statement in list.iter() {
+            let Stmt::Function(function) = statement else {
+                continue;
+            };
+            let Some(name) = function.name.as_deref() else {
+                continue;
+            };
+            if function_level {
+                vars.insert(name);
+                continue;
+            }
+            let ordinary = !function.generator && !function.asynchronous;
+            match lexical.iter().find(|(existing, _)| *existing == name) {
+                Some((_, true)) if !strict && ordinary => {}
+                Some(_) => return Err(name.to_owned()),
+                None => lexical.push((name, ordinary)),
+            }
+        }
+    }
+    for (name, _) in &lexical {
+        if vars.contains(name) || parameters.is_some_and(|set| set.contains(*name)) {
+            return Err((*name).to_owned());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn collect_variables<'a>(statements: &'a [Stmt], names: &mut HashSet<&'a str>) {

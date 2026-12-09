@@ -1771,3 +1771,36 @@ out.join('|')
         Value::String("SyntaxError|SyntaxError|ok|SyntaxError|ok|SyntaxError|SyntaxError|SyntaxError|ok|SyntaxError|SyntaxError|ok".into())
     );
 }
+
+#[test]
+fn lexical_redeclarations_are_early_errors_in_every_scope() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+function bad(src) { try { new Function(src); return 'ok'; } catch (e) { return e.name; } }
+out.push(bad('let a; let a;'));
+out.push(bad('let a; var a;'));
+out.push(bad('var a; let a;'));
+out.push(bad('{ let a; { var a; } }'));
+out.push(bad('{ let a; { let a; } }'));
+out.push(bad('{ function f() {} function f() {} }'));
+out.push(bad('"use strict"; { function f() {} function f() {} }'));
+out.push(bad('{ function* f() {} function f() {} }'));
+out.push(bad('function f() {} var f; function f() {}'));
+out.push(bad('let f; function f() {}'));
+out.push(bad('switch (0) { case 1: let a; default: let a; }'));
+out.push(bad('switch (0) { case 1: function f() {} default: var f }'));
+out.push(bad('try {} catch (e) { let e; }'));
+out.push(bad('try {} catch (e) { var e; }'));
+out.push(bad('(function (a) { let a; })'));
+out.push(bad('(function (a) { var a; })'));
+out.push(bad('class A {} class A {}'));
+out.push(bad('class A {} var A;'));
+out.push(bad('{ class A {} } var A;'));
+out.join('|')
+"#
+        ),
+        Value::String("SyntaxError|SyntaxError|SyntaxError|SyntaxError|ok|ok|SyntaxError|SyntaxError|ok|SyntaxError|SyntaxError|SyntaxError|SyntaxError|ok|SyntaxError|ok|SyntaxError|SyntaxError|ok".into())
+    );
+}
