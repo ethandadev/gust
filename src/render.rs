@@ -5,6 +5,7 @@ mod flex;
 mod forms;
 mod html;
 mod mse;
+mod position;
 mod script;
 mod selectors;
 mod svg;
@@ -124,6 +125,8 @@ struct DisplayList {
     content_height: f64,
     paint: Vec<Paint>,
     links: Vec<Link>,
+    /// Ranges of `links` that belong to `position: fixed` boxes.
+    fixed_links: Vec<(usize, usize)>,
 }
 
 impl RenderDocument {
@@ -491,6 +494,7 @@ impl RenderDocument {
                 content_height,
                 paint: layout.paint,
                 links: layout.links,
+                fixed_links: layout.fixed_links,
             });
             (style, started.elapsed())
         } else {
@@ -511,7 +515,16 @@ impl RenderDocument {
         {
             let canvas = Canvas::new(&mut pixels, width, height, scale)?;
             canvas.fill(0.0, 0.0, viewport.0, viewport.1, list.background);
+            let page_scroll = scroll_y;
+            let mut fixed = false;
             for item in &list.paint {
+                match item {
+                    Paint::FixedStart => fixed = true,
+                    Paint::FixedEnd => fixed = false,
+                    _ => {}
+                }
+                let scroll_y = if fixed { 0.0 } else { page_scroll };
+                let viewport_bottom = scroll_y + viewport.1;
                 match item {
                     Paint::Video {
                         x,
@@ -644,7 +657,18 @@ impl RenderDocument {
         let links = list
             .links
             .iter()
-            .filter_map(|link| {
+            .enumerate()
+            .filter_map(|(position, link)| {
+                let scroll_y = if list
+                    .fixed_links
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&position))
+                {
+                    0.0
+                } else {
+                    scroll_y
+                };
+                let viewport_bottom = scroll_y + viewport.1;
                 let top = link.y.max(scroll_y);
                 let bottom = (link.y + link.height).min(viewport_bottom);
                 (bottom > top).then(|| Link {
@@ -765,6 +789,9 @@ enum Paint {
     ClipPop,
     OpacityPush(f64),
     OpacityPop,
+    /// Items between these markers keep their viewport position when the page scrolls.
+    FixedStart,
+    FixedEnd,
     Line {
         x: f64,
         baseline: f64,
@@ -799,6 +826,10 @@ struct Layout<'a> {
     /// Set while laying out an inline-level box so an `auto` width shrinks to
     /// its content.
     shrink_to_fit: bool,
+    /// Out-of-flow boxes waiting for each open containing block; index 0 is
+    /// the initial containing block.
+    frames: Vec<Vec<position::Pending>>,
+    fixed_links: Vec<(usize, usize)>,
     /// Bottom margins of a box's last in-flow descendants that collapsed
     /// through its bottom edge, for the caller to merge with its own.
     escaped_bottom: Option<Margin>,
@@ -946,6 +977,8 @@ impl<'a> Layout<'a> {
             track_hits: false,
             dark: false,
             shrink_to_fit: false,
+            frames: Vec::new(),
+            fixed_links: Vec::new(),
             escaped_bottom: None,
             last_outer_width: 0.0,
         }
@@ -1026,12 +1059,28 @@ impl<'a> Layout<'a> {
                 .limits(style.min_height, style.max_height, containing_height, style)
                 .shrink(extra_height),
         };
-        self.box_contents(index, area, inherited_link)
+        let paint_start = self.paint.len();
+        let links_start = self.links.len();
+        let end = self.box_contents(index, area, inherited_link)?;
+        self.shift_relative(
+            index,
+            available,
+            containing_height,
+            paint_start,
+            links_start,
+        );
+        Ok(end)
     }
 
     fn flow(&mut self, index: usize, flow: &mut Flow, link: Option<usize>) -> Result<(), String> {
         let style = self.styles[index];
         if style.display == Display::None {
+            return Ok(());
+        }
+        if position::is_out_of_flow(&style) && !matches!(self.nodes[index].kind, Kind::Text(_)) {
+            let pending = flow.trailing_margin.map_or(0.0, Margin::value);
+            let (x, y) = (flow.x, flow.y + pending);
+            self.defer_absolute(index, x, y, link);
             return Ok(());
         }
         let replaced = is_replaced(self.nodes[index].name());
@@ -1231,6 +1280,7 @@ impl<'a> Layout<'a> {
         let style = self.styles[index];
         let node = &self.nodes[index];
         if depth > 8
+            || position::is_out_of_flow(&style)
             || !matches!(style.display, Display::Block | Display::ListItem)
             || style.flow_root
             || style.clip
@@ -1421,7 +1471,11 @@ impl<'a> Layout<'a> {
                 }
                 let left = x
                     + line.offset(from.max(line_start))
-                    + if from >= line_start { deco.margin.0 } else { 0.0 };
+                    + if from >= line_start {
+                        deco.margin.0
+                    } else {
+                        0.0
+                    };
                 let right = x + line.offset(to.min(metrics.next))
                     - if to <= metrics.next {
                         deco.margin.1

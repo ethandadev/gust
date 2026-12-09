@@ -1,7 +1,9 @@
 use std::ops::Range;
 
 use super::boxes::Decor;
-use super::css::{Align, Display, FlexDirection, Justify, Length, Style, TextAlign, TextStyle};
+use super::css::{
+    Align, Display, FlexDirection, Justify, Length, Position, Style, TextAlign, TextStyle,
+};
 use super::forms::{input_kind, is_submitter, InputKind};
 use super::{html, svg, text_runs, video, Flow, Inline, Kind, Layout, Link, Paint, Paragraph, Run};
 
@@ -148,6 +150,7 @@ impl Layout<'_> {
         let style = self.styles[index];
         let [top, right, bottom, left] = area.padding;
         let node = &self.nodes[index];
+        let box_start = self.paint.len();
         let input = input_kind(node);
         if (input.is_some() || node.name() == "button")
             && self.paint.len() > super::MAX_PAINT_ITEMS.saturating_sub(7)
@@ -201,6 +204,11 @@ impl Layout<'_> {
             (index, bt + bb)
         });
 
+        let framed = style.position != Position::Static || node.parent.is_none();
+        let content_start = self.paint.len();
+        if framed {
+            self.frames.push(Vec::new());
+        }
         let link = self.href_for(index, inherited_link);
         let x = area.x + left;
         let y = area.y + top;
@@ -292,6 +300,31 @@ impl Layout<'_> {
                 *height = (end - area.y - borders).max(0.0);
                 *clip_radii = radii;
             }
+        }
+        // Splicing below shifts indices, so every height is final by now.
+        if framed {
+            let pending = self.frames.pop().unwrap_or_default();
+            let [bt, br, bb, bl] = style.border_widths();
+            let block = if node.parent.is_none() {
+                (0.0, 0.0, self.viewport.0, self.viewport.1)
+            } else {
+                (
+                    area.x + bl,
+                    area.y + bt,
+                    (area.width + left + right - bl - br).max(0.0),
+                    (end - area.y - bt - bb).max(0.0),
+                )
+            };
+            // Without its own stacking context, negative layers go behind this
+            // box's background as well.
+            let context = style.z_index.is_some() || style.opacity < 1.0 || node.parent.is_none();
+            self.finish_frame(
+                pending,
+                block,
+                if context { content_start } else { box_start },
+            )?;
+        }
+        if clip.is_some() {
             self.paint.push(Paint::ClipPop);
         }
         if alpha.is_some() {
@@ -473,6 +506,10 @@ impl Layout<'_> {
             if child_style.display == Display::None
                 || matches!(&self.nodes[child].kind, Kind::Text(text) if text.chars().all(html::html_space))
             {
+                continue;
+            }
+            if super::position::is_out_of_flow(&child_style) {
+                self.defer_absolute(child, x, y, link);
                 continue;
             }
             let padding = self.insets(child, width).total;
@@ -906,7 +943,11 @@ pub(super) fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f
                 *x += dx;
                 *baseline += dy;
             }
-            Paint::ClipPop | Paint::OpacityPush(_) | Paint::OpacityPop => {}
+            Paint::ClipPop
+            | Paint::OpacityPush(_)
+            | Paint::OpacityPop
+            | Paint::FixedStart
+            | Paint::FixedEnd => {}
         }
     }
     for link in links {
