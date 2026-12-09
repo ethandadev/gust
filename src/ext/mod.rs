@@ -15,3 +15,4 @@
 pub mod json;
 pub mod match_patterns;
 pub mod manifest;
+pub mod content_scripts;
