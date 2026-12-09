@@ -3,6 +3,7 @@
 #import <QuartzCore/CATransaction.h>
 #import "metal.h"
 #import "chrome.h"
+#import "downloads.h"
 #import "media.h"
 #import "modules.h"
 #import "page-socket.h"
@@ -16,6 +17,9 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+// net.m: TEST ONLY loopback trust anchor for scripted runs (see GUST_TEST_FIXTURE_ROOT below).
+extern void gust_set_test_fixture_root(const uint8_t *der, size_t length);
 
 static NSString *const rendererService = @"dev.gust.browser.renderer";
 static const NSUInteger maxHTMLBytes = 8u * 1024u * 1024u;
@@ -618,6 +622,9 @@ typedef void (^GustRenderReply)(NSData *, NSArray *, NSArray *, NSString *, NSSt
 @property(copy) void (^onLink)(NSString *);
 @property(copy) void (^onTarget)(NSNumber *, NSString *);
 @property(copy) void (^onVideo)(NSArray *);
+// Option-click on a link, and the right-click menu of a link.
+@property(copy) void (^onDownloadLink)(NSString *);
+@property(copy) NSMenu *(^menuForLink)(NSString *);
 @property(copy) void (^onResize)(void);
 @property(copy) void (^onScroll)(CGFloat);
 @property(copy) void (^onDraw)(void);
@@ -680,6 +687,21 @@ typedef void (^GustRenderReply)(NSData *, NSArray *, NSArray *, NSString *, NSSt
     [super keyDown:event];
 }
 
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    if (!self.menuForLink) return nil;
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    NSString *href = nil;
+    for (NSArray *entry in self.links) {
+        if (![entry isKindOfClass:NSArray.class] || entry.count != 5 || ![entry[4] isKindOfClass:NSString.class]) {
+            continue;
+        }
+        NSRect rect = NSMakeRect([entry[0] doubleValue], [entry[1] doubleValue],
+                                 [entry[2] doubleValue], [entry[3] doubleValue]);
+        if (NSMouseInRect(point, rect, YES)) href = entry[4];
+    }
+    return href ? self.menuForLink(href) : nil;
+}
+
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
@@ -701,6 +723,10 @@ typedef void (^GustRenderReply)(NSData *, NSArray *, NSArray *, NSString *, NSSt
                 return;
             }
         }
+    }
+    if (href && (event.modifierFlags & NSEventModifierFlagOption) && self.onDownloadLink) {
+        self.onDownloadLink(href);
+        return;
     }
     if (self.onTarget) {
         self.onTarget(element, href);
@@ -842,7 +868,7 @@ static BOOL ReduceMotionPreferred(void) {
 @end
 
 @interface GustBrowser : NSObject <NSApplicationDelegate, NSWindowDelegate, GustChromeViewDelegate,
-                                   NSTextFieldDelegate>
+                                   NSTextFieldDelegate, GustDownloadsControllerDelegate>
 @property(copy) NSString *initialURL;
 @property(strong) GustChromeView *chrome;
 @property(strong) NSMutableArray<GustTab *> *tabs;
@@ -957,6 +983,7 @@ static BOOL ReduceMotionPreferred(void) {
     self.activeTab = first;
     [self updateChrome];
     [self installMenu];
+    [self connectDownloads];
 
     __weak GustBrowser *weakSelf = self;
     self.canvas.onResize = ^{
@@ -979,6 +1006,8 @@ static BOOL ReduceMotionPreferred(void) {
         [weakSelf clickElement:element defaultLink:href];
     };
     self.canvas.onVideo = ^(NSArray *entry) { [weakSelf playInlineVideo:entry]; };
+    self.canvas.onDownloadLink = ^(NSString *link) { [weakSelf downloadLink:link]; };
+    self.canvas.menuForLink = ^NSMenu *(NSString *link) { return [weakSelf contextMenuForLink:link]; };
     self.canvas.onDraw = ^{
         [weakSelf didDrawPage];
     };
@@ -1227,6 +1256,9 @@ static BOOL ReduceMotionPreferred(void) {
         [menu addItem:item];
     }
     [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *downloads = [menu addItemWithTitle:@"Downloads" action:@selector(toggleDownloads:) keyEquivalent:@"j"];
+    downloads.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    downloads.target = self;
     NSMenuItem *video = [menu addItemWithTitle:@"Open Video URL…" action:@selector(openVideoURL:) keyEquivalent:@"v"];
     video.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     video.target = self;
@@ -1294,6 +1326,10 @@ static NSMenu *AddSubmenu(NSMenu *main, NSString *title) {
     AddItem(bookmarks, @"Bookmark This Page", @selector(bookmark:), @"d", cmd, self);
 
     NSMenu *window = AddSubmenu(main, @"Window");
+    AddItem(window, @"Downloads", @selector(toggleDownloads:), @"j", cmd | shift, self);
+    // Cmd-J, the other shortcut for the same action, is handled by the chrome view and the popover
+    // (a hidden menu item would not fire), so the menu lists the action once.
+    [window addItem:NSMenuItem.separatorItem];
     AddItem(window, @"Minimize", @selector(performMiniaturize:), @"m", cmd, nil);
     AddItem(window, @"Zoom", @selector(performZoom:), @"", 0, nil);
     [window addItem:NSMenuItem.separatorItem];
@@ -1318,9 +1354,244 @@ static NSMenu *AddSubmenu(NSMenu *main, NSString *title) {
             containsObject:self.activeTab.url] ? @"Remove Bookmark" : @"Bookmark This Page";
         return self.activeTab.url.length > 0;
     }
+    if (action == @selector(toggleDownloads:)) {
+        item.title = self.chrome.downloadsPanelShown ? @"Hide Downloads" : @"Downloads";
+        return YES;
+    }
     if (action == @selector(reopenClosedTab:)) return self.closedTabURLs.count > 0;
     if (action == @selector(selectPreviousTab:) || action == @selector(selectNextTab:)) return self.tabs.count > 1;
     return YES;
+}
+
+#pragma mark - Downloads
+
+static GustDownloadEntryState EntryStateForItem(GustDownloadItem *item) {
+    switch (item.state) {
+        case GustDownloadStateQueued: return GustDownloadEntryStateQueued;
+        case GustDownloadStateDownloading: return GustDownloadEntryStateInProgress;
+        case GustDownloadStatePaused: return GustDownloadEntryStatePaused;
+        case GustDownloadStateCompleted: return GustDownloadEntryStateCompleted;
+        case GustDownloadStateFailed: return GustDownloadEntryStateFailed;
+        case GustDownloadStateCancelled: return GustDownloadEntryStateCancelled;
+    }
+    return GustDownloadEntryStateInProgress;
+}
+
+// Copies what the backend knows onto the chrome's model. Terminal states and progress go through
+// the controller afterwards so its observers (the button ring, the rows, the toasts) hear about them.
+static void SyncEntry(GustDownloadEntry *entry, GustDownloadItem *item) {
+    // The manager clears the name when it discards a partial file (cancel). Keep the one the row
+    // already showed instead of falling back to the last piece of the URL.
+    if (item.filename.length || !entry.filename.length) entry.filename = item.filename ?: @"";
+    entry.sourceURL = [NSURL URLWithString:item.URLString];
+    entry.fileURL = item.destinationPath.length ? [NSURL fileURLWithPath:item.destinationPath] : nil;
+    entry.dangerous = item.dangerous;
+    entry.bytesReceived = item.receivedBytes;
+    entry.bytesTotal = item.totalBytes;
+    entry.bytesPerSecond = item.bytesPerSecond;
+    entry.etaSeconds = item.etaSeconds;
+}
+
+- (void)connectDownloads {
+    GustDownloadsController *controller = self.chrome.downloads;
+    controller.delegate = self;
+    GustDownloadManager *manager = [GustDownloadManager sharedManager];
+    // A download that was running when Gust last quit comes back paused. Show those, so they can
+    // be resumed or cancelled, without opening the popover. Finished ones are not listed again.
+    BOOL opens = controller.opensPanelWhenAdded;
+    controller.opensPanelWhenAdded = NO;
+    for (GustDownloadItem *item in manager.downloads) {
+        if (item.state == GustDownloadStatePaused) [self downloadsChanged:item kind:GustDownloadEventAdded];
+    }
+    controller.opensPanelWhenAdded = opens;
+    __weak GustBrowser *weakSelf = self;
+    manager.eventHandler = ^(GustDownloadItem *item, GustDownloadEventKind kind) {
+        [weakSelf downloadsChanged:item kind:kind];
+    };
+    // From here on a navigation that answers with an attachment becomes a download.
+    GustDownloadsEnableNavigationClaims();
+}
+
+// Runs on the main queue for every change in the manager's list.
+- (void)downloadsChanged:(GustDownloadItem *)item kind:(GustDownloadEventKind)kind {
+    GustDownloadsController *controller = self.chrome.downloads;
+    NSString *identifier = item.identifier;
+    if (kind == GustDownloadEventRemoved) {
+        [controller removeDownload:identifier];
+        return;
+    }
+    GustDownloadEntry *entry = [controller entryWithIdentifier:identifier];
+    if (!entry) {
+        if (item.state == GustDownloadStateCancelled) return;  // nothing worth showing
+        entry = [[GustDownloadEntry alloc] init];
+        entry.identifier = identifier;
+        SyncEntry(entry, item);
+        entry.state = EntryStateForItem(item);
+        entry.errorMessage = item.error.length ? item.error : nil;
+        [controller addDownload:entry];
+        return;
+    }
+    GustDownloadEntryState before = entry.state;
+    SyncEntry(entry, item);
+    GustDownloadEntryState state = EntryStateForItem(item);
+    if (state == before) {
+        if (state == GustDownloadEntryStateFailed && item.error.length) entry.errorMessage = item.error;
+        [controller updateDownload:identifier bytesReceived:item.receivedBytes total:item.totalBytes
+                    bytesPerSecond:item.bytesPerSecond eta:item.etaSeconds];
+        return;
+    }
+    switch (state) {
+        case GustDownloadEntryStateCompleted:
+            [controller finishDownload:identifier fileURL:entry.fileURL];
+            break;
+        case GustDownloadEntryStateFailed:
+            [controller failDownload:identifier message:item.error.length ? item.error : @"Download failed"];
+            break;
+        case GustDownloadEntryStateCancelled:
+            [controller markCancelled:identifier];
+            break;
+        default:
+            [controller setDownload:identifier state:state];
+            [controller updateDownload:identifier bytesReceived:item.receivedBytes total:item.totalBytes
+                        bytesPerSecond:item.bytesPerSecond eta:item.etaSeconds];
+            break;
+    }
+}
+
+- (void)downloadsController:(GustDownloadsController *)controller didRequestCancel:(GustDownloadEntry *)entry {
+    (void)controller;
+    [[GustDownloadManager sharedManager] cancelDownload:entry.identifier];
+}
+- (void)downloadsController:(GustDownloadsController *)controller didRequestRetry:(GustDownloadEntry *)entry {
+    (void)controller;
+    [[GustDownloadManager sharedManager] retryDownload:entry.identifier];
+}
+- (void)downloadsController:(GustDownloadsController *)controller didRequestPause:(GustDownloadEntry *)entry {
+    (void)controller;
+    [[GustDownloadManager sharedManager] pauseDownload:entry.identifier];
+}
+- (void)downloadsController:(GustDownloadsController *)controller didRequestResume:(GustDownloadEntry *)entry {
+    (void)controller;
+    [[GustDownloadManager sharedManager] resumeDownload:entry.identifier];
+}
+- (void)downloadsController:(GustDownloadsController *)controller didRequestReveal:(GustDownloadEntry *)entry {
+    (void)controller;
+    [[GustDownloadManager sharedManager] revealDownloadInFinder:entry.identifier];
+}
+// The file stays on disk; only its row goes away.
+- (void)downloadsController:(GustDownloadsController *)controller didRequestRemove:(GustDownloadEntry *)entry {
+    if (![[GustDownloadManager sharedManager] removeDownload:entry.identifier trashFile:NO]) {
+        [controller removeDownload:entry.identifier];
+    }
+}
+- (void)downloadsControllerDidRequestClearFinished:(GustDownloadsController *)controller {
+    (void)controller;
+    [[GustDownloadManager sharedManager] clearFinished];
+}
+- (void)downloadsController:(GustDownloadsController *)controller didRequestOpen:(GustDownloadEntry *)entry {
+    (void)controller;
+    NSURL *file = entry.fileURL;
+    if (!file || ![NSFileManager.defaultManager fileExistsAtPath:file.path]) {
+        self.status.stringValue = @"That file is no longer there.";
+        self.status.hidden = NO;
+        return;
+    }
+    if (!entry.dangerous) {
+        [NSWorkspace.sharedWorkspace openURL:file];
+        return;
+    }
+    // Executable-like files get a question first. Cancel is the default answer.
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = [NSString stringWithFormat:@"Open “%@”?", file.lastPathComponent];
+    alert.informativeText = @"This kind of file can run code on your Mac. Open it only if you trust the "
+                             "site it came from.";
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Show in Finder"];
+    NSButton *openAnyway = [alert addButtonWithTitle:@"Open Anyway"];
+    openAnyway.hasDestructiveAction = YES;
+    void (^answer)(NSModalResponse) = ^(NSModalResponse response) {
+        if (response == NSAlertThirdButtonReturn) [NSWorkspace.sharedWorkspace openURL:file];
+        else if (response == NSAlertSecondButtonReturn) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[file]];
+    };
+    if (self.window.isVisible) [alert beginSheetModalForWindow:self.window completionHandler:answer];
+    else answer([alert runModal]);
+}
+
+- (NSString *)absoluteLink:(NSString *)link {
+    return [[NSURL URLWithString:link relativeToURL:[NSURL URLWithString:self.page.url]] absoluteURL].absoluteString;
+}
+
+// Option-click and the link menu's "Download Linked File". Only HTTPS links are accepted, and the
+// manager says why when it refuses one. The renderer does not report a link's `download`
+// attribute, so that attribute is not honored; the server's Content-Disposition and the URL decide the name.
+- (void)downloadLink:(NSString *)link {
+    NSString *absolute = [self absoluteLink:link];
+    NSError *error = nil;
+    GustDownloadItem *item = absolute.length
+        ? [[GustDownloadManager sharedManager] startDownloadWithURL:absolute suggestedName:nil error:&error]
+        : nil;
+    if (!item) {
+        self.status.stringValue = error.localizedDescription ?: @"This link cannot be downloaded.";
+        self.status.hidden = NO;
+    }
+}
+
+- (NSMenu *)contextMenuForLink:(NSString *)link {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Link"];
+    NSMenuItem *open = [menu addItemWithTitle:@"Open Link" action:@selector(openLinkFromMenu:) keyEquivalent:@""];
+    NSMenuItem *save = [menu addItemWithTitle:@"Download Linked File" action:@selector(downloadLinkFromMenu:) keyEquivalent:@""];
+    NSMenuItem *copy = [menu addItemWithTitle:@"Copy Link" action:@selector(copyLinkFromMenu:) keyEquivalent:@""];
+    for (NSMenuItem *item in @[open, save, copy]) { item.target = self; item.representedObject = link; }
+    return menu;
+}
+- (void)openLinkFromMenu:(NSMenuItem *)item { [self openLink:item.representedObject]; }
+- (void)downloadLinkFromMenu:(NSMenuItem *)item { [self downloadLink:item.representedObject]; }
+- (void)copyLinkFromMenu:(NSMenuItem *)item {
+    NSString *absolute = [self absoluteLink:item.representedObject];
+    if (!absolute.length) return;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:absolute forType:NSPasteboardTypeString];
+}
+
+- (void)toggleDownloads:(id)sender {
+    (void)sender;
+    [self.chrome toggleDownloadsPanel];
+}
+
+// A navigation whose response became a download leaves no page behind. The tab goes back to the
+// page it was showing (reloaded, since navigation clears it), or to an empty tab if it had none.
+- (void)leaveDownloadNavigationInTab:(GustTab *)tab returnURL:(NSString *)returnURL title:(NSString *)returnTitle
+                        historyIndex:(NSInteger)index history:(NSArray<NSString *> *)history {
+    tab.loading = NO;
+    tab.loadError = nil;
+    if (history) {
+        [tab.history setArray:history];
+        tab.historyIndex = index;
+    }
+    if (returnURL.length) {
+        tab.title = returnTitle;
+        BOOL wasNavigatingHistory = self.navigatingHistory;
+        self.navigatingHistory = YES;
+        [self navigate:returnURL];
+        self.navigatingHistory = wasNavigatingHistory;
+        return;
+    }
+    tab.url = @"";
+    tab.title = @"New Tab";
+    tab.secureConnection = NO;
+    if (tab == self.activeTab) {
+        self.address.stringValue = @"";
+        self.window.title = @"Gust";
+        self.status.hidden = YES;
+    }
+    [self updateChrome];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    // Keep partial files and write the final list.
+    [[GustDownloadManager sharedManager] invalidate];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)application {
@@ -1710,6 +1981,11 @@ static NSRect inlineVideoRect(NSArray *entry) {
     }
     [self.window makeFirstResponder:self.canvas];
     [self stopInlineVideo];
+    // What to put back when this navigation turns out to be a download.
+    NSString *returnURL = self.activeTab.url;
+    NSString *returnTitle = self.activeTab.title;
+    NSInteger returnIndex = self.activeTab.historyIndex;
+    NSArray<NSString *> *returnHistory = self.navigatingHistory ? nil : [self.activeTab.history copy];
     if (!self.navigatingHistory) {
         while ((NSInteger)self.activeTab.history.count > self.activeTab.historyIndex + 1)
             [self.activeTab.history removeLastObject];
@@ -1757,6 +2033,13 @@ static NSRect inlineVideoRect(NSArray *entry) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (navigation != tab.navigation || ![self.tabs containsObject:tab]) {
+                return;
+            }
+            if ([page.error containsString:GustDownloadHandedOffMessage]) {
+                // The response was an attachment or a file Gust cannot show. The downloads manager
+                // owns it now, so put the tab back the way it was before this click.
+                [self leaveDownloadNavigationInTab:tab returnURL:returnURL title:returnTitle
+                                      historyIndex:returnIndex history:returnHistory];
                 return;
             }
             if (page.error || !page.body) {
@@ -2382,6 +2665,15 @@ void gust_run_browser(const char *url, uint64_t setupNS) {
         NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
         browser.timing = [environment[@"GUST_TIMING"] isEqualToString:@"1"];
         browser.snapshotPath = environment[@"GUST_SNAPSHOT_PATH"];
+        // TEST ONLY: trust one extra DER root for loopback hosts, so a script can drive the real window
+        // against a local HTTPS fixture. Without the variable nothing changes. While it is set the
+        // window can only load loopback addresses (net.m enforces this).
+        NSString *fixtureRootPath = environment[@"GUST_TEST_FIXTURE_ROOT"];
+        NSData *fixtureRoot = fixtureRootPath.isAbsolutePath ? [NSData dataWithContentsOfFile:fixtureRootPath] : nil;
+        if (fixtureRoot.length) {
+            gust_set_test_fixture_root(fixtureRoot.bytes, fixtureRoot.length);
+            [GustDownloadManager sharedManager].fixtureRootCertificate = fixtureRoot;
+        }
         browser.prefersMetal = !browser.snapshotPath.length &&
             ![environment[@"GUST_RENDERER"] isEqualToString:@"cpu"];
         NSApp.delegate = browser;

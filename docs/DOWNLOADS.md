@@ -76,100 +76,82 @@ Every method is thread-safe. Call `-invalidate` before dropping a manager that
 you created, because its `NSURLSession` retains it. The shared manager needs
 `-invalidate` at quit so the final list is saved.
 
-## Hooking it in
+## How it is wired
 
-The build change is already in this branch: `build.rs` lists `native/downloads.m`
-and `src/main.rs` has `mod downloads;`.
+The manager and the window are connected. Nothing below needs to be added by hand.
 
-### `native/net.m` (about 5 lines)
+- **`build.rs` / `src/main.rs`**: `native/downloads.m` is compiled and `mod downloads;` is declared.
+- **`native/net.m`**: in `acceptResponse:`, before the `maxBodyBytes` check, a main-document
+  response (`formOrigin == nil`) is offered to `GustDownloadsClaimResponse(http, nil)`. When the
+  manager claims it, the buffered fetch is cancelled with `GustDownloadHandedOffMessage`. Nothing in
+  `src/net.rs` changed. `GustDownloadsClaimResponse` does nothing until the browser window opts in,
+  so `gust fetch` and the other headless commands still print bodies.
+- **`native/app.m`**:
+  - `connectDownloads` (called from `applicationDidFinishLaunching` after `installMenu`) sets
+    `GustBrowser` as the controller's delegate, sets the manager's `eventHandler`, lists downloads
+    that were interrupted at the last quit (they come back paused, popover closed) and calls
+    `GustDownloadsEnableNavigationClaims()`.
+  - `downloadsChanged:kind:` maps manager events to `GustDownloadsController`
+    add / update / finish / fail / cancel / remove.
+  - Delegate callbacks (pause, resume, cancel, retry, open, reveal, remove, clear finished) go to
+    the manager. "Open" on a file the manager marks `dangerous` first shows a confirmation whose
+    default answer is Cancel.
+  - `navigate:` remembers the page it came from. If the response was handed to the manager
+    (`page.error` contains `GustDownloadHandedOffMessage`) the tab returns to that page and its
+    history, instead of showing an error.
+  - Option-click on a link, and "Download Linked File" in the link's context menu, call
+    `startDownloadWithURL:suggestedName:error:`.
+  - `applicationWillTerminate:` calls `-invalidate` so the list and partial files are saved.
+- **`native/chrome.m`**: `GustDownloadsController` and its popover. The button appears with the
+  first download and the popover opens by itself when one starts. Rows show the file's icon
+  (`iconForFile:` once it exists, `iconForFileType:` before), `X of Y, speed, time left`, and the
+  buttons from the table below. Dangerous files get an orange row and a warning badge. A toast
+  ("Download complete" or the failure) appears at the lower right for 5 or 7 seconds, with a
+  Show in Finder button. Newest downloads are at the top.
+- **Keyboard and menu**: Cmd-Shift-J (Window > Downloads, also in the toolbar menu) and Cmd-J
+  toggle the popover. Cmd-J is handled in `GustChromeView -performKeyEquivalent:` and in the
+  popover's root view, because the popover is its own key window while open.
+- **`native/Info.plist`** has `NSDownloadsFolderUsageDescription`.
 
-At the top:
-
-```objc
-#import "downloads.h"
-```
-
-In `-URLSession:dataTask:didReceiveResponse:completionHandler:`, add one branch to
-the existing `if / else if` chain, directly before the
-`else if (http.expectedContentLength > (int64_t)maxBodyBytes)` branch. The
-script branch before it already excludes script fetches, so this only sees main
-documents:
-
-```objc
-    } else if (http != nil && GustDownloadsClaimResponse(http, nil)) {
-        // An attachment or a type Gust cannot display: the downloads manager now owns it.
-        self.failure = GustDownloadHandedOffMessage;
-    } else if (http.expectedContentLength > (int64_t)maxBodyBytes) {
-```
-
-The existing `if (self.failure != nil) { completionHandler(...Cancel); return; }`
-then stops the buffered fetch. The Rust loader reports the failure text through
-`gust_set_error`, and `app.m` already shows `page.error` in the status bar, so
-the user sees "This file is being downloaded." instead of a page. Nothing in
-`src/net.rs` has to change.
-
-`GustDownloadsClaimResponse(response, nil)` does nothing until the browser
-window opts in (next section). This keeps `gust fetch` and the other headless
-commands printing bodies instead of writing to `~/Downloads`. It only claims `2xx`
-responses (not `204`), so error pages still show.
-
-### `native/app.m` (about 10 lines)
-
-```objc
-#import "downloads.h"
-```
-
-In `gust_run_browser`, before `[NSApp run]`:
-
-```objc
-        GustDownloadsEnableNavigationClaims();
-        [GustDownloadManager sharedManager].eventHandler = ^(GustDownloadItem *item, GustDownloadEventKind kind) {
-            [browser downloadsChanged:item kind:kind];   // main queue; chrome.m updates its list
-        };
-```
-
-On `GustBrowser`, so the final list is saved at quit:
-
-```objc
-- (void)applicationWillTerminate:(NSNotification *)notification {
-    (void)notification;
-    [[GustDownloadManager sharedManager] invalidate];
-}
-```
-
-For a link with a `download` attribute or a "Save Link As" menu item, call
-`startDownloadWithURL:suggestedName:error:` directly. It accepts only `https`
-URLs, and `error.localizedDescription` is suitable for the status bar.
-
-The first save into `~/Downloads` can raise a macOS privacy prompt. Adding
-`NSDownloadsFolderUsageDescription` to `native/Info.plist` sets its wording.
-
-### `native/chrome.m` (the downloads list)
-
-Build rows from `[[GustDownloadManager sharedManager] downloads]` and redraw
-from `downloadsChanged:kind:`. Use `item.stateName` and the fields above:
-
-```objc
-NSString *line = [NSString stringWithFormat:@"%@  %@ of %@  %@/s  %@",
-    item.filename.length ? item.filename : item.URLString,
-    [NSByteCountFormatter stringFromByteCount:item.receivedBytes countStyle:NSByteCountFormatterCountStyleFile],
-    item.totalBytes >= 0 ? [NSByteCountFormatter stringFromByteCount:item.totalBytes countStyle:NSByteCountFormatterCountStyleFile] : @"unknown size",
-    [NSByteCountFormatter stringFromByteCount:(int64_t)item.bytesPerSecond countStyle:NSByteCountFormatterCountStyleFile],
-    item.etaSeconds >= 0 ? [NSString stringWithFormat:@"%.0f s left", item.etaSeconds] : @""];
-```
-
-Button mapping:
+Button mapping used by the popover:
 
 | State | Buttons |
 | --- | --- |
 | `downloading`, `queued` | Pause, Cancel |
 | `paused` | Resume, Cancel |
-| `failed` | Retry (or Resume, same call), Remove (show `item.error`) |
+| `failed` | Retry, Remove (shows `item.error`) |
 | `cancelled` | Retry, Remove |
-| `completed` | Show in Finder (`revealDownloadInFinder:`), Remove |
+| `completed` | Show in Finder, Remove (click the row to open) |
 
-When `item.dangerous` is set, show a warning on the row. Ask before any "Open"
-action that you add. The manager does not open files. "Clear" calls `-clearFinished`.
+### Not wired
+
+- A link's `download` attribute is not honoured. The click path in `app.m` only gets a URL from
+  the page, not the anchor's attributes, and `src/render/**` and `src/js/**` are not part of this
+  wiring. Option-click and the context menu cover the same need.
+- A `POST` response that is an attachment is not repeated by the manager (see above).
+
+### Testing hooks
+
+These environment variables exist for scripted runs. Do not set them in normal use.
+
+| Variable | Effect |
+| --- | --- |
+| `GUST_DOWNLOAD_DIR` | Absolute path. The shared manager saves here instead of `~/Downloads`. |
+| `GUST_DOWNLOAD_STATE` | Absolute path of the saved list. Default is `<dir>/.gust-downloads.json` when `GUST_DOWNLOAD_DIR` is set. |
+| `GUST_TEST_FIXTURE_ROOT` | Path to a DER root certificate. The browser window and the manager trust it, **for loopback hosts only**. |
+
+### Checking it in the real app
+
+```
+./scripts/package.sh
+python3 scripts/verify_downloads_app.py
+```
+
+The script starts `tests/support/download_fixture.py`, launches the packaged app against it, and
+drives it with real key and mouse events (it needs Screen Recording and permission to post events,
+like `scripts/capture_window.py`). It checks the saved bytes, the quarantine attribute, pause and
+resume, Cmd-Shift-J and Cmd-J, Option-click, cancel / retry, the dangerous-file confirmation, quit
+and relaunch with a Range resume, and writes screenshots to `target/downloads-app/`.
 
 ## C and Rust interface
 

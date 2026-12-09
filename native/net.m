@@ -2,6 +2,7 @@
 #import <Security/Security.h>
 #import <Security/SecProtocolTypes.h>
 #import <dispatch/dispatch.h>
+#import "downloads.h"
 #include <stdint.h>
 #include <time.h>
 
@@ -600,6 +601,11 @@ void rustweb_clear_cache(void) {
                 [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
             }
         }
+    } else if (self.formOrigin == nil && GustDownloadsClaimResponse(http, nil)) {
+        // An attachment or a type Gust cannot display: the downloads manager now owns it. Nothing is
+        // claimed until the browser window opts in, so `gust fetch` still prints bodies. A form POST
+        // is never claimed, because the manager can only repeat a GET.
+        [self fail:RustwebErrorCancelled message:GustDownloadHandedOffMessage];
     } else if (http.expectedContentLength > (int64_t)maxBodyBytes || knownLength > (int64_t)maxBodyBytes) {
         [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
     }
@@ -967,12 +973,25 @@ static NSURLSession *PooledFetchSession(void) {
 }
 @end
 
+// TEST ONLY. The packaged app trusts one extra DER root, for loopback hosts only, when it is
+// launched with GUST_TEST_FIXTURE_ROOT (see app.m). That lets a script drive the real window against
+// a local HTTPS fixture. It is read before the first load and never changes the system trust store.
+static NSData *gTestFixtureRoot;
+
+void gust_set_test_fixture_root(const uint8_t *der, size_t length) {
+    gTestFixtureRoot = der != NULL && length != 0 ? [NSData dataWithBytes:der length:length] : nil;
+}
+
 const void *gust_create_browser_session(RustwebBytes fixtureRoot) {
     @autoreleasepool {
         if (@available(macOS 12.0, *)) {
             GustBrowserSession *browser = [[GustBrowserSession alloc] init];
             RustwebFetchDelegate *trust = nil;
-            if (fixtureRoot.len != 0) {
+            if (fixtureRoot.len == 0 && gTestFixtureRoot != nil) {
+                browser.fixtureRoot = gTestFixtureRoot;
+                trust = [[RustwebFetchDelegate alloc] init];
+                trust.fixtureRoot = browser.fixtureRoot;
+            } else if (fixtureRoot.len != 0) {
                 browser.fixtureRoot = [NSData dataWithBytes:fixtureRoot.data length:fixtureRoot.len];
                 trust = [[RustwebFetchDelegate alloc] init];
                 trust.fixtureRoot = browser.fixtureRoot;
