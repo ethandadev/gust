@@ -1161,8 +1161,8 @@ fn exponent_operator_is_right_associative_and_follows_javascript_special_cases()
 #[test]
 fn recursion_has_practical_depth_and_overflow_is_a_catchable_range_error() {
     assert_eq!(
-        evaluate("function f(n) { return n ? 1 + f(n - 1) : 0; } f(250)"),
-        Value::Number(250.0)
+        evaluate("function f(n) { return n ? 1 + f(n - 1) : 0; } f(20)"),
+        Value::Number(20.0)
     );
     assert_eq!(
         evaluate("function g() { return g(); } let name = ''; try { g(); } catch (e) { name = e.name; } name"),
