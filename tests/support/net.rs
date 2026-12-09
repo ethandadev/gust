@@ -1,5 +1,6 @@
 use super::{
-    fetch, fetch_script, fetch_script_with_fixture_root, fetch_with_fixture_root, Response,
+    fetch, fetch_inner, fetch_script, fetch_script_with_fixture_root, fetch_stylesheet,
+    fetch_subresource, fetch_with_fixture_root, BrowserSession, Request, Response,
 };
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -77,6 +78,78 @@ fn expect_error(result: Result<Response, String>, detail: &str) {
             "expected error including {detail:?}, got HTTP {}",
             response.status
         ),
+    }
+}
+
+#[test]
+fn browser_posts_a_form_and_keeps_an_ephemeral_session() {
+    let fixture = Fixture::start();
+    let Some(browser) = BrowserSession::new(&fixture.ca_der) else {
+        return;
+    };
+    let start = fixture.url("/form-start");
+    let browser_fetch = |url: &str| {
+        fetch_inner(
+            url,
+            Request {
+                browser: Some(&browser),
+                ..Request::default()
+            },
+        )
+    };
+    assert_eq!(browser_fetch(&start).unwrap().status, 200);
+    let post = |url: &str| {
+        fetch_inner(
+            url,
+            Request {
+                document_url: &start,
+                browser: Some(&browser),
+                form_body: Some("email=test%40example.com&password=not-a-real-secret"),
+                ..Request::default()
+            },
+        )
+    };
+    let signed_in_url = fixture.url("/form-session");
+    let login = post(&fixture.url("/form-post")).unwrap();
+    assert_eq!(login.url, signed_in_url);
+    assert_eq!(login.body, b"Signed in");
+    assert_eq!(browser_fetch(&signed_in_url).unwrap().body, b"Signed in");
+
+    assert_eq!(fixture.fetch("/form-session").unwrap().status, 401);
+    let independent = BrowserSession::new(&fixture.ca_der).unwrap();
+    assert_eq!(
+        fetch_inner(
+            &signed_in_url,
+            Request {
+                browser: Some(&independent),
+                ..Request::default()
+            }
+        )
+        .unwrap()
+        .status,
+        401
+    );
+    expect_error(
+        post(&fixture.url("/form-cross-origin")),
+        "request body to another origin",
+    );
+}
+
+#[test]
+fn form_policy_is_independent_of_script_policy() {
+    let fixture = Fixture::start();
+    for (name, restricts_forms, restricts_scripts) in [
+        ("form-script-only", false, true),
+        ("form-action", true, false),
+        ("form-sandbox", true, true),
+        ("form-sandbox-opaque", true, true),
+        ("form-sandbox-allowed", false, true),
+        ("sandbox-scripts-allowed", true, false),
+        ("report-only", false, false),
+    ] {
+        let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
+        assert_eq!(response.restricts_scripts, restricts_scripts, "{name}");
+        assert_eq!(response.restricts_forms, restricts_forms, "{name}");
     }
 }
 
@@ -207,5 +280,127 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
             error.contains(detail),
             "{src}: expected {detail:?}, got {error:?}"
         );
+    }
+}
+
+#[test]
+fn stylesheets_follow_same_origin_redirects_and_require_success_mime_utf8_and_size() {
+    let fixture = Fixture::start();
+    let document = fixture.url("/assets/document.html");
+    let stylesheet = |href| {
+        fetch_subresource(
+            href,
+            Request {
+                document_url: &document,
+                fixture_root: &fixture.ca_der,
+                loads_stylesheet: true,
+                ..Request::default()
+            },
+        )
+    };
+    let expected = "body::before { content: '港'; }\n";
+    for href in [
+        "main.css",
+        "  main.css  ",
+        "/stylesheet-redirect",
+        "small-compressed.css",
+        "quoted-mime.css",
+    ] {
+        assert_eq!(stylesheet(href).unwrap(), expected, "{href}");
+    }
+    assert_eq!(stylesheet("max-compressed.css").unwrap().len(), 256 * 1024);
+
+    for (href, detail) in [
+        ("main.js", "text/css Content-Type"),
+        ("plain.css", "text/css Content-Type"),
+        ("no-mime.css", "text/css Content-Type"),
+        ("combined-mime.css", "text/css Content-Type"),
+        ("missing.css", "stylesheet returned HTTP 404"),
+        ("bad-utf8.css", "valid UTF-8"),
+        ("oversized.css", "256 KiB"),
+        ("large-compressed.css", "256 KiB"),
+        ("/stylesheet-other-port", "stylesheet redirect must stay"),
+        ("/outside", "stylesheet redirect must stay"),
+        ("/downgrade", "redirect does not point"),
+        ("http://localhost/main.css", "stylesheet URL must share"),
+        (
+            "https://user@localhost/main.css",
+            "stylesheet URL must share",
+        ),
+        ("//127.0.0.1/main.css", "stylesheet URL must share"),
+    ] {
+        let error = stylesheet(href).expect_err("stylesheet must be rejected");
+        assert!(
+            error.contains(detail),
+            "{href}: expected {detail:?}, got {error:?}"
+        );
+    }
+    assert!(fetch_stylesheet("", "main.css")
+        .unwrap_err()
+        .contains("HTTPS document URL"));
+}
+
+#[test]
+fn linked_stylesheets_respect_each_enforcing_document_policy() {
+    let fixture = Fixture::start();
+    for (name, restricts_scripts, restricts_styles) in [
+        ("none", false, false),
+        ("report-only", false, false),
+        ("self", true, false),
+        ("elem", false, false),
+        ("elem-deny", true, true),
+        ("default", true, false),
+        ("default-deny", true, true),
+        ("ungoverned", true, false),
+        ("wildcard", false, true),
+        ("empty", true, true),
+        ("first", false, false),
+        ("first-deny", false, true),
+        ("multiple", true, false),
+        ("multiple-deny", true, true),
+        ("repeated-deny", false, true),
+        ("sandbox", true, false),
+        ("sandbox-deny", true, true),
+        ("malformed", true, true),
+        ("malformed-separator", true, true),
+        ("malformed-source", false, true),
+    ] {
+        let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
+        assert_eq!(response.restricts_scripts, restricts_scripts, "{name}");
+        assert_eq!(response.restricts_styles, restricts_styles, "{name}");
+    }
+}
+
+#[test]
+fn script_socket_and_media_policy_apply_independently() {
+    let fixture = Fixture::start();
+    for (name, restricts_scripts, restricts_sockets, restricts_media) in [
+        ("none", false, false, false),
+        ("report-only", false, false, false),
+        ("frame-only", false, false, true),
+        ("connect-only", false, false, true),
+        ("connect-deny", false, true, true),
+        ("connect-override", true, false, true),
+        ("connect-empty", true, true, true),
+        ("connect-wildcard", false, true, true),
+        ("connect-host", false, true, true),
+        ("connect-first", false, false, true),
+        ("connect-multiple", true, false, true),
+        ("connect-repeated-deny", true, true, true),
+        ("connect-malformed-source", false, true, true),
+        ("default", true, false, true),
+        ("default-deny", true, true, true),
+        ("malformed-separator", true, true, true),
+        ("media-only", false, false, true),
+        ("script-attr", false, false, true),
+        ("trusted-types", true, false, true),
+        ("script-elem", true, false, true),
+        ("sandbox-scripts-allowed", false, false, true),
+        ("sandbox-deny", true, true, true),
+    ] {
+        let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
+        assert_eq!(response.restricts_scripts, restricts_scripts, "{name}");
+        assert_eq!(response.restricts_sockets, restricts_sockets, "{name}");
+        assert_eq!(response.restricts_media, restricts_media, "{name}");
     }
 }

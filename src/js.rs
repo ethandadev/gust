@@ -8,7 +8,16 @@ use std::cell::RefCell;
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
 
-pub use self::runtime::Realm;
+pub use self::runtime::{DynamicImportRequest, Realm, TrustedType};
+
+/// Lists the static dependencies of an ECMAScript module in source order.
+pub fn module_dependencies(source: &str) -> Result<Vec<String>, Error> {
+    Ok(parser::parse_module(source)?
+        .requests
+        .into_iter()
+        .map(|request| request.specifier)
+        .collect())
+}
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_NESTING: usize = 64;
@@ -86,10 +95,49 @@ impl Display for Value {
 /// An embedder supplies named globals and the behavior of its opaque objects.
 /// IDs and any JavaScript callbacks retained by the host belong to this realm.
 pub trait Host {
+    /// Identifies a host property that consumes a Trusted Type.
+    fn trusted_property_sink(&self, _object: u64, _name: &str) -> Option<TrustedType> {
+        None
+    }
+
+    /// Identifies the argument and type consumed by a host injection sink.
+    fn trusted_call_sink(
+        &self,
+        _function: u64,
+        _receiver: &Value,
+        _args: &[Value],
+    ) -> Option<(usize, TrustedType)> {
+        None
+    }
+
+    /// Reports whether this document requires Trusted Types at injection sinks.
+    fn require_trusted_types(&self) -> bool {
+        false
+    }
+
+    /// Checks whether this document may create the named policy.
+    fn allow_trusted_type_policy(&self, _name: &str, _duplicate: bool) -> bool {
+        true
+    }
+
+    /// Constructs an opaque host object from a host constructor.
+    fn construct(&mut self, _constructor: u64, _args: &[Value]) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    fn get_function(&mut self, _function: u64, _name: &str) -> Result<Value, String> {
+        Ok(Value::Undefined)
+    }
+
     /// Implements instance checks for host functions that act as constructors.
     fn has_instance(&mut self, _constructor: u64, _value: &Value) -> Result<Option<bool>, String> {
         Ok(None)
     }
+    /// Identifies an opaque host object that also exposes the realm's global bindings.
+    fn is_global_object(&self, _object: u64) -> bool {
+        false
+    }
+
     fn get_global(&mut self, _name: &str) -> Result<Option<Value>, String> {
         Ok(None)
     }
@@ -116,6 +164,22 @@ pub trait Host {
         Err("this host function is unavailable".into())
     }
 
+    /// Selects an argument that the runtime must snapshot as a BufferSource.
+    fn buffer_source_argument(&self, _function: u64) -> Option<usize> {
+        None
+    }
+
+    /// Calls a host function with the selected buffer or view's exact bytes.
+    fn call_with_buffer_source(
+        &mut self,
+        _function: u64,
+        _receiver: Value,
+        _args: &[Value],
+        _bytes: Vec<u8>,
+    ) -> Result<Value, String> {
+        Err("this host function is unavailable".into())
+    }
+
     /// Returns iterable values in order, or `None` when the object is not iterable.
     fn iterable(&mut self, _object: u64) -> Result<Option<Vec<Value>>, String> {
         Ok(None)
@@ -129,13 +193,13 @@ pub trait Host {
 
 impl Host for () {}
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Error {
     kind: Failure,
     message: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Failure {
     Syntax,
     Runtime(&'static str),
