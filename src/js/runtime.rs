@@ -118,6 +118,7 @@ pub struct Realm {
     boolean_prototype: Option<ObjectId>,
     symbol_prototype: Option<ObjectId>,
     intrinsics: HashMap<&'static str, ObjectId>,
+    global_object: Option<ObjectId>,
     modules: HashMap<String, ModuleRecord>,
     dynamic_imports: DynamicImports,
     promise_prototype: ObjectId,
@@ -416,6 +417,7 @@ impl Realm {
             boolean_prototype: None,
             symbol_prototype: None,
             intrinsics: HashMap::new(),
+            global_object: None,
             modules: HashMap::new(),
             dynamic_imports: DynamicImports::default(),
             promise_prototype,
@@ -444,9 +446,13 @@ impl Realm {
         }
         let statements = parser::parse(source, url)?;
         let mut evaluator = Evaluator::new(self, host);
+        evaluator.strict = has_use_strict_directive(&statements);
         let frame = Frame {
             env: 0,
-            receiver: Value::Undefined,
+            receiver: evaluator
+                .realm
+                .global_object
+                .map_or(Value::Undefined, Value::Object),
         };
         evaluator.prepare_scope(&statements, &frame, true)?;
         Ok(evaluator.statements(&statements, &frame)?.value())
@@ -1047,6 +1053,8 @@ struct Evaluator<'a, H: ?Sized> {
     stack_floor: usize,
     /// Callee and `new.target` of the construction about to start a function frame.
     construct_info: Option<(Value, Value)>,
+    /// Whether the running code is strict mode code.
+    strict: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -1084,6 +1092,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             nesting: 0,
             stack_floor: stack_floor(),
             construct_info: None,
+            strict: false,
         }
     }
 
@@ -2076,11 +2085,15 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             return match &operand.kind {
                 ExprKind::Variable(_) | ExprKind::Member(..) => {
                     let reference = self.reference(operand, frame)?;
-                    Ok(Value::Bool(match reference {
+                    let deleted = match reference {
                         Reference::Binding(..) => false,
                         Reference::Unbound(..) => true,
                         Reference::Property(base, key) => self.delete_key(&base, &key)?,
-                    }))
+                    };
+                    if !deleted && self.strict {
+                        return Err(Error::type_error("cannot delete a non-configurable property"));
+                    }
+                    Ok(Value::Bool(deleted))
                 }
                 _ => {
                     self.expression(operand, frame)?;
@@ -2208,9 +2221,19 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 self.initialize(*env, name, value)
             }
             Reference::Unbound(name) => {
-                Err(Error::reference(format_args!("{name} is not defined")))
+                if self.strict {
+                    return Err(Error::reference(format_args!("{name} is not defined")));
+                }
+                self.define(0, name, Declaration::Var, Some(Value::Undefined))?;
+                self.initialize(0, name, value)
             }
-            Reference::Property(base, key) => self.set_key(base, key, value),
+            Reference::Property(base, key) => match self.set_key(base, key, value) {
+                Err(Error {
+                    kind: Failure::Runtime("TypeErrorSilent"),
+                    ..
+                }) if !self.strict => Ok(()),
+                other => other,
+            },
         }
     }
 
@@ -2916,6 +2939,30 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         Ok(self.statements(&statements, &frame)?.value())
     }
 
+    /// Coerces the receiver of a sloppy-mode function call.
+    fn sloppy_this(&mut self, receiver: Value) -> Result<Value, Error> {
+        match receiver {
+            Value::Undefined | Value::Null => Ok(self
+                .realm
+                .global_object
+                .map_or(Value::Undefined, Value::Object)),
+            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Symbol(..) => {
+                let wrapper = self
+                    .realm
+                    .new_object(ObjectKind::Primitive(receiver.clone()))?;
+                if matches!(receiver, Value::Symbol(..)) {
+                    if let (Value::Object(id), Some(prototype)) =
+                        (&wrapper, self.realm.symbol_prototype)
+                    {
+                        self.realm.objects[id.index].prototype = Some(prototype);
+                    }
+                }
+                Ok(wrapper)
+            }
+            other => Ok(other),
+        }
+    }
+
     fn primitive_property(
         &mut self,
         prototype: Option<ObjectId>,
@@ -3088,11 +3135,12 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         let setter = setter.clone();
                         if setter != Value::Undefined {
                             self.invoke(setter, base.clone(), &[value])?;
+                            return Ok(());
                         }
-                        return Ok(());
+                        return Err(Error::readonly(format_args!("{key} has no setter")));
                     }
                     if obj.non_writable.contains(key) {
-                        return Ok(());
+                        return Err(Error::readonly(format_args!("{key} is read-only")));
                     }
                     if obj.properties.contains_key(key) {
                         break;
@@ -3111,7 +3159,9 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 if !self.realm.objects[index].extensible
                     && !self.realm.objects[index].properties.contains_key(key)
                 {
-                    return Ok(());
+                    return Err(Error::readonly(format_args!(
+                        "cannot add property {key}, object is not extensible"
+                    )));
                 }
                 let object = &mut self.realm.objects[index];
                 if key == "length" {
@@ -3290,6 +3340,18 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         receiver: Value,
         args: &[Value],
     ) -> Result<Value, Error> {
+        let previous = std::mem::replace(&mut self.strict, closure.function.strict);
+        let result = self.call_function_inner(closure, receiver, args);
+        self.strict = previous;
+        result
+    }
+
+    fn call_function_inner(
+        &mut self,
+        closure: Closure,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
         let frame = self.function_frame(&closure, receiver, args)?;
         let value = match self.statements(&closure.function.body, &frame)? {
             Completion::Return(value) => value,
@@ -3379,10 +3441,14 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             self.realm.capture(env);
             self.define(env, "arguments", Declaration::Var, Some(Value::Object(id)))?;
         }
-        let mut frame = Frame {
-            env,
-            receiver: closure.bound_receiver.clone().unwrap_or(receiver),
+        let receiver = match &closure.bound_receiver {
+            Some(bound) => bound.clone(),
+            None if closure.function.strict || closure.function.kind == FunctionKind::Arrow => {
+                receiver
+            }
+            None => self.sloppy_this(receiver)?,
         };
+        let mut frame = Frame { env, receiver };
         if !simple {
             for (index, (name, initializer)) in closure.function.params.iter().enumerate() {
                 let mut value = args.get(index).cloned().unwrap_or(Value::Undefined);

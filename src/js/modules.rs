@@ -563,7 +563,10 @@ impl ModuleGraph {
                 ancestor = ancestor.min(active_dependency);
             }
         }
-        evaluator.statements(&module.body, &module.frame)?;
+        let previous_strict = std::mem::replace(&mut evaluator.strict, true);
+        let result = evaluator.statements(&module.body, &module.frame);
+        evaluator.strict = previous_strict;
+        result?;
 
         if ancestor != index {
             return Ok(Some(ancestor));

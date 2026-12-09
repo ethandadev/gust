@@ -235,7 +235,11 @@ impl Realm {
             roots.insert(name, id);
             self.global_binding(name, Value::Object(id));
             let has_prototype = self.objects[id.index].properties.contains_key("prototype");
-            if !has_prototype {
+            if has_prototype {
+                self.objects[id.index].non_enumerable.insert("prototype".into());
+                self.objects[id.index].non_writable.insert("prototype".into());
+                self.objects[id.index].non_configurable.insert("prototype".into());
+            } else {
                 let prototype = if builtin == Builtin::FunctionConstructor {
                     function_prototype
                 } else {
@@ -293,6 +297,7 @@ impl Realm {
         let global_this = self.push_plain_object(Some(object_prototype));
         self.objects[global_this.index].kind = ObjectKind::GlobalObject;
         self.global_binding("globalThis", Value::Object(global_this));
+        self.global_object = Some(global_this);
 
         for (native, path, arity) in Native::ALL {
             let object = self.push_object(

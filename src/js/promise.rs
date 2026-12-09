@@ -151,7 +151,7 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
             Failure::Thrown(value) => Ok(value),
             Failure::Runtime(name) => {
                 let builtin = match name {
-                    "TypeError" => Builtin::TypeError,
+                    "TypeError" | "TypeErrorSilent" => Builtin::TypeError,
                     "ReferenceError" => Builtin::ReferenceError,
                     "RangeError" => Builtin::RangeError,
                     "SyntaxError" => Builtin::SyntaxError,

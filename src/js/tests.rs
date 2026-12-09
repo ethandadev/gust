@@ -1461,3 +1461,36 @@ fn function_constructor_and_global_eval() {
         Value::String("3|7|3|5|true|anonymous|3".into())
     );
 }
+
+#[test]
+fn strict_mode_changes_receivers_failed_writes_and_early_errors() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function sloppy() { return this; }
+            function strict() { 'use strict'; return this; }
+            var frozen = Object.freeze({ x: 1 });
+            function sloppyWrite() { frozen.x = 2; return frozen.x; }
+            function strictWrite() { 'use strict'; try { frozen.x = 2; } catch (e) { return e.name; } return 'no error'; }
+            function strictUndeclared() { 'use strict'; try { undeclaredStrictVariable = 1; } catch (e) { return e.name; } }
+            function sloppyUndeclared() { undeclaredSloppyVariable = 5; return undeclaredSloppyVariable; }
+            function strictDelete() { 'use strict'; try { delete Object.prototype; } catch (e) { return e.name; } }
+            class K { m() { return this; } }
+            var detached = new K().m;
+            [sloppy() === globalThis, strict(), sloppyWrite(), strictWrite(), strictUndeclared(), sloppyUndeclared(),
+                strictDelete(), detached(), typeof sloppy.call(5), typeof strict.call(5), this === globalThis].join('|')
+            "#
+        ),
+        Value::String("true||1|TypeError|ReferenceError|5|TypeError||object|number|true".into())
+    );
+    for source in [
+        "'use strict'; delete x;",
+        "function f() { 'use strict'; var eval; }",
+        "function f(eval) { 'use strict'; }",
+        "'use strict'; var let;",
+        "function f() { 'use strict'; arguments = 1; }",
+    ] {
+        let error = Realm::new().eval(source, &mut ()).unwrap_err();
+        assert!(error.to_string().starts_with("SyntaxError"), "{source}: {error}");
+    }
+}

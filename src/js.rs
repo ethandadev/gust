@@ -226,6 +226,11 @@ impl Error {
         Self::runtime("TypeError", detail)
     }
 
+    /// A failed property write: silent in sloppy code, a TypeError in strict code.
+    fn readonly(detail: impl Display) -> Self {
+        Self::runtime("TypeErrorSilent", detail)
+    }
+
     fn reference(detail: impl Display) -> Self {
         Self::runtime("ReferenceError", detail)
     }
@@ -268,6 +273,7 @@ impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Failure::Syntax => write!(f, "SyntaxError{}", self.message),
+            Failure::Runtime("TypeErrorSilent") => write!(f, "TypeError: {}", self.message),
             Failure::Runtime(name) => write!(f, "{name}: {}", self.message),
             Failure::Limit => write!(f, "JavaScript resource limit exceeded: {}", self.message),
             Failure::Thrown(_) => write!(f, "Uncaught {}", self.message),

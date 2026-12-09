@@ -129,6 +129,7 @@ pub(super) enum Declaration {
 }
 
 pub(super) struct Function {
+    pub strict: bool,
     pub name: Option<String>,
     pub params: Bindings,
     pub rest: Option<String>,
@@ -312,7 +313,9 @@ pub(super) enum Binary {
 }
 
 pub(super) fn parse(source: &str, url: &str) -> Result<Vec<Stmt>, Error> {
-    Parser::new(source, url)?.statements(Tag::End)
+    let mut parser = Parser::new(source, url)?;
+    parser.strict = parser.directive_prologue_is_strict(0);
+    parser.statements(Tag::End)
 }
 
 pub(super) struct Module {
@@ -353,6 +356,7 @@ struct Parser<'a> {
     labels: Vec<(String, bool)>,
     allow_in: bool,
     module_scope: bool,
+    strict: bool,
     uses_import_meta: bool,
     params_extra: ParamExtras,
     this_in_derived: bool,
@@ -396,6 +400,7 @@ impl<'a> Parser<'a> {
             labels: Vec::new(),
             allow_in: true,
             module_scope: false,
+            strict: false,
             uses_import_meta: false,
             params_extra: ParamExtras::default(),
             this_in_derived: false,
@@ -405,6 +410,7 @@ impl<'a> Parser<'a> {
 
     fn module(&mut self) -> Result<Module, Error> {
         self.module_scope = true;
+        self.strict = true;
         let mut module = Module {
             body: Vec::new(),
             requests: Vec::new(),
@@ -1116,7 +1122,8 @@ impl<'a> Parser<'a> {
         let extras = std::mem::take(&mut self.params_extra);
         let has_defaults = extras.non_simple || params.iter().any(|(_, init)| init.is_some());
         let mut parameter_names: HashSet<String> = HashSet::new();
-        if (self.module_scope || kind != FunctionKind::Ordinary || has_defaults)
+        let body_strict = self.strict || self.body_has_use_strict();
+        if (body_strict || kind != FunctionKind::Ordinary || has_defaults)
             && params
                 .iter()
                 .any(|(name, _)| !parameter_names.insert(name.clone()))
@@ -1146,6 +1153,7 @@ impl<'a> Parser<'a> {
         let old_this_in_derived = std::mem::replace(&mut self.this_in_derived, derived_this);
         let old_saw_super = std::mem::replace(&mut self.saw_super, false);
         let old_await_count = std::mem::replace(&mut self.await_count, asynchronous.then_some(0));
+        let old_strict = std::mem::replace(&mut self.strict, body_strict);
         let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let old_switch_depth = std::mem::replace(&mut self.switch_depth, 0);
         let old_labels = std::mem::take(&mut self.labels);
@@ -1156,6 +1164,7 @@ impl<'a> Parser<'a> {
             self.block()
         };
         let await_count = std::mem::replace(&mut self.await_count, old_await_count);
+        self.strict = old_strict;
         self.this_in_derived = old_this_in_derived;
         let used_super = self.saw_super;
         self.saw_super = old_saw_super || (kind == FunctionKind::Arrow && used_super);
@@ -1213,7 +1222,20 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax("await is supported only at the root of an async function expression statement, declaration initializer, or return"));
             }
         }
+        if body_strict {
+            for (name, _) in &params {
+                if is_strict_binding_name(name) {
+                    return Err(self.syntax(format_args!("invalid strict mode binding {name}")));
+                }
+            }
+            if let Some(name) = &name {
+                if kind == FunctionKind::Ordinary && is_strict_binding_name(name) {
+                    return Err(self.syntax(format_args!("invalid strict mode binding {name}")));
+                }
+            }
+        }
         Ok(Rc::new(Function {
+            strict: body_strict,
             name,
             params,
             rest: extras.rest,
@@ -1222,6 +1244,39 @@ impl<'a> Parser<'a> {
             asynchronous,
             uses_super: used_super,
         }))
+    }
+
+    /// Reports whether the string literals starting at `index` include `"use strict"`.
+    fn directive_prologue_is_strict(&self, mut index: usize) -> bool {
+        while self
+            .tokens
+            .get(index)
+            .is_some_and(|token| token.tag == Tag::String)
+        {
+            let token = &self.tokens[index];
+            let next = self.tokens.get(index + 1);
+            let terminated = next.is_none_or(|next| {
+                matches!(next.tag, Tag::Semicolon | Tag::RightBrace | Tag::End)
+                    || next.line_break_before
+            });
+            if !terminated {
+                return false;
+            }
+            if &self.source[token.start + 1..token.end - 1] == "use strict" {
+                return true;
+            }
+            index += if next.is_some_and(|next| next.tag == Tag::Semicolon) {
+                2
+            } else {
+                1
+            };
+        }
+        false
+    }
+
+    /// Looks ahead at a function body's directive prologue.
+    fn body_has_use_strict(&self) -> bool {
+        self.peek() == Tag::LeftBrace && self.directive_prologue_is_strict(self.cursor + 1)
     }
 
     fn parameters(&mut self) -> Result<Bindings, Error> {
@@ -1506,7 +1561,7 @@ impl<'a> Parser<'a> {
         };
         self.advance();
         let operand = self.nested(Self::unary)?;
-        if self.module_scope
+        if self.strict
             && matches!(op, Unary::Delete)
             && matches!(operand.kind, ExprKind::Variable(_))
         {
@@ -1659,7 +1714,7 @@ impl<'a> Parser<'a> {
         if !target.is_target() {
             return Err(self.syntax("invalid assignment target"));
         }
-        if self.module_scope
+        if self.strict
             && matches!(&target.kind, ExprKind::Variable(name) if name == "eval" || name == "arguments")
         {
             return Err(self.syntax("invalid module assignment target"));
@@ -1681,7 +1736,7 @@ impl<'a> Parser<'a> {
         let kind = match self.peek() {
             Tag::Identifier => {
                 let name = self.take_text();
-                if self.module_scope
+                if self.strict
                     && name != "arguments"
                     && name != "eval"
                     && is_strict_binding_name(&name)
@@ -1927,7 +1982,7 @@ impl<'a> Parser<'a> {
                     unreachable!()
                 };
                 let name = name.clone();
-                if self.module_scope && is_strict_binding_name(&name) {
+                if self.strict && is_strict_binding_name(&name) {
                     return Err(self.syntax(format_args!("invalid module binding name {name}")));
                 }
                 let default = if self.eat(Tag::Assign) {
@@ -2076,6 +2131,7 @@ impl<'a> Parser<'a> {
         let uses_super = std::mem::replace(&mut self.saw_super, old_super);
         self.function_depth -= 1;
         Ok(Some(Rc::new(Function {
+strict: true,
             name: None,
             params: Vec::new(),
             rest: None,
@@ -2087,6 +2143,13 @@ impl<'a> Parser<'a> {
     }
 
     fn class_tail(&mut self, name: Option<String>) -> Result<Rc<Class>, Error> {
+        let old_strict = std::mem::replace(&mut self.strict, true);
+        let result = self.class_tail_inner(name);
+        self.strict = old_strict;
+        result
+    }
+
+    fn class_tail_inner(&mut self, name: Option<String>) -> Result<Rc<Class>, Error> {
         let superclass = if self.word_is_reserved("extends") {
             self.advance();
             Some(self.nested(Self::postfix)?)
@@ -2125,6 +2188,7 @@ impl<'a> Parser<'a> {
                         is_static: true,
                         key: PropKey::Name(String::new()),
                         kind: MemberKind::StaticBlock(Rc::new(Function {
+strict: true,
                             name: None,
                             params: Vec::new(),
                             rest: None,
@@ -2200,6 +2264,7 @@ impl<'a> Parser<'a> {
             Some(constructor) => constructor,
             None => Rc::new(if derived {
                 Function {
+strict: true,
                     name: name.clone(),
                     params: Vec::new(),
                     rest: Some("args".into()),
@@ -2214,6 +2279,7 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 Function {
+strict: true,
                     name: name.clone(),
                     params: Vec::new(),
                     rest: None,
@@ -2389,7 +2455,7 @@ impl<'a> Parser<'a> {
             return Err(self.syntax("expected an identifier"));
         }
         let name = self.take_text();
-        if (self.module_scope && is_strict_binding_name(&name))
+        if (self.strict && is_strict_binding_name(&name))
             || (self.await_count.is_some() && name == "await")
         {
             return Err(self.syntax(format_args!("invalid module binding name {name}")));
