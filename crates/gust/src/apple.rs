@@ -97,6 +97,13 @@ extern "C" {
         specifier: *const u8,
         specifier_len: usize,
     );
+    fn gust_add_script_fetch(
+        context: *mut c_void,
+        token: u32,
+        url: *const u8,
+        url_len: usize,
+        cors: u8,
+    );
     fn gust_set_buffered_video(context: *mut c_void, bytes: *const u8, len: usize);
     fn gust_set_module_response(
         context: *mut c_void,
@@ -599,6 +606,59 @@ extern "C" fn gust_rust_drain_module_imports(document: *mut c_void, context: *mu
             }
         }
     });
+}
+
+/// Hands the external scripts that script inserted since the last call to the browser, which
+/// fetches each one. `cors` is 0 for a plain load, 1 for `crossorigin="anonymous"` and 2 for
+/// `use-credentials`.
+#[no_mangle]
+extern "C" fn gust_rust_drain_script_fetches(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return;
+        };
+        for fetch in document.drain_script_fetches() {
+            let cors = match fetch.cors {
+                None => 0,
+                Some(render::CrossOrigin::Anonymous) => 1,
+                Some(render::CrossOrigin::UseCredentials) => 2,
+            };
+            unsafe {
+                gust_add_script_fetch(
+                    context,
+                    fetch.token,
+                    fetch.url.as_ptr(),
+                    fetch.url.len(),
+                    cors,
+                )
+            };
+        }
+    });
+}
+
+/// Delivers an inserted script's source and final URL, or an `error` message when `url` is null.
+#[no_mangle]
+extern "C" fn gust_rust_complete_inserted_script(
+    document: *mut c_void,
+    token: u32,
+    source: *const u8,
+    len: usize,
+    url: *const c_char,
+    error: *const c_char,
+) -> bool {
+    catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return false;
+        };
+        let fetched = match (c_str(url), byte_slice(source, len)) {
+            (Some(url), Some(bytes)) if error.is_null() => std::str::from_utf8(bytes)
+                .map(|source| (source, url))
+                .map_err(|_| "The script is not valid UTF-8"),
+            _ => Err(c_str(error).unwrap_or("The script could not be loaded")),
+        };
+        document.complete_inserted_script(token, fetched)
+    })
+    .unwrap_or(false)
 }
 
 #[no_mangle]

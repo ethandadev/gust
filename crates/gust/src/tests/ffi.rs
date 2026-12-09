@@ -43,6 +43,15 @@ fn exported_functions_refuse_null_pointers() {
     gust_rust_provide_module_source(null_mut(), c"key".as_ptr(), b"x".as_ptr(), 1);
     gust_rust_provide_module_edge(null_mut(), c"a".as_ptr(), c"b".as_ptr(), c"c".as_ptr());
     gust_rust_drain_module_imports(null_mut(), context);
+    gust_rust_drain_script_fetches(null_mut(), context);
+    assert!(!gust_rust_complete_inserted_script(
+        null_mut(),
+        1,
+        b"x".as_ptr(),
+        1,
+        null(),
+        null()
+    ));
     gust_rust_drain_sockets(null_mut(), context);
     gust_rust_drain_cookie_writes(null_mut(), context);
     assert_eq!(gust_rust_document_cookies(null(), null_mut(), 0), 0);

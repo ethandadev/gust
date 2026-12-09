@@ -39,6 +39,9 @@ static const NSUInteger maxExternalResources = 96;
 static const NSUInteger maxResourceBytesPerPage = 48u * 1024u * 1024u;
 static const NSUInteger maxModuleImportBatch = 256;
 static const NSUInteger maxDocumentModuleImports = 64;
+// Scripts a page may insert at run time: per reply, and fetched per document.
+static const NSUInteger maxScriptFetchBatch = 64;
+static const NSUInteger maxDocumentInsertedScripts = 256;
 
 static NSOperationQueue *ResourceQueue(void) {
     static NSOperationQueue *queue;
@@ -82,6 +85,10 @@ extern void gust_rust_provide_module(void *document, size_t slot, const char *ke
 extern void gust_rust_provide_module_source(void *document, const char *key, const uint8_t *source, size_t len);
 extern void gust_rust_provide_module_edge(void *document, const char *importer, const char *specifier, const char *resolved);
 extern void gust_rust_drain_module_imports(void *document, void *context);
+// Scripts inserted at run time that the browser must fetch, and the answer for one of them.
+extern void gust_rust_drain_script_fetches(void *document, void *context);
+extern bool gust_rust_complete_inserted_script(void *document, uint32_t token, const uint8_t *source,
+                                               size_t len, const char *url, const char *error);
 extern bool gust_rust_complete_module_import(void *document, uint32_t request, const char *key, const char *error);
 extern void gust_rust_drain_sockets(void *document, void *context);
 extern void gust_rust_socket_event(void *document, uint32_t socket, uint8_t kind, const uint8_t *text,
@@ -123,6 +130,11 @@ extern void gust_drop_pixels(uint8_t *pixels, size_t len);
                code:(uint16_t)code clean:(BOOL)clean reply:(void (^)(NSArray *))reply;
 - (void)completeModuleImport:(uint64_t)documentID request:(uint32_t)request graph:(NSArray *)graph
                        error:(NSString *)error reply:(void (^)(BOOL, NSArray *))reply;
+// Answers one script the page inserted at run time (a trailing @[@"script", @[@[token, url, cors]]]
+// row asked for it): its source and final URL, or an error message.
+- (void)completeInsertedScript:(uint64_t)documentID token:(uint32_t)token source:(NSString *)source
+                           url:(NSString *)url error:(NSString *)error
+                         reply:(void (^)(BOOL, NSArray *))reply;
 - (void)videoEvent:(uint64_t)documentID node:(uint64_t)node source:(NSString *)source
               kind:(uint8_t)kind time:(double)time
           duration:(double)duration paused:(BOOL)paused ended:(BOOL)ended ready:(uint8_t)ready
@@ -350,6 +362,23 @@ static void AppendCookieWrites(void *document, NSMutableArray *output) {
     if (writes.count) [output addObject:@[@"cookie", writes]];
 }
 
+void gust_add_script_fetch(void *context, uint32_t token, const uint8_t *url, size_t urlLen, uint8_t cors) {
+    NSMutableArray *fetches = (__bridge NSMutableArray *)context;
+    NSString *address = urlLen > 0 && urlLen <= 8192 ? stringFromBytes(url, urlLen) : nil;
+    if (address && fetches.count < maxScriptFetchBatch) [fetches addObject:@[@(token), address, @(cors)]];
+}
+
+// Appends the scripts the page inserted at run time as a trailing @[@"script", @[...]] row and
+// remembers which tokens may be answered.
+static void AppendScriptFetches(void *document, NSMutableArray *output, NSMutableSet<NSNumber *> *pending) {
+    NSMutableArray *fetches = [NSMutableArray array];
+    gust_rust_drain_script_fetches(document, (__bridge void *)fetches);
+    if (fetches.count) {
+        for (NSArray *fetch in fetches) [pending addObject:fetch[0]];
+        [output addObject:@[@"script", fetches]];
+    }
+}
+
 static void AppendModuleImports(void *document, NSMutableArray *output, NSMutableSet<NSNumber *> *pending) {
     NSMutableArray *imports = [NSMutableArray array];
     gust_rust_drain_module_imports(document, (__bridge void *)imports);
@@ -443,6 +472,8 @@ static NSXPCInterface *makeRendererInterface(void) {
            argumentIndex:0 ofReply:YES];
     [interface setClasses:classes forSelector:@selector(socketEvent:socket:kind:text:code:clean:reply:)
              argumentIndex:0 ofReply:YES];
+    SEL insertedSelector = @selector(completeInsertedScript:token:source:url:error:reply:);
+    [interface setClasses:classes forSelector:insertedSelector argumentIndex:1 ofReply:YES];
     SEL moduleSelector = @selector(completeModuleImport:request:graph:error:reply:);
     [interface setClasses:classes forSelector:moduleSelector argumentIndex:2 ofReply:NO];
     [interface setClasses:classes forSelector:moduleSelector argumentIndex:1 ofReply:YES];
@@ -457,6 +488,7 @@ static NSXPCInterface *makeRendererInterface(void) {
     BOOL _paintedDocument;
     BOOL _scriptsAllowed;
     NSMutableSet<NSNumber *> *_pendingModuleImports;
+    NSMutableSet<NSNumber *> *_pendingInsertedScripts;
 }
 
 - (void)dealloc {
@@ -491,6 +523,7 @@ static NSXPCInterface *makeRendererInterface(void) {
     _paintedDocument = NO;
     _scriptsAllowed = scriptsAllowed;
     _pendingModuleImports = [NSMutableSet set];
+    _pendingInsertedScripts = [NSMutableSet set];
     return _document != NULL;
 }
 
@@ -554,6 +587,7 @@ static NSXPCInterface *makeRendererInterface(void) {
             gust_rust_drain_sockets(_document, (__bridge void *)commands);
             if (commands.count) [frame.links addObject:@[@"socket", commands]];
             AppendModuleImports(_document, frame.links, _pendingModuleImports);
+            AppendScriptFetches(_document, frame.links, _pendingInsertedScripts);
             AppendCookieWrites(_document, frame.links);
             _paintedDocument = YES;
         }
@@ -570,6 +604,7 @@ static NSXPCInterface *makeRendererInterface(void) {
             gust_rust_socket_event(_document, socket, kind, bytes.bytes, bytes.length, code, clean);
             gust_rust_drain_sockets(_document, (__bridge void *)commands);
             AppendModuleImports(_document, commands, _pendingModuleImports);
+            AppendScriptFetches(_document, commands, _pendingInsertedScripts);
             AppendCookieWrites(_document, commands);
         }
     }
@@ -597,6 +632,35 @@ static NSXPCInterface *makeRendererInterface(void) {
                 gust_rust_drain_sockets(_document, (__bridge void *)sockets);
                 if (sockets.count) [commands addObject:@[@"socket", sockets]];
                 AppendModuleImports(_document, commands, _pendingModuleImports);
+                AppendScriptFetches(_document, commands, _pendingInsertedScripts);
+                AppendCookieWrites(_document, commands);
+            }
+        }
+    }
+    reply(accepted, commands);
+}
+
+- (void)completeInsertedScript:(uint64_t)documentID token:(uint32_t)token source:(NSString *)source
+                           url:(NSString *)url error:(NSString *)error
+                         reply:(void (^)(BOOL, NSArray *))reply {
+    BOOL accepted = NO;
+    NSMutableArray *commands = [NSMutableArray array];
+    @synchronized (self) {
+        if (_document && _paintedDocument && _scriptsAllowed && _documentID == documentID &&
+            [_pendingInsertedScripts containsObject:@(token)]) {
+            [_pendingInsertedScripts removeObject:@(token)];
+            NSData *bytes = source.length ? [source dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
+            BOOL usable = !error.length && url.length && url.length <= 8192 && bytes.length <= 16u * 1024u * 1024u;
+            const char *message = usable ? NULL : [(error.length && error.length <= 256
+                ? error : @"The script could not be loaded") UTF8String];
+            accepted = gust_rust_complete_inserted_script(_document, token, bytes.bytes, bytes.length,
+                                                          usable ? url.UTF8String : NULL, message);
+            if (accepted) {
+                NSMutableArray *sockets = [NSMutableArray array];
+                gust_rust_drain_sockets(_document, (__bridge void *)sockets);
+                if (sockets.count) [commands addObject:@[@"socket", sockets]];
+                AppendModuleImports(_document, commands, _pendingModuleImports);
+                AppendScriptFetches(_document, commands, _pendingInsertedScripts);
                 AppendCookieWrites(_document, commands);
             }
         }
@@ -1002,11 +1066,14 @@ static BOOL ReduceMotionPreferred(void) {
 @property(strong) NSMutableDictionary<NSNumber *, GustPageSocket *> *pageSockets;
 @property(strong) NSMutableDictionary<NSNumber *, NSOperation *> *moduleImports;
 @property NSUInteger moduleImportCount;
+@property(strong) NSMutableDictionary<NSNumber *, NSOperation *> *scriptFetches;
+@property NSUInteger scriptFetchCount;
 @property CGFloat scrollY;
 @property CGFloat contentHeight;
 - (void)cancelResourceRequests;
 - (void)cancelPageSockets;
 - (void)cancelModuleImports;
+- (void)cancelScriptFetches;
 @end
 @implementation GustTab
 - (instancetype)init {
@@ -1024,6 +1091,11 @@ static BOOL ReduceMotionPreferred(void) {
     for (NSOperation *operation in self.moduleImports.allValues) [operation cancel];
     self.moduleImports = nil;
     self.moduleImportCount = 0;
+}
+- (void)cancelScriptFetches {
+    for (NSOperation *operation in self.scriptFetches.allValues) [operation cancel];
+    self.scriptFetches = nil;
+    self.scriptFetchCount = 0;
 }
 - (void)cancelPageSockets {
     NSArray<GustPageSocket *> *sockets = self.pageSockets.allValues;
@@ -1285,6 +1357,7 @@ static BOOL ReduceMotionPreferred(void) {
     [closing cancelResourceRequests];
     [closing cancelPageSockets];
     [closing cancelModuleImports];
+    [closing cancelScriptFetches];
     [closing.renderer invalidate];
     [self updateChrome];
 }
@@ -2347,6 +2420,7 @@ static NSRect inlineVideoRect(NSArray *entry) {
         tab.renderer = nil;
         [tab cancelPageSockets];
         [tab cancelModuleImports];
+        [tab cancelScriptFetches];
     }
     if (self.activeTab == tab && self.renderer == connection) {
         self.renderer = nil;
@@ -2432,6 +2506,82 @@ static NSRect inlineVideoRect(NSArray *entry) {
     }
 }
 
+- (void)finishInsertedScript:(NSNumber *)token source:(NSString *)source url:(NSString *)url
+                       error:(NSString *)error tab:(GustTab *)tab navigation:(uint64_t)navigation
+                  connection:(NSXPCConnection *)connection {
+    if (!tab.page || !connection || tab.navigation != navigation || tab.renderer != connection) return;
+    id<GustRenderer> remote = [connection remoteObjectProxyWithErrorHandler:^(NSError *failure) {
+        (void)failure;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self recoverRenderer:connection tab:tab]; });
+    }];
+    [remote completeInsertedScript:navigation token:token.unsignedIntValue source:source ?: @"" url:url ?: @""
+        error:error ?: @"" reply:^(BOOL accepted, NSArray *commands) {
+        if (!accepted) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (tab.navigation != navigation || tab.renderer != connection) return;
+            [self consumePageCommands:commands tab:tab navigation:navigation connection:connection];
+            if (self.activeTab == tab) [self scheduleRender];
+        });
+    }];
+}
+
+// Scripts the page inserted at run time. The renderer already checked each URL against the
+// document's policy; the browser still applies the loader's rules (HTTPS, no private network for a
+// public page, size and time limits, JavaScript content type, CORS for crossorigin) and a
+// per-document count, then answers over XPC.
+- (void)handleScriptFetches:(NSArray *)fetches tab:(GustTab *)tab navigation:(uint64_t)navigation
+                 connection:(NSXPCConnection *)connection {
+    if (![fetches isKindOfClass:NSArray.class] || fetches.count > maxScriptFetchBatch || !tab.page ||
+        !connection || tab.navigation != navigation || tab.renderer != connection) return;
+    if (!tab.scriptFetches) tab.scriptFetches = [NSMutableDictionary dictionary];
+    for (NSArray *fetch in fetches) {
+        if (![fetch isKindOfClass:NSArray.class] || fetch.count != 3 ||
+            ![fetch[0] isKindOfClass:NSNumber.class] || ![fetch[1] isKindOfClass:NSString.class] ||
+            ![fetch[2] isKindOfClass:NSNumber.class]) continue;
+        NSNumber *token = fetch[0];
+        if (![token isEqualToNumber:@(token.unsignedIntValue)] || tab.scriptFetches[token]) continue;
+        NSString *address = fetch[1];
+        NSUInteger cors = [fetch[2] unsignedIntegerValue];
+        NSData *src = [address dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *failure = nil;
+        if (tab.page.restrictsScripts) {
+            failure = @"Scripts are blocked by the document’s policy";
+        } else if (tab.scriptFetchCount >= maxDocumentInsertedScripts) {
+            failure = @"Too many scripts were inserted into the document";
+        } else if (src.length == 0 || src.length > 8192 || cors > 2) {
+            failure = @"Unsupported or invalid script URL";
+        }
+        if (failure) {
+            [self finishInsertedScript:token source:nil url:nil error:failure tab:tab navigation:navigation
+                            connection:connection];
+            continue;
+        }
+        tab.scriptFetchCount++;
+        NSString *documentURL = tab.page.url;
+        __weak GustBrowser *weakSelf = self;
+        __weak GustTab *weakTab = tab;
+        __weak NSXPCConnection *weakConnection = connection;
+        NSBlockOperation *operation = [[NSBlockOperation alloc] init];
+        __weak NSOperation *weakOperation = operation;
+        [operation addExecutionBlock:^{
+            GustResourceResponse *response = [[GustResourceResponse alloc] init];
+            gust_rust_fetch_resource(documentURL.UTF8String, src.bytes, src.length, false, (uint8_t)cors,
+                                     (__bridge void *)response);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                GustTab *owner = weakTab;
+                NSOperation *finished = weakOperation;
+                if (!finished || finished.cancelled || owner.scriptFetches[token] != finished) return;
+                [owner.scriptFetches removeObjectForKey:token];
+                [weakSelf finishInsertedScript:token source:response.source url:response.url
+                                         error:response.source ? nil : (response.error ?: @"The script could not be loaded")
+                                           tab:owner navigation:navigation connection:weakConnection];
+            });
+        }];
+        tab.scriptFetches[token] = operation;
+        [ResourceQueue() addOperation:operation];
+    }
+}
+
 // document.cookie assignments from the renderer. The jar applies the full cookie rules to each
 // one for the document's own URL, so a compromised renderer can do no more than the page's script.
 - (void)handleCookieWrites:(NSArray *)writes tab:(GustTab *)tab navigation:(uint64_t)navigation
@@ -2454,6 +2604,8 @@ static NSRect inlineVideoRect(NSArray *entry) {
         if (![tail isKindOfClass:NSArray.class] || tail.count != 2) break;
         if ([tail[0] isEqual:@"module"]) {
             [self handleModuleImports:tail[1] tab:tab navigation:navigation connection:connection];
+        } else if ([tail[0] isEqual:@"script"]) {
+            [self handleScriptFetches:tail[1] tab:tab navigation:navigation connection:connection];
         } else if ([tail[0] isEqual:@"socket"]) {
             [self handleSocketCommands:tail[1] tab:tab navigation:navigation connection:connection];
         } else if ([tail[0] isEqual:@"cookie"]) {
@@ -3141,6 +3293,7 @@ int gust_verify_renderer(const char *probePath) {
         BOOL formVerified = recovered && verifyRendererForm(next);
         BOOL webVerified = recovered && verifyWebPlatform(next);
         BOOL importsVerified = recovered && verifyRendererDynamicImports(next);
+        BOOL insertedVerified = recovered && verifyRendererInsertedScripts(next);
         [connection invalidate];
         fprintf(stderr, "Renderer recovery and linked stylesheet frame %s.\n",
                 recovered ? "verified" : "failed");
@@ -3150,6 +3303,8 @@ int gust_verify_renderer(const char *probePath) {
                 webVerified ? "verified" : "failed");
         fprintf(stderr, "Renderer dynamic module imports %s.\n",
                 importsVerified ? "verified" : "failed");
-        return recovered && timerVerified && formVerified && webVerified && importsVerified ? 0 : 1;
+        fprintf(stderr, "Renderer inserted scripts %s.\n", insertedVerified ? "verified" : "failed");
+        return recovered && timerVerified && formVerified && webVerified && importsVerified &&
+            insertedVerified ? 0 : 1;
     }
 }

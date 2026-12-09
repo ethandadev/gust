@@ -251,6 +251,41 @@ pub(super) fn run_with_modules(
 }
 
 impl ScriptState {
+    /// Runs one classic script that was inserted into the document after it loaded. `url` is
+    /// empty for an inline script.
+    pub fn run_inserted_script(
+        &mut self,
+        document: &mut Document,
+        source: &str,
+        url: &str,
+    ) -> Vec<String> {
+        let mut host = DocumentHost {
+            document,
+            state: &mut self.host,
+        };
+        let mut errors = Vec::new();
+        let result = if url.is_empty() {
+            self.realm.eval(source, &mut host).map(|_| ())
+        } else {
+            self.realm.eval_with_url(source, url, &mut host).map(|_| ())
+        };
+        if let Err(error) = result {
+            errors.push(error.to_string());
+        }
+        flush_microtasks(&mut self.realm, &mut host, &mut errors);
+        errors
+    }
+
+    /// Fires `load` or `error` at a script element whose source the browser fetched.
+    pub fn dispatch_script_event(
+        &mut self,
+        document: &mut Document,
+        node: NodeId,
+        name: &'static str,
+    ) -> Vec<String> {
+        self.dispatch_event(document, node, name, true).1
+    }
+
     pub fn take_cookie_writes(&mut self) -> Vec<String> {
         self.host.env.cookies.take_writes()
     }

@@ -78,6 +78,71 @@ static BOOL verifyRendererDynamicImports(id<GustRenderer> remote) {
     return awaitSignal(completed, 10) && painted;
 }
 
+// A script inserted at run time: the renderer asks for its source in a trailing "script" row, runs
+// the answer, and refuses a stale document or an unknown token.
+static BOOL verifyRendererInsertedScripts(id<GustRenderer> remote) {
+    const uint64_t documentID = 6;
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    NSData *html = [@"<!doctype html><title>Waiting</title><div id='holder'></div>"
+                    "<script src='/loader.js'></script>" dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *loader = @"var s = document.createElement('script');"
+                       "s.setAttribute('src', '/later.js');"
+                       "s.onload = function () { document.querySelector('title').textContent += ' loaded'; };"
+                       "document.getElementById('holder').appendChild(s);";
+    __block NSNumber *token;
+    [remote renderHTML:html documentID:documentID documentURL:@"https://example.test/index.html" csp:@""
+        cookies:@"" scriptsAllowed:YES stylesAllowed:YES
+        resources:@[@[@0, @0, loader, @"https://example.test/loader.js"]] width:200 height:100 scale:1 scrollY:0
+        reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
+            (void)timing;
+            NSArray *batch = links.lastObject;
+            if (!error && data.length == 200 * 100 * 4 && [title isEqualToString:@"Waiting"] &&
+                batch.count == 2 && [batch[0] isEqual:@"script"] && [batch[1] count] == 1) {
+                NSArray *fetch = batch[1][0];
+                if (fetch.count == 3 && [fetch[1] isEqual:@"https://example.test/later.js"] &&
+                    [fetch[2] isEqual:@0]) token = fetch[0];
+            }
+            dispatch_semaphore_signal(completed);
+        }];
+    if (!awaitSignal(completed, 10) || !token) return NO;
+
+    __block BOOL ignored = NO;
+    [remote completeInsertedScript:documentID - 1 token:token.unsignedIntValue source:@"1" url:@"https://example.test/later.js"
+        error:@"" reply:^(BOOL accepted, NSArray *commands) {
+            ignored = !accepted && commands.count == 0;
+            dispatch_semaphore_signal(completed);
+        }];
+    if (!awaitSignal(completed, 10) || !ignored) return NO;
+
+    __block BOOL ran = NO;
+    [remote completeInsertedScript:documentID token:token.unsignedIntValue
+        source:@"document.querySelector('title').textContent = 'Ran';"
+        url:@"https://example.test/later.js" error:@"" reply:^(BOOL accepted, NSArray *commands) {
+            ran = accepted && commands.count == 0;
+            dispatch_semaphore_signal(completed);
+        }];
+    if (!awaitSignal(completed, 10) || !ran) return NO;
+
+    __block BOOL replayRefused = NO;
+    [remote completeInsertedScript:documentID token:token.unsignedIntValue source:@"1"
+        url:@"https://example.test/later.js" error:@"" reply:^(BOOL accepted, NSArray *commands) {
+            replayRefused = !accepted && commands.count == 0;
+            dispatch_semaphore_signal(completed);
+        }];
+    if (!awaitSignal(completed, 10) || !replayRefused) return NO;
+
+    __block BOOL painted = NO;
+    [remote renderHTML:html documentID:documentID documentURL:@"https://example.test/index.html" csp:@""
+        cookies:@"" scriptsAllowed:YES stylesAllowed:YES resources:@[] width:200 height:100 scale:1 scrollY:0
+        reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
+            (void)links;
+            (void)timing;
+            painted = !error && data.length == 200 * 100 * 4 && [title isEqualToString:@"Ran loaded"];
+            dispatch_semaphore_signal(completed);
+        }];
+    return awaitSignal(completed, 10) && painted;
+}
+
 static BOOL verifyWebPlatform(id<GustRenderer> remote) {
     const uint64_t documentID = 4;
     dispatch_semaphore_t completed = dispatch_semaphore_create(0);

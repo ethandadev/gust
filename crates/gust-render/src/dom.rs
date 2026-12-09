@@ -39,7 +39,7 @@ pub enum CrossOrigin {
 #[derive(Clone, Debug)]
 pub struct ScriptElement {
     /// The element, so a script can be matched with the DOM node that produced it.
-    #[allow(dead_code)] // used by dynamically inserted scripts
+    #[allow(dead_code)] // read by tests; the loader matches scripts by position
     pub node: NodeId,
     /// The element's place in document order, for meta-CSP positioning.
     pub position: usize,
@@ -312,7 +312,6 @@ impl Document {
     }
 
     /// Script elements created by script and inserted into the document since the last call.
-    #[allow(dead_code)] // consumed by the dynamic script loader
     pub fn take_inserted_scripts(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.inserted_scripts)
     }
