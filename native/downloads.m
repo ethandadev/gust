@@ -1822,9 +1822,12 @@ static double ParseRetryAfter(NSString *header) {
 }
 
 // How many connections `remaining` bytes deserve: one per two minimum pieces, within the limits.
+// Never more than the host allows at once: more pieces than connections would run in waves and
+// leave connections idle at the end of each one.
 - (NSUInteger)connectionTargetForRemaining:(int64_t)remaining minimum:(NSUInteger)minimum {
     uint64_t pieces = remaining > 0 ? (uint64_t)remaining / (2 * _minSegmentBytes) : 0;
     NSUInteger count = (NSUInteger)MIN(pieces, (uint64_t)_maxSegmentConnections);
+    count = MIN(count, _maxConnectionsPerHost);
     return MIN(MAX(count, minimum), _maxSegmentConnections);
 }
 
