@@ -20,3 +20,4 @@ pub mod storage;
 pub mod messaging;
 pub mod permissions;
 pub mod api;
+pub mod zip;
