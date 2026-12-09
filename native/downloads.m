@@ -2003,6 +2003,42 @@ void gust_downloads_free_string(char *text) {
     free(text);
 }
 
+NSString *const GustDownloadHandedOffMessage = @"This file is being downloaded.";
+
+BOOL GustDownloadsClaimResponse(NSHTTPURLResponse *response, GustDownloadManager *manager) {
+    if (![response isKindOfClass:NSHTTPURLResponse.class] || response.URL == nil ||
+        response.statusCode < 200 || response.statusCode >= 300 || response.statusCode == 204) {
+        return NO;  // errors and empty responses show as normal pages
+    }
+    if (!GustDownloadShouldHandleResponse([response valueForHTTPHeaderField:@"Content-Type"],
+                                          [response valueForHTTPHeaderField:@"Content-Disposition"])) {
+        return NO;
+    }
+    NSError *error = nil;
+    return [(manager ?: [GustDownloadManager sharedManager]) startDownloadWithURL:response.URL.absoluteString
+                                                                    suggestedName:nil
+                                                                            error:&error] != nil;
+}
+
+int gust_downloads_claim_response(GustDownloadManagerRef ref, const char *url, int status,
+                                  const char *content_type, const char *content_disposition) {
+    @autoreleasepool {
+        NSURL *target = [NSURL URLWithString:StringFromC(url)];
+        NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+        if (content_type && *content_type) {
+            headers[@"Content-Type"] = StringFromC(content_type);
+        }
+        if (content_disposition && *content_disposition) {
+            headers[@"Content-Disposition"] = StringFromC(content_disposition);
+        }
+        NSHTTPURLResponse *response = target ? [[NSHTTPURLResponse alloc] initWithURL:target
+                                                                          statusCode:status
+                                                                         HTTPVersion:@"HTTP/1.1"
+                                                                        headerFields:headers] : nil;
+        return response && GustDownloadsClaimResponse(response, ref ? ManagerFor(ref) : nil);
+    }
+}
+
 int gust_downloads_pause(GustDownloadManagerRef ref, const char *identifier) {
     @autoreleasepool {
         return [ManagerFor(ref) pauseDownload:StringFromC(identifier)];

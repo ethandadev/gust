@@ -52,6 +52,13 @@ unsafe extern "C" {
         callback: Option<extern "C" fn(*const c_char, *mut c_void)>,
         context: *mut c_void,
     );
+    fn gust_downloads_claim_response(
+        manager: *mut c_void,
+        url: *const c_char,
+        status: c_int,
+        content_type: *const c_char,
+        content_disposition: *const c_char,
+    ) -> c_int;
     fn gust_downloads_list_json(manager: *mut c_void) -> *mut c_char;
     fn gust_downloads_free_string(text: *mut c_char);
     fn gust_download_sanitize_filename(name: *const c_char, out: *mut c_char, capacity: usize)
@@ -335,6 +342,29 @@ impl Manager {
         context: *mut c_void,
     ) {
         unsafe { gust_downloads_set_reveal_callback(self.0, callback, context) };
+    }
+
+    /// What net.m does for a main-document response: starts a download and returns true when
+    /// the response is an attachment or a type the engine cannot display.
+    pub fn claim_response(
+        &self,
+        url: &str,
+        status: u16,
+        content_type: &str,
+        content_disposition: &str,
+    ) -> bool {
+        let (url, content_type, content_disposition) =
+            (c_string(url), c_string(content_type), c_string(content_disposition));
+        // SAFETY: all arguments are valid NUL terminated strings for the call.
+        unsafe {
+            gust_downloads_claim_response(
+                self.0,
+                url.as_ptr(),
+                c_int::from(status),
+                content_type.as_ptr(),
+                content_disposition.as_ptr(),
+            ) != 0
+        }
     }
 
     /// JSON array describing every download.

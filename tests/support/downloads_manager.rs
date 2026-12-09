@@ -1121,3 +1121,30 @@ fn a_huge_saved_list_is_trimmed_to_the_listing_limit() {
     std::fs::write(&big, vec![b' '; 9 * 1024 * 1024]).expect("write");
     assert_eq!(persistent_manager(&fixture, &directory, &big).list_json(), "[]");
 }
+
+#[test]
+fn navigation_responses_are_claimed_only_when_they_should_be_saved() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("claim");
+    let manager = manager_for(&fixture, &directory);
+    let url = fixture.url("/file/3000?cd=attachment%3B%20filename%3Dclaimed.bin");
+
+    // Pages, errors and empty responses stay in the browser.
+    assert!(!manager.claim_response(&url, 200, "text/html; charset=utf-8", ""));
+    assert!(!manager.claim_response(&url, 200, "", ""));
+    assert!(!manager.claim_response(&url, 404, "application/zip", ""));
+    assert!(!manager.claim_response(&url, 204, "application/zip", ""));
+    assert!(!manager.claim_response(&url, 200, "text/html", "inline"));
+    assert!(!manager.claim_response("http://localhost/x", 200, "application/zip", ""));
+    assert_eq!(manager.list_json(), "[]");
+
+    // A type the engine cannot show, or an explicit attachment, becomes a download.
+    assert!(manager.claim_response(&url, 200, "application/zip", ""));
+    assert!(manager.claim_response(&url, 200, "text/html", "attachment"));
+    let list = manager.list_json();
+    assert_eq!(list.matches("\"id\":").count(), 2, "{list}");
+    wait_until("both downloads", || manager.list_json().matches("\"state\":\"completed\"").count() == 2);
+    let mut names = directory.files();
+    names.sort();
+    assert_eq!(names, ["claimed (1).bin", "claimed.bin"]);
+}

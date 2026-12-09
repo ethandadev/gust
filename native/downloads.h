@@ -131,6 +131,16 @@ typedef void (^GustDownloadEventHandler)(GustDownloadItem *item, GustDownloadEve
 // manager; the session retains it until then.
 - (void)invalidate;
 @end
+
+// Shown to the user when a navigation was turned into a download.
+FOUNDATION_EXPORT NSString *const GustDownloadHandedOffMessage;
+
+// For net.m: call from a main-document `didReceiveResponse:`. When the 2xx response is an
+// attachment or a type the engine cannot display, this starts a download of `response.URL`
+// (on `manager`, or the shared one when nil) and returns YES; the caller then cancels its own
+// task and reports GustDownloadHandedOffMessage instead of a page.
+FOUNDATION_EXPORT BOOL GustDownloadsClaimResponse(NSHTTPURLResponse *response,
+                                                  GustDownloadManager *manager);
 #endif
 
 #ifdef __cplusplus
@@ -205,6 +215,10 @@ typedef struct GustDownloadInfo {
     char error[256];
     char mime_type[128];
 } GustDownloadInfo;
+
+// Test and C entry for GustDownloadsClaimResponse, building the response from its parts.
+int gust_downloads_claim_response(GustDownloadManagerRef manager, const char *url, int status,
+                                  const char *content_type, const char *content_disposition);
 
 // Receives one JSON object per event: {"event":"progress","download":{...}}.
 typedef void (*GustDownloadEventCallback)(const char *event_json, void *context);
