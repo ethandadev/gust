@@ -17,10 +17,14 @@ use super::{
     MAX_STRING_BYTES,
 };
 
-const MAX_ENVIRONMENTS: usize = 262_144;
-const MAX_OBJECTS: usize = 262_144;
-const MAX_PROPERTIES: usize = 65_536;
-const MAX_STORAGE_BYTES: usize = 16 * 1024 * 1024;
+// The engine has no garbage collector, so these caps bound a realm's lifetime allocation.
+// Loading the real YouTube mobile bundle creates roughly 100,000 objects, so the caps leave
+// an order of magnitude of headroom for a running page while keeping a hostile script's worst
+// case (a few hundred megabytes) finite.
+const MAX_ENVIRONMENTS: usize = 1_048_576;
+const MAX_OBJECTS: usize = 1_048_576;
+const MAX_PROPERTIES: usize = 262_144;
+const MAX_STORAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CALL_DEPTH: usize = 400;
 const MAX_EXECUTION_NESTING: usize = 6_000;
 
