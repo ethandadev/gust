@@ -4,7 +4,7 @@
 # Blank lines and lines starting with '#' are ignored. Only logged-out landing
 # or article pages are listed; nothing here requires an account. The list is a
 # smoke-test sample, not a ranking. Some sites block automated clients (HTTP
-# 403/429, bot walls): scripts/compat_corpus.py reports those as fetch
+# 403/429, bot walls): tools/compat/compat_corpus.py reports those as fetch
 # failures, separately from rendering failures.
 #
 # Edit freely, but keep it polite: one request per site per run.

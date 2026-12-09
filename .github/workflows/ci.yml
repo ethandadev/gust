@@ -1,7 +1,7 @@
 name: CI
 
 # Gust uses Core Text, Core Graphics, Metal and Foundation networking through
-# Objective-C, so everything runs on macOS. See docs/TESTING.md.
+# Objective-C, so everything runs on macOS. See docs/TESTING.md and CONTRIBUTING.md.
 on:
   push:
     branches: [main]
@@ -42,23 +42,34 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (warnings are errors)
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build (release)
         run: cargo build --release --locked
 
-      # Includes the local HTTPS fixture tests, which need python3 and the
-      # system openssl, both present on the runner. No external network.
+      # Every crate in the workspace. Includes the local HTTPS fixture tests,
+      # which need python3 and the system openssl, both present on the runner.
+      # No external network.
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
-      # Cheap guard: the Python tooling at least parses and shows its help.
-      - name: Test tooling smoke
+      # Cheap guard: the Python tooling at least parses and shows its help,
+      # and the packaging script is valid shell.
+      - name: Tooling check
         run: |
-          python3 -m py_compile scripts/*.py
-          python3 scripts/compat_corpus.py --help > /dev/null
-          python3 scripts/wpt_runner.py --help > /dev/null
-          python3 scripts/fuzz_smoke.py --help > /dev/null
+          python3 -m py_compile tools/*/*.py
+          for script in tools/bench/*.py tools/compat/*.py tools/test/*.py; do
+            python3 "$script" --help > /dev/null
+          done
+          sh -n tools/package/package.sh
+
+      # The test-only trust hooks must not be in a release build (SECURITY.md).
+      - name: Release binary has no test hooks
+        run: |
+          if strings target/release/gust | grep -q -e GUST_TEST_FIXTURE_ROOT -e fixtureRootCertificate; then
+            echo "test hooks found in the release binary" >&2
+            exit 1
+          fi
 
       - name: Upload release binary
         uses: actions/upload-artifact@v4
@@ -85,14 +96,19 @@ jobs:
       - name: Build (release)
         run: cargo build --release --locked
 
+      - name: Package the app and verify renderer isolation
+        run: |
+          tools/package/package.sh
+          target/release/Gust.app/Contents/MacOS/Gust verify-renderer "$PWD/Cargo.toml"
+
       - name: WPT subset (pinned revision, regression baseline)
-        run: python3 scripts/wpt_runner.py --check-baseline --report target/wpt-report.md
+        run: python3 tools/test/wpt_runner.py --check-baseline --report target/wpt-report.md
 
       - name: Fuzz smoke test (seeded; known findings listed in tests/data/fuzz-known.json)
-        run: python3 scripts/fuzz_smoke.py --cases 600 --time-budget 600
+        run: python3 tools/test/fuzz_smoke.py --cases 600 --time-budget 600
 
       - name: Compatibility corpus (live sites, polite rate limits)
-        run: python3 scripts/compat_corpus.py --report target/compat-report.md --min-pass-rate 0.5
+        run: python3 tools/compat/compat_corpus.py --report target/compat-report.md --min-pass-rate 0.5
 
       - name: Upload reports
         if: always()

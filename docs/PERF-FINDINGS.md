@@ -1,7 +1,7 @@
 # Performance findings
 
 Measured on one Apple Silicon Mac (macOS 26, Xcode 26 toolchain), release
-build, `scripts/perf_gate.py` and `scripts/perf_precise.py`. Numbers are medians
+build, `tools/bench/perf_gate.py` and `tools/bench/perf_precise.py`. Numbers are medians
 unless noted. Chromium is the Playwright headless build found by
 `compare_chromium.find_chrome()`.
 
@@ -11,7 +11,7 @@ other agents are editing, written so they can be applied after the merge.
 
 ## Baseline (before any change)
 
-`python3 scripts/perf_gate.py --samples 15`, 800x600 fixtures:
+`python3 tools/bench/perf_gate.py --samples 15`, 800x600 fixtures:
 
 | Fixture | Metric | Gust | Chromium | Ratio |
 |---|---|---|---|---|
@@ -23,11 +23,11 @@ other agents are editing, written so they can be applied after the merge.
 Both targets (<= 0.75x) are already met by more than 10x on both fixtures
 before any change. The gate's sampled RSS under-counts Gust: the process lives
 ~20 ms, so a 10 ms `ps` poll sees only a few points. The kernel's exact
-`ru_maxrss` (via `scripts/perf_precise.py`, which uses `wait4`) is 24-26 MiB
+`ru_maxrss` (via `tools/bench/perf_precise.py`, which uses `wait4`) is 24-26 MiB
 for a screenshot run, still about 2.5% of Chromium's 970 MiB tree.
 
 Where the ~20 ms of a cold `gust screenshot` goes (`GUST_TIMING=1`, a
-temporary per-call timer in `native/text.m`, and a no-op `--help` run):
+temporary per-call timer in `platform/macos/graphics/text.m`, and a no-op `--help` run):
 
 | Phase | Cost | Notes |
 |---|---|---|
@@ -39,7 +39,7 @@ temporary per-call timer in `native/text.m`, and a no-op `--help` run):
 
 ## Applied
 
-### 1. Direct PNG encoder (native/text.m, build.rs)
+### 1. Direct PNG encoder (platform/macos/graphics/text.m, build.rs)
 
 `gust_write_png` encoded through `CGImageDestination`, 3.7 ms for an 800x600
 frame. It now builds the PNG itself: BGRA to RGB (or RGBA when any alpha < 255,
@@ -75,11 +75,11 @@ build time or semantic risk, so `Cargo.toml` is unchanged.
 | `opt-level = "s"` | 2.24 MB | 7.13 | 18.29 | 18.36 |
 | `opt-level = 3` | n/a | | | (JS micro-loop: 7.7 vs 8.2 ms, noise) |
 
-`panic = "abort"` is rejected on semantics, not speed: `src/apple.rs` wraps
+`panic = "abort"` is rejected on semantics, not speed: `crates/gust/src/apple.rs` wraps
 every FFI entry in `catch_unwind` so a renderer or fetch panic becomes an error
 instead of killing the browser process.
 
-### 3. Tried and reverted (native/text.m)
+### 3. Tried and reverted (platform/macos/graphics/text.m)
 
 Both were measured, did not help, and were removed.
 
@@ -94,7 +94,7 @@ Both were measured, did not help, and were removed.
   at 2.1-2.5 ms. Nothing useful overlaps: layout after the first paragraph is
   under 2 ms and contends on the same Core Text locks.
 
-### 4. Windowed app: `scripts/perf_window.py`
+### 4. Windowed app: `tools/bench/perf_window.py`
 
 New script. Launches `Gust.app/Contents/MacOS/Gust browse <url>` with
 `GUST_TIMING=1`, waits for the first draw, settles 3 s, then reads RSS (`ps`),
@@ -125,7 +125,7 @@ keyboard events and Accessibility permission.
 All numbers are release builds on this machine, baseline = the app built from
 the commit before this pass. Pixel output was checked for every change: 104
 screenshots (the fixtures plus ten real pages, four viewports) are byte
-identical before and after, and `scripts/compare_layout.py` reports the same
+identical before and after, and `tools/compat/compare_layout.py` reports the same
 2.87% mean mismatch against Chrome.
 
 | area | before | after |
@@ -145,7 +145,7 @@ identical before and after, and `scripts/compare_layout.py` reports the same
 
 What changed:
 
-- **Presentation (native/app.m).** The frame is wrapped in a `CGImage` without
+- **Presentation (platform/macos/window/app.m).** The frame is wrapped in a `CGImage` without
   copying and assigned to `layer.contents` (finding A). `drawRect:` stays as
   the fallback. Metal is now opt-in with `GUST_RENDERER=metal`, because in this
   environment it never reports a presented frame (finding B) and the CPU path
@@ -153,19 +153,19 @@ What changed:
   presenter also tears itself down after its first never-presented frame while
   the window is visible. The fixed 8 ms wait before a scroll render became a
   run-loop hop.
-- **Line breaking (native/text.m).** `CTTypesetterSuggestLineBreak` calls the
+- **Line breaking (platform/macos/graphics/text.m).** `CTTypesetterSuggestLineBreak` calls the
   ICU break iterator's `preceding`, whose cost grows with the string, so a long
   paragraph was quadratic. Paragraphs over 4,096 UTF-16 units are broken
   through a sliding window with an adaptive chunk size; offsets stay
   paragraph-absolute.
-- **Line memory (native/text.m, src/render.rs).** A `CTLine` keeps its shaped
+- **Line memory (platform/macos/graphics/text.m, crates/gust-render/src/lib.rs).** A `CTLine` keeps its shaped
   glyph arrays (about 4 KB for an 80-character line). After layout has taken
   the offsets it needs, lines are compacted to their attributed text and are
   shaped again on draw, with a 192-entry shared ring of recently drawn lines.
   Right-to-left and astral-plane lines are never compacted.
-- **Inline decorations (src/render.rs).** Decoration ranges were rescanned for
+- **Inline decorations (crates/gust-render/src/lib.rs).** Decoration ranges were rescanned for
   every line of a paragraph; they are now entered and left once per paragraph.
-- **Style (src/render/css.rs, selectors.rs).** Rules are bucketed by the id,
+- **Style (crates/gust-render/src/css.rs, selectors.rs).** Rules are bucketed by the id,
   class or tag their rightmost compound needs; sibling-position pseudo-classes
   and `+`/`~` use positions computed once per style pass for parents with more
   than 24 children; `parse_sheet` no longer searches the whole remaining sheet
@@ -177,7 +177,7 @@ Scroll path, measured rather than changed. `paint_at` already keeps the layout
 and the display list keyed by viewport, so a scroll does no parse, style or
 layout (`layout_ms` is 0.0 in `perf_scroll.py`) and re-rasters only. A warm
 repaint of a 3,000 paragraph page (161,000 px tall) at 1840x1104 costs 0.52 ms
-(`cargo test --release scroll_repaint_cost -- --ignored --nocapture`), about 0.7
+(`cargo test --release -p gust-render scroll_repaint_cost -- --ignored --nocapture`), about 0.7
 to 1.0 ms in the app on the 600 and 6,000 paragraph articles. The rest of the
 1.6 ms round trip is XPC transport. A band-only render or frame shifting would
 save part of 0.5 ms and needs a protocol change, so it was not done. Frames are
@@ -192,7 +192,7 @@ real-site corpus beyond the ten pages above. Two known fuzz cases (1:2414 and
 
 ## For the other owners (not edited here)
 
-### A. native/app.m: 245 MiB footprint spike on every full-window frame (fixed, see above)
+### A. platform/macos/window/app.m: 245 MiB footprint spike on every full-window frame (fixed, see above)
 
 **Where:** `presentOnCPU:` stores `imageFromPixels(...)` in `GustCanvas.image`
 and `GustCanvas.drawRect:` calls `-[NSImage drawInRect:fromRect:operation:
@@ -205,7 +205,7 @@ volatile-purgeable 8 MiB blocks, one per 1840x1104 frame copy). The
 CPU-presentation path alone (`GUST_RENDERER=cpu`) reaches 239 MiB. RSS
 barely moves, so `ps`-based gates never see it.
 
-**Isolated repro:** `scripts/perf_canvas_repro.m` (same pixels, same
+**Isolated repro:** `tools/bench/perf_canvas_repro.m` (same pixels, same
 `CGImageCreate` over a `CFData` provider, same view setup):
 
 | variant | steady footprint | lifetime peak |
@@ -221,13 +221,13 @@ setting `image` and calling `setNeedsDisplay:`; keep `drawRect:` for the
 non-layer fallback. Core Animation then uploads the bitmap once instead of
 drawing it through Core Graphics tile by tile. Expected: peak footprint 412 ->
 about 100 MiB in windowed mode and a faster first paint. This must be
-re-verified in the real app after the change with `scripts/perf_window.py`.
+re-verified in the real app after the change with `tools/bench/perf_window.py`.
 
 ### B. Metal presenter never reports a presented frame in this environment (now opt-in)
 
 `GUST_METAL drawable was not presented` appears on every launch, and the app
 falls back to the CPU path in A. I reproduced it outside the app by compiling
-`native/metal.m` into a bare NSWindow harness (window visible, key, app
+`platform/macos/graphics/metal.m` into a bare NSWindow harness (window visible, key, app
 active): `presentedTime` is 0 even when the blit is replaced by a plain clear
 pass, and with `presentDrawable:afterMinimumDuration:`, `-[drawable present]`,
 opaque layer, no colorspace, or `displaySyncEnabled = NO`. So it is not
@@ -235,7 +235,7 @@ opaque layer, no colorspace, or `displaySyncEnabled = NO`. So it is not
 example an agent-launched process without a WindowServer GPU connection). The
 Metal path itself also adds a ~140 MiB footprint transient in the harness
 (8 MiB staging buffer plus drawable swapchain), which could not be validated
-on a working display. Re-run `scripts/perf_window.py` from a normal
+on a working display. Re-run `tools/bench/perf_window.py` from a normal
 interactive Terminal before drawing conclusions about the Metal path, and do
 not change `metal.m` until it can be checked there.
 
@@ -248,15 +248,15 @@ with the same 12 frameworks. ld-prime (Xcode 26) rejects `-lazy_framework`, so
 the build alone cannot defer them. Options: split headless commands into a
 second small binary linked only to Foundation, CoreGraphics, CoreText and
 ImageIO, or `dlopen` the window frameworks from `apple::run_browser`
-(touches `src/apple.rs`, `src/main.rs`, `native/app.m`). Worth about 1.5-2 ms
+(touches `crates/gust/src/apple.rs`, `crates/gust/src/main.rs`, `platform/macos/window/app.m`). Worth about 1.5-2 ms
 of the 18 ms headless run; low priority since the target is met 11x over.
 
-### D. scripts/perf_gate.py cannot see sub-10 ms changes or Gust's real memory
+### D. tools/bench/perf_gate.py cannot see sub-10 ms changes or Gust's real memory
 
 - It polls every 10 ms and `time.sleep(0.01)` granularity means a ~20 ms
   process is timed to roughly +-10 ms: the 2.4 ms PNG win is invisible
   (0.039 s before and after). Gust's own `GUST_TIMING` totals and
-  `scripts/perf_precise.py` resolve it.
+  `tools/bench/perf_precise.py` resolve it.
 - Peak RSS for Gust is a handful of `ps` samples (8.7-10 MiB) while the
   kernel's `ru_maxrss` is 24-25 MiB (still 2.5% of Chromium). A more faithful
   gate would take Gust's number from `wait4` rusage and keep the sampled tree
@@ -273,9 +273,9 @@ numbers; only fixtures with much more content would show it.
 
 ## Page-load pipeline (windowed app)
 
-Measured with `scripts/perf_load.py` (interleaved A/B launches of two packaged
-bundles on real HTTPS pages), `scripts/perf_window.py` and
-`scripts/perf_modules.py` (local HTTPS fixture with per-response latency, driven
+Measured with `tools/bench/perf_load.py` (interleaved A/B launches of two packaged
+bundles on real HTTPS pages), `tools/bench/perf_window.py` and
+`tools/bench/perf_modules.py` (local HTTPS fixture with per-response latency, driven
 through the real window with `GUST_TEST_FIXTURE_ROOT`). Medians; real sites are
 noisy, so only differences that held across repeated runs are listed.
 

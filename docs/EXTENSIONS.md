@@ -1,9 +1,9 @@
 # WebExtensions in Gust
 
-Status: foundation only. `src/ext/` holds the data model and decision logic for running
+Status: foundation only. `crates/gust-ext/src/` holds the data model and decision logic for running
 Chrome MV3 and Firefox MV2/MV3 extensions. **No extension can run in Gust today.** Nothing in
-`src/ext/` is called from the JS engine, the DOM, the renderer, the network stack or the
-AppKit shell, and `src/ext/mod.rs` carries `#![allow(dead_code)]` for exactly that reason.
+`crates/gust-ext/src/` is called from the JS engine, the DOM, the renderer, the network stack or the
+AppKit shell, and `crates/gust-ext/src/lib.rs` carries `#![allow(dead_code)]` for exactly that reason.
 This document says what exists, what each other layer must add, and what real extensions
 will and will not do once that is done.
 
@@ -23,7 +23,7 @@ Everything is pure Rust with no third-party crates, matching the rest of the pro
 | `api.rs` | The `chrome.*`/`browser.*` surface table with status per namespace and member, a generated compat report, manifest compatibility analysis, extension URL helpers, and the promise-vs-callback shim specification as testable Rust. | yes |
 | `zip.rs` | Dependency-free ZIP + inflate + CRC-32 + CRX2/CRX3 header reader with strict path-traversal protection. Unpacks `.crx`, `.xpi`, `.zip`. | yes |
 
-`cargo test --locked ext::` runs 205 tests. They are unit tests of logic against hand-built
+`cargo test --locked -p gust-ext` runs 205 tests. They are unit tests of logic against hand-built
 inputs and a few vectors generated with Python's `zlib`/`zipfile`. They do not exercise a real
 extension, a real page or a real browser window.
 
@@ -64,7 +64,7 @@ that each unlocks a runnable milestone.
 
 Enough for userscript-style extensions (restyle a site, add a button, read the DOM).
 
-**JS engine (`src/js/**`)**
+**JS engine (`crates/gust-js/src/**`)**
 
 1. **Multiple realms/globals per page.** An isolated world is a second global object (with its
    own `Object`, `Array`, etc.) that shares the same DOM but not the page's JS properties.
@@ -81,11 +81,11 @@ Enough for userscript-style extensions (restyle a site, add a button, read the D
    JSON-compatible arguments and return JSON-compatible values or a pending token. The shim in
    section 3.3 is written in JS and only needs `__gust_ext_call(method: string, args_json: string) -> token`
    plus a way for native code to resolve/reject a token later and to fire events (see Milestone B).
-5. **Structured clone for messages.** `Json` is what `src/ext` carries; the JS side must serialise
+5. **Structured clone for messages.** `Json` is what `crates/gust-ext` carries; the JS side must serialise
    to and from it (`JSON.stringify` semantics are acceptable; `undefined`, functions and cycles are
    dropped or rejected exactly as Chrome does for `runtime.sendMessage`).
 
-**DOM/page (`src/render/**`, `native/app.m`)**
+**DOM/page (`crates/gust-render/src/**`, `platform/macos/window/app.m`)**
 
 6. **Frame lifecycle events.** For every frame (top and subframes, including `about:blank`/`srcdoc`/`blob:`
    children) report: `document_start` (before any page script runs, document element may not
@@ -101,7 +101,7 @@ Enough for userscript-style extensions (restyle a site, add a button, read the D
    for each phase run `InjectionPlan::steps(run_at)` in order (CSS, then JS, per script, scripts in
    manifest order). Files come from the unpacked package via `InjectionPlan::files()`.
 
-**Network (`src/net.rs`, `native/net.m`)**
+**Network (`crates/gust-net/src/net.rs`, `platform/macos/net/net.m`)**
 
 10. **`chrome-extension://` loading.** Serve package files for URLs accepted by
     `api::resolve_extension_url()` (it rejects traversal, encoded dots, backslashes, empty
@@ -115,7 +115,7 @@ Enough for userscript-style extensions (restyle a site, add a button, read the D
     those hosts without CORS (`PermissionState::can_access_url`). Requires a per-request
     "initiator is extension X" flag in the fetch path.
 
-**UI (`native/app.m`)**
+**UI (`platform/macos/window/app.m`)**
 
 13. **Install flow.** Show `InstallPrompt` (warnings are already deduplicated and host-summarised);
     on accept call `PermissionState::new`, `extract_to_dir`, persist `PermissionState::to_json()`.

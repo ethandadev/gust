@@ -1,0 +1,21 @@
+[package]
+name = "gust"
+description = "Gust browser: command-line tools, AppKit window and sandboxed renderer process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Builds the test-only trust hooks into the native code (always present in debug builds).
+# The app-driving scripts in tools/ need them. Never ship a bundle built with this feature.
+test-hooks = ["gust-net/test-hooks"]
+
+[dependencies]
+gust-js = { path = "../gust-js" }
+gust-net = { path = "../gust-net" }
+gust-render = { path = "../gust-render" }
+
+[lints]
+workspace = true

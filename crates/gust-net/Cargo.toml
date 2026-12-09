@@ -1,0 +1,17 @@
+[package]
+name = "gust-net"
+description = "Gust's HTTPS loader, cache, cookies, WebSocket transport and downloads manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Compiles the test-only trust hooks (a loopback certificate authority that scripted runs can
+# add) into the native code. They are always present in debug and test builds and absent from
+# release builds unless this feature is on. See SECURITY.md.
+test-hooks = []
+
+[lints]
+workspace = true

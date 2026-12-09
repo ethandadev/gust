@@ -9,7 +9,7 @@ Against headless Chromium, on the same Mac and the same local fixture:
 | Median wall time, fresh process start to validated screenshot | Gust ≤ 0.75 × Chromium (at least 25% faster) |
 | Median peak resident memory, summed over the whole process tree | Gust ≤ 0.75 × Chromium (at least 25% smaller) |
 
-Run `python3 scripts/perf_gate.py` (after `cargo build --release --locked`).
+Run `python3 tools/bench/perf_gate.py` (after `cargo build --release --locked`).
 It alternates the two browsers to reduce drift, samples process-tree memory
 every 10 ms, and exits nonzero if either target is missed. Use
 `--fixture scripted` for the script-driven page.
@@ -31,7 +31,7 @@ Taken from the checklist's Part 5; none exist yet:
 
 1. Windowed browser: launch-to-first-paint and steady-state memory with 1, 10
    and 50 tabs (the renderer is a separate XPC process, so measure the tree).
-2. Click-to-paint and scroll frame times (`scripts/compare_interaction.py`).
+2. Click-to-paint and scroll frame times (`tools/bench/compare_interaction.py`).
 3. Real-site corpus (Tranco top sites) once compatibility allows, plus
    Speedometer and JetStream for the JavaScript engine.
 4. Tab discarding and background throttling to keep memory flat as tabs grow.

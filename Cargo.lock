@@ -5,3 +5,27 @@ version = 4
 [[package]]
 name = "gust"
 version = "0.1.0"
+dependencies = [
+ "gust-js",
+ "gust-net",
+ "gust-render",
+]
+
+[[package]]
+name = "gust-ext"
+version = "0.1.0"
+
+[[package]]
+name = "gust-js"
+version = "0.1.0"
+
+[[package]]
+name = "gust-net"
+version = "0.1.0"
+
+[[package]]
+name = "gust-render"
+version = "0.1.0"
+dependencies = [
+ "gust-js",
+]

@@ -1,0 +1,441 @@
+#[path = "hardening.rs"]
+mod hardening;
+
+use super::{
+    fetch, fetch_inner, fetch_script, fetch_script_with_fixture_root, fetch_stylesheet,
+    fetch_subresource, fetch_with_fixture_root, BrowserSession, NetError, Request, Response,
+};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+const BODY: &[u8] = b"gust fixture\x00\xff\r\n";
+
+struct FixtureProcess(Child);
+
+impl Drop for FixtureProcess {
+    fn drop(&mut self) {
+        // Closing the pipe asks the fixture to shut down and delete its certificates.
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+struct Fixture {
+    _process: FixtureProcess,
+    port: u16,
+    ca_pem: PathBuf,
+    ca_der: Vec<u8>,
+}
+
+impl Fixture {
+    fn start() -> Self {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/support/https_fixture.py");
+        let mut process = FixtureProcess(
+            Command::new("python3")
+                .arg(script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("start the HTTPS fixture with Python 3"),
+        );
+        let output = BufReader::new(process.0.stdout.take().expect("fixture stdout"));
+        let mut lines = output.lines();
+        let port = lines
+            .next()
+            .expect("fixture did not print its port")
+            .expect("read fixture port")
+            .parse()
+            .expect("parse fixture port");
+        let directory = PathBuf::from(
+            lines
+                .next()
+                .expect("fixture did not print its certificate directory")
+                .expect("read fixture certificate directory"),
+        );
+        let ca_der = std::fs::read(directory.join("ca.der")).expect("read fixture root");
+        Self {
+            _process: process,
+            port,
+            ca_pem: directory.join("ca.pem"),
+            ca_der,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("https://localhost:{}{path}", self.port)
+    }
+
+    fn fetch(&self, path: &str) -> Result<Response, NetError> {
+        fetch_with_fixture_root(&self.url(path), &self.ca_der)
+    }
+}
+
+fn expect_error(result: Result<Response, NetError>, detail: &str) {
+    match result {
+        Err(error) => assert!(
+            error.to_string().contains(detail),
+            "expected error including {detail:?}, got {error:?}"
+        ),
+        Ok(response) => panic!(
+            "expected error including {detail:?}, got HTTP {}",
+            response.status
+        ),
+    }
+}
+
+#[test]
+fn browser_posts_a_form_and_keeps_an_ephemeral_session() {
+    let fixture = Fixture::start();
+    let Some(browser) = BrowserSession::new(&fixture.ca_der) else {
+        return;
+    };
+    let start = fixture.url("/form-start");
+    let browser_fetch = |url: &str| {
+        fetch_inner(
+            url,
+            Request {
+                browser: Some(&browser),
+                ..Request::default()
+            },
+        )
+    };
+    assert_eq!(browser_fetch(&start).unwrap().status, 200);
+    let post = |url: &str| {
+        fetch_inner(
+            url,
+            Request {
+                document_url: &start,
+                browser: Some(&browser),
+                form_body: Some("email=test%40example.com&password=not-a-real-secret"),
+                ..Request::default()
+            },
+        )
+    };
+    let signed_in_url = fixture.url("/form-session");
+    let login = post(&fixture.url("/form-post")).unwrap();
+    assert_eq!(login.url, signed_in_url);
+    assert_eq!(login.body, b"Signed in");
+    assert_eq!(browser_fetch(&signed_in_url).unwrap().body, b"Signed in");
+
+    assert_eq!(fixture.fetch("/form-session").unwrap().status, 401);
+    let independent = BrowserSession::new(&fixture.ca_der).unwrap();
+    assert_eq!(
+        fetch_inner(
+            &signed_in_url,
+            Request {
+                browser: Some(&independent),
+                ..Request::default()
+            }
+        )
+        .unwrap()
+        .status,
+        401
+    );
+    expect_error(
+        post(&fixture.url("/form-cross-origin")),
+        "request body to another origin",
+    );
+}
+
+#[test]
+fn form_policy_is_independent_of_script_policy() {
+    let fixture = Fixture::start();
+    for (name, restricts_forms, restricts_scripts) in [
+        ("form-script-only", false, true),
+        ("form-action", true, false),
+        ("form-sandbox", true, true),
+        ("form-sandbox-opaque", true, true),
+        ("form-sandbox-allowed", false, true),
+        ("sandbox-scripts-allowed", true, false),
+        ("report-only", false, false),
+    ] {
+        let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
+        assert_eq!(response.restricts_scripts, restricts_scripts, "{name}");
+        assert_eq!(response.restricts_forms, restricts_forms, "{name}");
+    }
+}
+
+#[test]
+fn rejects_invalid_urls() {
+    for url in [
+        "",
+        "not-a-url",
+        "http://localhost",
+        "https://u:p@localhost/",
+    ] {
+        expect_error(fetch_inner(url, Request::default()), "absolute HTTPS URL");
+    }
+}
+
+#[test]
+fn fetches_verified_https_and_matches_curl() {
+    let fixture = Fixture::start();
+    let redirect = fixture.url("/redirect");
+    let result = fixture.fetch("/redirect").expect("fetch redirected body");
+    assert_eq!(result.url, fixture.url("/content"));
+    assert_eq!(result.status, 200);
+    assert_eq!(result.content_type, "application/octet-stream");
+    assert_eq!(result.body, BODY);
+    assert!(result.headers_elapsed.is_some());
+
+    let curl = Command::new("/usr/bin/curl")
+        .args([
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--location",
+            "--max-time",
+            "10",
+            "--noproxy",
+            "*",
+            "--cacert",
+        ])
+        .arg(&fixture.ca_pem)
+        .arg(redirect)
+        .output()
+        .expect("run /usr/bin/curl");
+    assert!(
+        curl.status.success(),
+        "curl failed: {}",
+        String::from_utf8_lossy(&curl.stderr)
+    );
+    assert_eq!(result.body, curl.stdout);
+
+    let missing = fixture.fetch("/missing").expect("fetch HTTP 404 response");
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.body, BODY);
+
+    assert!(fetch(&fixture.url("/content")).is_err());
+    expect_error(
+        fetch_with_fixture_root(
+            &format!("https://127.0.0.1:{}/content", fixture.port),
+            &fixture.ca_der,
+        ),
+        "certificate verification",
+    );
+    expect_error(fixture.fetch("/loop"), "too many redirects");
+    expect_error(fixture.fetch("/outside"), "loopback host");
+    expect_error(fixture.fetch("/downgrade"), "redirect does not point");
+    expect_error(fixture.fetch("/oversized"), "32 MiB");
+    assert!(fixture.fetch("/truncated").is_err());
+}
+
+#[test]
+fn scripts_require_valid_same_origin_https_before_connecting() {
+    let document = "https://localhost:9977/assets/document.html";
+    for src in [
+        "",
+        "http://localhost:9977/script.js",
+        "https://user@localhost:9977/script.js",
+        "https://127.0.0.1:9977/script.js",
+        "https://localhost:9988/script.js",
+        "https://localhost/script.js",
+        "javascript:print(0)",
+        "//127.0.0.1:9977/script.js",
+    ] {
+        let error = fetch_script(document, src)
+            .expect_err("off-origin or invalid script URL")
+            .to_string();
+        assert!(error.contains("script URL must share"), "{src}: {error}");
+    }
+
+    for document in ["", "http://localhost/", "https://user@localhost/"] {
+        let error = fetch_script(document, "/script.js")
+            .expect_err("invalid document URL")
+            .to_string();
+        assert!(error.contains("HTTPS document URL"), "{document}: {error}");
+    }
+}
+
+#[test]
+fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size() {
+    let fixture = Fixture::start();
+    let document = fixture.url("/assets/document.html");
+    let script = |src: &str| fetch_script_with_fixture_root(&document, src, &fixture.ca_der);
+    let expected = "print('Crossing 港');\n";
+    for src in [
+        "main.js",
+        "  main.js  ",
+        "/script-redirect",
+        "/assets/small-compressed.js",
+        "/assets/quoted-mime.js",
+        &format!("//LOCALHOST:{}/assets/main.js", fixture.port),
+    ] {
+        assert_eq!(
+            script(src).unwrap_or_else(|error| panic!("{src}: {error}")),
+            expected
+        );
+    }
+    assert_eq!(script("max-compressed.js").unwrap().len(), 256 * 1024);
+
+    for (src, detail) in [
+        ("/script-other-port", "script redirect must stay"),
+        ("/outside", "script redirect must stay"),
+        ("/downgrade", "redirect does not point"),
+        ("missing.js", "script returned HTTP 404"),
+        ("plain.js", "JavaScript Content-Type"),
+        ("no-mime.js", "JavaScript Content-Type"),
+        ("combined-mime.js", "JavaScript Content-Type"),
+        ("bad-utf8.js", "valid UTF-8"),
+        ("oversized.js", "256 KiB"),
+        ("large-compressed.js", "256 KiB"),
+    ] {
+        let error = script(src)
+            .expect_err("script must be rejected")
+            .to_string();
+        assert!(
+            error.contains(detail),
+            "{src}: expected {detail:?}, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn stylesheets_follow_same_origin_redirects_and_require_success_mime_utf8_and_size() {
+    let fixture = Fixture::start();
+    let document = fixture.url("/assets/document.html");
+    let stylesheet = |href| {
+        fetch_subresource(
+            href,
+            Request {
+                document_url: &document,
+                fixture_root: &fixture.ca_der,
+                loads_stylesheet: true,
+                ..Request::default()
+            },
+        )
+    };
+    let expected = "body::before { content: '港'; }\n";
+    for href in [
+        "main.css",
+        "  main.css  ",
+        "/stylesheet-redirect",
+        "small-compressed.css",
+        "quoted-mime.css",
+    ] {
+        assert_eq!(stylesheet(href).unwrap(), expected, "{href}");
+    }
+    assert_eq!(stylesheet("max-compressed.css").unwrap().len(), 256 * 1024);
+
+    for (href, detail) in [
+        ("main.js", "text/css Content-Type"),
+        ("plain.css", "text/css Content-Type"),
+        ("no-mime.css", "text/css Content-Type"),
+        ("combined-mime.css", "text/css Content-Type"),
+        ("missing.css", "stylesheet returned HTTP 404"),
+        ("bad-utf8.css", "valid UTF-8"),
+        ("oversized.css", "256 KiB"),
+        ("large-compressed.css", "256 KiB"),
+        ("/stylesheet-other-port", "stylesheet redirect must stay"),
+        ("/outside", "stylesheet redirect must stay"),
+        ("/downgrade", "redirect does not point"),
+        ("http://localhost/main.css", "stylesheet URL must share"),
+        (
+            "https://user@localhost/main.css",
+            "stylesheet URL must share",
+        ),
+        ("//127.0.0.1/main.css", "stylesheet URL must share"),
+    ] {
+        let error = stylesheet(href)
+            .expect_err("stylesheet must be rejected")
+            .to_string();
+        assert!(
+            error.contains(detail),
+            "{href}: expected {detail:?}, got {error:?}"
+        );
+    }
+    assert!(fetch_stylesheet("", "main.css")
+        .unwrap_err()
+        .to_string()
+        .contains("HTTPS document URL"));
+}
+
+#[test]
+fn linked_stylesheets_respect_each_enforcing_document_policy() {
+    let fixture = Fixture::start();
+    for (name, restricts_scripts, restricts_styles) in [
+        ("none", false, false),
+        ("report-only", false, false),
+        ("self", true, false),
+        ("elem", false, false),
+        ("elem-deny", true, true),
+        ("default", true, false),
+        ("default-deny", true, true),
+        ("ungoverned", true, false),
+        ("wildcard", false, true),
+        ("empty", true, true),
+        ("first", false, false),
+        ("first-deny", false, true),
+        ("multiple", true, false),
+        ("multiple-deny", true, true),
+        ("repeated-deny", false, true),
+        ("sandbox", true, false),
+        ("sandbox-deny", true, true),
+        ("malformed", true, true),
+        ("malformed-separator", true, true),
+        ("malformed-source", false, true),
+    ] {
+        let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
+        assert_eq!(response.restricts_scripts, restricts_scripts, "{name}");
+        assert_eq!(response.restricts_styles, restricts_styles, "{name}");
+    }
+}
+
+#[test]
+fn script_socket_and_media_policy_apply_independently() {
+    let fixture = Fixture::start();
+    for (name, restricts_scripts, restricts_sockets, restricts_media) in [
+        ("none", false, false, false),
+        ("report-only", false, false, false),
+        ("frame-only", false, false, true),
+        ("connect-only", false, false, true),
+        ("connect-deny", false, true, true),
+        ("connect-override", true, false, true),
+        ("connect-empty", true, true, true),
+        ("connect-wildcard", false, true, true),
+        ("connect-host", false, true, true),
+        ("connect-first", false, false, true),
+        ("connect-multiple", true, false, true),
+        ("connect-repeated-deny", true, true, true),
+        ("connect-malformed-source", false, true, true),
+        ("default", true, false, true),
+        ("default-deny", true, true, true),
+        ("malformed-separator", true, true, true),
+        ("media-only", false, false, true),
+        ("script-attr", false, false, true),
+        ("trusted-types", true, false, true),
+        ("script-elem", true, false, true),
+        ("sandbox-scripts-allowed", false, false, true),
+        ("sandbox-deny", true, true, true),
+    ] {
+        let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
+        assert_eq!(response.restricts_scripts, restricts_scripts, "{name}");
+        assert_eq!(response.restricts_sockets, restricts_sockets, "{name}");
+        assert_eq!(response.restricts_media, restricts_media, "{name}");
+    }
+}
+
+/// Live-network measurement of connection reuse and the in-memory cache.
+/// Run with `cargo test --release live_script_cache -- --ignored --nocapture`.
+#[test]
+#[ignore = "uses the public network"]
+fn live_script_cache() {
+    use std::time::Instant;
+    let document = "https://www.python.org/";
+    let src = "/static/js/libs/modernizr.js";
+    let mut times = Vec::new();
+    let mut first = None;
+    for _ in 0..4 {
+        let started = Instant::now();
+        let script = fetch_script(document, src).expect("fetch script");
+        times.push(started.elapsed());
+        match &first {
+            None => first = Some(script),
+            Some(first) => assert_eq!(first, &script),
+        }
+    }
+    eprintln!("live_script_cache fetch times: {times:?}");
+}

@@ -1,5 +1,18 @@
+# Build output, including the packaged app and every tool's working files
 /target/
+
+# Python
 __pycache__/
+*.pyc
+
+# JavaScript tooling (React compatibility fixture)
 node_modules/
+
+# Editors and the OS
 .DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Claude Code sessions and worktrees
 .claude/

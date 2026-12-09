@@ -5,16 +5,16 @@ the other three need the network or a lot of CPU and are run on demand.
 
 | Layer | Command | Answers | Network | In CI by default |
 | --- | --- | --- | --- | --- |
-| Unit and integration | `cargo test --locked` | Does the code do what its authors expected? | local fixture only | yes |
-| Style and lints | `cargo fmt --check`, `cargo clippy -- -D warnings` | Is it formatted and lint-clean? | no | yes |
-| Compatibility corpus | `python3 scripts/compat_corpus.py` | Does Gust survive real documents from ~100 real sites? | yes | no |
-| WPT subset | `python3 scripts/wpt_runner.py` | How much of a slice of the Web Platform Tests passes? | first run only | no |
-| Fuzz smoke | `python3 scripts/fuzz_smoke.py` | Does malformed input crash, hang or balloon Gust? | no | no |
+| Unit and integration | `cargo test --workspace --locked` | Does the code do what its authors expected? | local fixture only | yes |
+| Style and lints | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | Is it formatted and lint-clean? | no | yes |
+| Compatibility corpus | `python3 tools/compat/compat_corpus.py` | Does Gust survive real documents from ~100 real sites? | yes | no |
+| WPT subset | `python3 tools/test/wpt_runner.py` | How much of a slice of the Web Platform Tests passes? | first run only | no |
+| Fuzz smoke | `python3 tools/test/fuzz_smoke.py` | Does malformed input crash, hang or balloon Gust? | no | no |
 
-Older tools that remain: `scripts/test262.py` (bounded Test262 profile for the
-JavaScript engine), `scripts/benchmark.py`, `scripts/compare_chromium.py`,
-`scripts/compare_interaction.py` (performance, see the README) and
-`scripts/react_compat.py` (a real React bundle).
+Older tools that remain: `tools/test/test262.py` (bounded Test262 profile for the
+JavaScript engine), `tools/bench/benchmark.py`, `tools/bench/compare_chromium.py`,
+`tools/bench/compare_interaction.py` (performance, see the README) and
+`tools/test/react_compat.py` (a real React bundle).
 
 All of the new scripts need only Python 3 and a release build:
 
@@ -25,15 +25,15 @@ cargo build --release --locked
 Every script writes its working files under `target/` (never committed) and
 takes `--gust PATH`/`--binary PATH` to test another build. Shared process
 handling (hard timeouts, signal and crash classification, peak RSS, a
-resident-memory ceiling) lives in `scripts/gust_proc.py`.
+resident-memory ceiling) lives in `tools/lib/gust_proc.py`.
 
 ## 1. Real-world compatibility corpus
 
 ```sh
-python3 scripts/compat_corpus.py                 # all of docs/compat-sites.txt
-python3 scripts/compat_corpus.py --chrome        # also compare with Chrome screenshots
-python3 scripts/compat_corpus.py --limit 10      # quick check
-python3 scripts/compat_corpus.py --report-only   # rebuild reports from saved results, no network
+python3 tools/compat/compat_corpus.py                 # all of docs/compat-sites.txt
+python3 tools/compat/compat_corpus.py --chrome        # also compare with Chrome screenshots
+python3 tools/compat/compat_corpus.py --limit 10      # quick check
+python3 tools/compat/compat_corpus.py --report-only   # rebuild reports from saved results, no network
 ```
 
 Outputs: `target/compat/report.json` (full per-site detail), the generated
@@ -110,11 +110,11 @@ Keep it public, logged-out, and one URL per site.
 ## 2. Web Platform Tests subset
 
 ```sh
-python3 scripts/wpt_runner.py                                   # clones WPT on first run (~65 MB), runs everything
-python3 scripts/wpt_runner.py --suite selectors --suite url     # some suites
-python3 scripts/wpt_runner.py --report docs/WPT-REPORT.md       # write a Markdown summary
-python3 scripts/wpt_runner.py --check-baseline                  # exit 1 if any directory regressed
-python3 scripts/wpt_runner.py --update-baseline                 # record the current numbers
+python3 tools/test/wpt_runner.py                                   # clones WPT on first run (~65 MB), runs everything
+python3 tools/test/wpt_runner.py --suite selectors --suite url     # some suites
+python3 tools/test/wpt_runner.py --report docs/WPT-REPORT.md       # write a Markdown summary
+python3 tools/test/wpt_runner.py --check-baseline                  # exit 1 if any directory regressed
+python3 tools/test/wpt_runner.py --update-baseline                 # record the current numbers
 ```
 
 WPT is cloned shallowly, sparsely and without blobs into `target/wpt` at a
@@ -199,10 +199,10 @@ page scripts share one global scope); add a data-driven adapter like
 ## 3. Fuzz smoke test
 
 ```sh
-python3 scripts/fuzz_smoke.py                       # 400 cases, seed 1
-python3 scripts/fuzz_smoke.py --seed 7 --cases 3000
-python3 scripts/fuzz_smoke.py --kind html --kind css --time-budget 120
-python3 scripts/fuzz_smoke.py --replay 1:638        # regenerate exactly one case
+python3 tools/test/fuzz_smoke.py                       # 400 cases, seed 1
+python3 tools/test/fuzz_smoke.py --seed 7 --cases 3000
+python3 tools/test/fuzz_smoke.py --kind html --kind css --time-budget 120
+python3 tools/test/fuzz_smoke.py --replay 1:638        # regenerate exactly one case
 ```
 
 No `cargo-fuzz`, no nightly toolchain: Python generates inputs and drives the
@@ -245,7 +245,7 @@ History: the first seed-1 run took about 150 s and found 21 timing findings
 (`slow` or `hang`, 11 s to over 30 s on 300 KB to 2 MB generated documents). All of
 them were one quadratic: Core Text's `CTTypesetterSuggestLineBreak` costs time
 proportional to the length of the string it is given, so breaking a long
-paragraph line by line was O(n^2). `native/text.m` now breaks paragraphs longer
+paragraph line by line was O(n^2). `platform/macos/graphics/text.m` now breaks paragraphs longer
 than 4096 UTF-16 units through a sliding window a few lines long, and:
 
 | Case | Before | After |
@@ -271,15 +271,17 @@ and did not reproduce on the old build either.
 Graphics, Metal and Foundation) for every pull request and push to `main`:
 
 1. `cargo fmt --all -- --check`
-2. `cargo clippy --locked --all-targets -- -D warnings`
+2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
 3. `cargo build --release --locked`
-4. `cargo test --locked` (includes the local HTTPS fixture, which needs
-   `python3` and the system `openssl`, both on the runner)
-5. A tooling smoke check: every script compiles and shows `--help`.
-6. The release binary is uploaded as an artifact.
+4. `cargo test --workspace --locked` (every crate; includes the local HTTPS
+   fixture, which needs `python3` and the system `openssl`, both on the runner)
+5. A tooling check: every Python tool compiles and shows `--help`, and
+   `tools/package/package.sh` is valid shell.
+6. A check that the release binary contains none of the test-only trust hooks.
+7. The release binary is uploaded as an artifact.
 
-All six steps pass on the current tree. The network corpus, the WPT subset and
-the fuzz run are in a separate `extended` job that only runs when started by
+The network corpus, the WPT subset, the renderer-isolation check on the packaged
+app and the fuzz run are in a separate `extended` job that only runs when started by
 hand (Actions tab, "Run workflow", tick *extended*): it uses the live internet
 and its results move with the world, so it must not gate merges. To run it on a
 schedule add a `schedule:` trigger to the workflow and relax its `if:` accordingly.
@@ -288,23 +290,30 @@ The same checks locally:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked
-cargo test --locked
+cargo test --workspace --locked
 ```
+
+`cargo test --workspace` runs the unit tests of all five crates plus the integration test in
+`crates/gust/tests`. Run one crate with `cargo test -p gust-render`. A release-mode test run
+needs the test hooks: `cargo test --release -p gust-net --features test-hooks` (see `SECURITY.md`).
+The app-driving scripts (`tools/test/verify_downloads_app.py`, `tools/bench/perf_scroll.py`,
+`tools/bench/perf_modules.py`) need the app from `tools/package/package.sh --test-hooks`.
 
 ## Files
 
 | Path | Purpose |
 | --- | --- |
-| `scripts/compat_corpus.py` | Real-world site smoke test, JSON and Markdown reports |
+| `tools/compat/compat_corpus.py` | Real-world site smoke test, JSON and Markdown reports |
 | `docs/compat-sites.txt` | The site list |
 | `docs/COMPAT-REPORT.md` | Generated report (dated) |
-| `scripts/wpt_runner.py` | WPT subset runner |
+| `tools/test/wpt_runner.py` | WPT subset runner |
 | `tests/data/wpt/testharness-shim.js` | Synchronous testharness subset for Gust's engine |
 | `tests/data/wpt-baseline.json` | WPT regression baseline |
 | `docs/WPT-REPORT.md` | Generated WPT summary |
-| `scripts/fuzz_smoke.py` | Seeded fuzz smoke test |
+| `tools/test/fuzz_smoke.py` | Seeded fuzz smoke test |
 | `tests/data/fuzz-known.json` | Known fuzz findings |
-| `scripts/gust_proc.py` | Shared bounded-process helper |
+| `tools/lib/gust_proc.py` | Shared bounded-process helper |
+| `tools/package/package.sh` | Builds and signs `Gust.app` (`--test-hooks` for the scripted-test app) |
 | `.github/workflows/ci.yml` | CI workflow |
