@@ -120,9 +120,79 @@ but the Gust peak is five times its steady state, which is the largest memory
 item left (next section). Not measured: 10 and 50 tabs, which need synthetic
 keyboard events and Accessibility permission.
 
+## Applied: rendering speed and memory pass
+
+All numbers are release builds on this machine, baseline = the app built from
+the commit before this pass. Pixel output was checked for every change: 104
+screenshots (the fixtures plus ten real pages, four viewports) are byte
+identical before and after, and `scripts/compare_layout.py` reports the same
+2.87% mean mismatch against Chrome.
+
+| area | before | after |
+|---|---|---|
+| Windowed app, CPU presentation, full-window frame, peak footprint (`perf_scroll.py`) | 291 MiB | 97 MiB |
+| Windowed app, example.com, peak footprint (`perf_window.py`) | 420 MiB | 72.7 MiB |
+| Key press to drawn frame, median of 40 scrolls | 12.9 to 18.9 ms | 8.3 to 9.7 ms |
+| Warm scroll renderer round trip (raster only, no layout or style) | 1.6 to 6.4 ms | 1.6 ms |
+| One 256,000-word paragraph, layout | 96 s | 0.175 s |
+| 32,000-word paragraph, layout | 1.8 s | 31 ms |
+| 5,000 class rules and 20,000 elements, whole page | 750 ms | 163 ms |
+| `li:nth-child` rules over 20,000 siblings | 783 ms | 150 ms |
+| 40,000 rules on 100 nodes, style stage | 709 ms | 30 ms |
+| 6,000 paragraph article, headless peak footprint | 150 MiB | 77.5 MiB |
+| 6,000 paragraph article in the app, peak footprint | 233 MiB | 159 MiB |
+| Fuzz known-slow list (`tests/data/fuzz-known.json`) | 21 cases | 0; seeds 1 to 3 report no findings |
+
+What changed:
+
+- **Presentation (native/app.m).** The frame is wrapped in a `CGImage` without
+  copying and assigned to `layer.contents` (finding A). `drawRect:` stays as
+  the fallback. Metal is now opt-in with `GUST_RENDERER=metal`, because in this
+  environment it never reports a presented frame (finding B) and the CPU path
+  is now cheaper than the Metal staging buffer plus swapchain. The Metal
+  presenter also tears itself down after its first never-presented frame while
+  the window is visible. The fixed 8 ms wait before a scroll render became a
+  run-loop hop.
+- **Line breaking (native/text.m).** `CTTypesetterSuggestLineBreak` calls the
+  ICU break iterator's `preceding`, whose cost grows with the string, so a long
+  paragraph was quadratic. Paragraphs over 4,096 UTF-16 units are broken
+  through a sliding window with an adaptive chunk size; offsets stay
+  paragraph-absolute.
+- **Line memory (native/text.m, src/render.rs).** A `CTLine` keeps its shaped
+  glyph arrays (about 4 KB for an 80-character line). After layout has taken
+  the offsets it needs, lines are compacted to their attributed text and are
+  shaped again on draw, with a 192-entry shared ring of recently drawn lines.
+  Right-to-left and astral-plane lines are never compacted.
+- **Inline decorations (src/render.rs).** Decoration ranges were rescanned for
+  every line of a paragraph; they are now entered and left once per paragraph.
+- **Style (src/render/css.rs, selectors.rs).** Rules are bucketed by the id,
+  class or tag their rightmost compound needs; sibling-position pseudo-classes
+  and `+`/`~` use positions computed once per style pass for parents with more
+  than 24 children; `parse_sheet` no longer searches the whole remaining sheet
+  for a semicolon per rule.
+- **Panics found by the fuzzer.** Two in inline decoration and one in a
+  multibyte `calc()` atom, all reproducible on the baseline.
+
+Scroll path, measured rather than changed. `paint_at` already keeps the layout
+and the display list keyed by viewport, so a scroll does no parse, style or
+layout (`layout_ms` is 0.0 in `perf_scroll.py`) and re-rasters only. A warm
+repaint of a 3,000 paragraph page (161,000 px tall) at 1840x1104 costs 0.52 ms
+(`cargo test --release scroll_repaint_cost -- --ignored --nocapture`), about 0.7
+to 1.0 ms in the app on the 600 and 6,000 paragraph articles. The rest of the
+1.6 ms round trip is XPC transport. A band-only render or frame shifting would
+save part of 0.5 ms and needs a protocol change, so it was not done. Frames are
+copied once: the renderer hands its allocation to `NSData` without copying and
+the app wraps it in a `CGImage` without copying. Reusing the renderer's pixel
+buffer is not possible without shared memory, because XPC copies the data.
+
+Not verified: Metal presentation on a real display (no GPU presentation in
+this session, so `presentedTime` is always 0), 10 and 50 tab memory, and the
+real-site corpus beyond the ten pages above. Two known fuzz cases (1:2414 and
+1:2449) did not reproduce even on the baseline.
+
 ## For the other owners (not edited here)
 
-### A. native/app.m: 245 MiB footprint spike on every full-window frame (high value)
+### A. native/app.m: 245 MiB footprint spike on every full-window frame (fixed, see above)
 
 **Where:** `presentOnCPU:` stores `imageFromPixels(...)` in `GustCanvas.image`
 and `GustCanvas.drawRect:` calls `-[NSImage drawInRect:fromRect:operation:
@@ -153,7 +223,7 @@ drawing it through Core Graphics tile by tile. Expected: peak footprint 412 ->
 about 100 MiB in windowed mode and a faster first paint. This must be
 re-verified in the real app after the change with `scripts/perf_window.py`.
 
-### B. Metal presenter never reports a presented frame in this environment
+### B. Metal presenter never reports a presented frame in this environment (now opt-in)
 
 `GUST_METAL drawable was not presented` appears on every launch, and the app
 falls back to the CPU path in A. I reproduced it outside the app by compiling

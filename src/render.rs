@@ -1560,7 +1560,8 @@ impl<'a> Layout<'a> {
             }
             let line_start = start;
             start = metrics.next;
-            while next_entering < entering.len() && ranges[entering[next_entering]].0 < metrics.next {
+            while next_entering < entering.len() && ranges[entering[next_entering]].0 < metrics.next
+            {
                 active.push(entering[next_entering]);
                 next_entering += 1;
             }
@@ -2323,10 +2324,14 @@ mod tests {
     #[test]
     #[ignore]
     fn scroll_repaint_cost() {
-        let text = "Gust draws this paragraph with Core Text so the page scrolls through many windows. ";
+        let text =
+            "Gust draws this paragraph with Core Text so the page scrolls through many windows. ";
         let mut body = String::from("<body style='margin:8px;font:16px Helvetica'>");
         for i in 0..3000 {
-            body.push_str(&format!("<p>{i}. {}<a href='#x'>link</a></p>", text.repeat(2)));
+            body.push_str(&format!(
+                "<p>{i}. {}<a href='#x'>link</a></p>",
+                text.repeat(2)
+            ));
         }
         let document = RenderDocument::new(body.as_bytes(), false).unwrap();
         let first = document.paint_at(1840, 1104, 2.0, 0.0).unwrap();
