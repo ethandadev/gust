@@ -2520,3 +2520,147 @@ mod inline_decoration_tests {
         assert!(bottom - top > 24, "{top} {bottom}");
     }
 }
+
+#[cfg(test)]
+mod form_style_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+
+    fn frame(body: &str, dark: bool) -> Frame {
+        let html = format!("<body style='margin:0;font:13px Helvetica'>{body}");
+        let mut document = RenderDocument::new(html.as_bytes(), false).unwrap();
+        document.set_dark(dark);
+        document.paint(240, 120, 1.0).unwrap()
+    }
+
+    fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
+        frame.pixels[(y * 240 + x) * 4..][..4].try_into().unwrap()
+    }
+
+    fn differs(frame: &Frame, x0: usize, y0: usize, x1: usize, y1: usize, from: [u8; 4]) -> usize {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(frame, x, y) != from)
+            .count()
+    }
+
+    #[test]
+    fn text_fields_use_the_custom_rounded_style_not_native_controls() {
+        let f = frame("<input value='Ada'>", false);
+        // A 22px tall box with a one pixel border in a neutral grey.
+        let edge = pixel(&f, 60, 0);
+        assert!((100..200).contains(&edge[0]) && edge[2] < 200, "{edge:?}");
+        assert_ne!(edge, WHITE);
+        assert_eq!(pixel(&f, 60, 21)[3], 255);
+        assert_eq!(pixel(&f, 60, 23), WHITE);
+        // Rounded corners leave the corner pixel lighter than the straight edge.
+        assert!(pixel(&f, 0, 0)[0] > edge[0]);
+        // The value is painted inside.
+        assert!(differs(&f, 7, 4, 30, 18, WHITE) > 10);
+    }
+
+    #[test]
+    fn author_css_wins_over_the_default_control_style() {
+        let f = frame(
+            "<input style='background:red;border:2px solid blue;border-radius:0;width:60px;height:20px'>",
+            false,
+        );
+        assert_eq!(pixel(&f, 30, 10), RED);
+        assert_eq!(pixel(&f, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&f, 1, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel(&f, 62, 10), WHITE);
+    }
+
+    #[test]
+    fn placeholders_are_lighter_than_values_and_disabled_fields_are_dimmed() {
+        let value = frame("<input value='abc'>", false);
+        let placeholder = frame("<input placeholder='abc'>", false);
+        let darkest = |f: &Frame| {
+            (4..18)
+                .flat_map(|y| (6..40).map(move |x| (x, y)))
+                .map(|(x, y)| pixel(f, x, y)[0])
+                .min()
+                .unwrap()
+        };
+        assert!(darkest(&placeholder) > darkest(&value) + 40);
+        let disabled = frame("<input value='abc' disabled>", false);
+        assert_ne!(pixel(&disabled, 80, 10), WHITE);
+    }
+
+    #[test]
+    fn checked_checkboxes_and_radios_paint_the_accent_and_a_white_mark() {
+        let checkbox = frame("<input type=checkbox checked>", false);
+        let blue = pixel(&checkbox, 5, 8);
+        assert!(blue[0] > blue[2], "{blue:?}");
+        let radio = frame("<input type=radio checked>", false);
+        assert_eq!(pixel(&radio, 11, 10), WHITE);
+        assert!(pixel(&radio, 6, 5)[0] > pixel(&radio, 6, 5)[2]);
+        let unchecked = frame("<input type=checkbox>", false);
+        assert_eq!(pixel(&unchecked, 12, 10), WHITE);
+    }
+
+    #[test]
+    fn autofocus_draws_a_focus_ring_and_a_caret() {
+        let plain = frame("<div style='height:3px'></div><input value='x'>", false);
+        let focused = frame(
+            "<div style='height:3px'></div><input value='x' autofocus>",
+            false,
+        );
+        // The ring sits outside the border box, in the accent colour.
+        let ring = pixel(&focused, 60, 2);
+        assert!(ring[0] > ring[2], "{ring:?}");
+        assert_eq!(pixel(&plain, 60, 2), WHITE);
+        assert!(differs(&focused, 6, 6, 16, 20, WHITE) > differs(&plain, 6, 6, 16, 20, WHITE));
+    }
+
+    #[test]
+    fn controls_follow_the_colour_scheme() {
+        let light = frame("<input value='abc'>", false);
+        let dark = frame("<input value='abc'>", true);
+        assert_eq!(pixel(&light, 100, 10), WHITE);
+        let dark_field = pixel(&dark, 100, 10);
+        assert!(dark_field[0] < 80, "{dark_field:?}");
+        // Dark mode text is light.
+        let lightest = (4..18)
+            .flat_map(|y| (6..30).map(move |x| (x, y)))
+            .map(|(x, y)| pixel(&dark, x, y)[0])
+            .max()
+            .unwrap();
+        assert!(lightest > 150);
+    }
+
+    #[test]
+    fn selects_show_the_chosen_option_and_buttons_fit_their_labels() {
+        let select = frame(
+            "<select><option>Short</option><option selected>Much longer label</option></select>",
+            false,
+        );
+        // Label text on the left and the chevron on the right.
+        assert!(differs(&select, 6, 4, 100, 18, WHITE) > 30);
+        let right_edge = (0..240)
+            .rev()
+            .find(|&x| differs(&select, x, 0, x + 1, 22, WHITE) > 0)
+            .unwrap();
+        assert!(right_edge > 110, "{right_edge}");
+        let button = frame("<button>Go</button>", false);
+        let width = (0..240)
+            .rev()
+            .find(|&x| differs(&button, x, 0, x + 1, 22, WHITE) > 0)
+            .unwrap();
+        assert!((30..60).contains(&width), "{width}");
+    }
+
+    #[test]
+    fn textareas_default_to_two_rows_and_show_their_placeholder() {
+        let f = frame("<textarea placeholder='Notes'></textarea>", false);
+        let bottom = (0..120)
+            .rev()
+            .find(|&y| differs(&f, 40, y, 41, y + 1, WHITE) > 0)
+            .unwrap();
+        assert!((30..50).contains(&bottom), "{bottom}");
+        assert!(differs(&f, 6, 4, 60, 20, WHITE) > 10);
+    }
+}

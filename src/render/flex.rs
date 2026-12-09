@@ -83,7 +83,12 @@ impl Layout<'_> {
                 .and_then(|size| size.parse::<u32>().ok());
             let intrinsic = match kind {
                 InputKind::Checkable => style.text.size,
-                InputKind::Submit => style.text.size * 5.0,
+                InputKind::Submit => {
+                    let label = self.nodes[index].attribute("value").unwrap_or("Submit");
+                    let mut inline = Inline::default();
+                    inline.append(label, style.text, None, None);
+                    measure_width(&inline).unwrap_or(style.text.size * 5.0)
+                }
                 _ => f64::from(columns.unwrap_or(20).clamp(1, 1000)) * style.text.size * 0.55,
             };
             return (
@@ -98,6 +103,33 @@ impl Layout<'_> {
                     ),
                 ),
             );
+        }
+        if self.nodes[index].name() == "textarea" {
+            let style = self.styles[index];
+            let rows = self.nodes[index]
+                .attribute("rows")
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(2)
+                .clamp(1, 200);
+            let line = style
+                .text
+                .line_height
+                .resolve(style.text.size)
+                .unwrap_or(style.text.size * 1.25);
+            return (width, Some(height.unwrap_or(f64::from(rows) * line)));
+        }
+        if self.nodes[index].name() == "select" {
+            let labels = self.select_labels(index);
+            let style = self.styles[index];
+            let widest = labels
+                .iter()
+                .filter_map(|label| {
+                    let mut inline = Inline::default();
+                    inline.append(label, style.text, None, None);
+                    measure_width(&inline).ok()
+                })
+                .fold(0.0_f64, f64::max);
+            return (Some(width.unwrap_or(widest.max(20.0))), height);
         }
         if matches!(self.nodes[index].name(), "canvas" | "video") {
             let node = &self.nodes[index];
@@ -217,6 +249,27 @@ impl Layout<'_> {
         let content_height = if let Some(kind) = input {
             let height = height.unwrap_or(style.text.size * 1.2);
             self.paint_input(index, kind, x, y, area.width, height)?;
+            height
+        } else if node.name() == "textarea"
+            && node.attribute("placeholder").is_some()
+            && node.children.iter().all(
+                |&c| matches!(&self.nodes[c].kind, Kind::Text(t) if t.chars().all(html::html_space)),
+            )
+        {
+            let line = style
+                .text
+                .line_height
+                .resolve(style.text.size)
+                .unwrap_or(style.text.size * 1.25);
+            let height = height.unwrap_or(line * 2.0);
+            let mut text_style = style.text;
+            text_style.color = style.placeholder.unwrap_or(0x757580ff);
+            let placeholder = node.attribute("placeholder").unwrap_or_default().to_owned();
+            self.paint_wrapped(&placeholder, text_style, x, y, area.width, line, height)?;
+            height
+        } else if node.name() == "select" {
+            let height = height.unwrap_or(style.text.size * 1.2);
+            self.paint_select(index, x, y, area.width, height, [top, right, bottom, left])?;
             height
         } else if self.nodes[index].name() == "canvas" {
             let height = height.unwrap_or(150.0);
@@ -414,19 +467,18 @@ impl Layout<'_> {
         let node = &self.nodes[index];
         let value = self.document.input_value(index).unwrap_or_default();
         let mut style = self.styles[index].text;
-        let text: String = if kind == InputKind::Checkable {
+        if kind == InputKind::Checkable {
             if node.attribute("checked").is_some() {
-                "✓"
-            } else {
-                ""
+                self.paint_check_mark(index, x, y, width, height)?;
             }
-            .into()
-        } else if kind == InputKind::Password && !value.is_empty() {
+            return Ok(());
+        }
+        let text: String = if kind == InputKind::Password && !value.is_empty() {
             value.chars().take(1024).map(|_| '•').collect()
         } else if kind == InputKind::Submit && node.attribute("value").is_none() {
             "Submit".into()
         } else if value.is_empty() {
-            style.color = 0x666666ff;
+            style.color = self.styles[index].placeholder.unwrap_or(0x757580ff);
             node.attribute("placeholder")
                 .unwrap_or_default()
                 .chars()
@@ -435,7 +487,13 @@ impl Layout<'_> {
         } else {
             value.chars().take(1024).collect()
         };
+        let focused = node.attribute("autofocus").is_some()
+            && node.attribute("disabled").is_none()
+            && matches!(kind, InputKind::Text | InputKind::Password);
         if text.is_empty() {
+            if focused {
+                self.paint_caret(x, y, height, style.size, self.styles[index].text.color, 0.0);
+            }
             return Ok(());
         }
         let run = Run {
@@ -449,9 +507,232 @@ impl Layout<'_> {
         let text = Paragraph::new(&runs)?;
         let (line, metrics) = text.break_line(0, length, width)?;
         let baseline = y + (height + metrics.ascent - metrics.descent) / 2.0;
+        let shift = match style.align {
+            TextAlign::Start => 0.0,
+            TextAlign::Center => ((width - metrics.width) / 2.0).max(0.0),
+            TextAlign::End => (width - metrics.width).max(0.0),
+        };
+        let text_width = metrics.width;
+        self.paint.push(Paint::Line {
+            x: x + shift,
+            baseline,
+            line,
+            targets: Vec::new(),
+        });
+        if focused && !value.is_empty() {
+            let caret = self.styles[index].text.color;
+            self.paint_caret(
+                x + shift,
+                y,
+                height,
+                style.size,
+                caret,
+                text_width.min(width),
+            );
+        }
+        Ok(())
+    }
+
+    /// A one pixel text caret after `offset` pixels of text.
+    fn paint_caret(&mut self, x: f64, y: f64, height: f64, size: f64, color: u32, offset: f64) {
+        let caret = (size * 1.2).min(height);
+        self.paint.push(Paint::Fill {
+            x: x + offset,
+            y: y + (height - caret) / 2.0,
+            width: 1.0,
+            height: caret,
+            color,
+        });
+    }
+
+    /// The tick of a checked checkbox, or the dot of a checked radio button.
+    fn paint_check_mark(
+        &mut self,
+        index: usize,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        let node = &self.nodes[index];
+        let white = 0xffffffff;
+        if node
+            .attribute("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+        {
+            let mut dot = self.styles[index];
+            dot.background = Some(white);
+            for border in &mut dot.border {
+                border.style = super::css::BorderStyle::None;
+            }
+            dot.shadow = [None; 2];
+            dot.gradient = None;
+            dot.radius = [Length::Percent(50.0); 4];
+            let size = width.min(height) * 0.4;
+            let mut decor = Decor::new(
+                &dot,
+                x + (width - size) / 2.0,
+                y + (height - size) / 2.0,
+                size,
+                self.viewport,
+            );
+            decor.set_height(size);
+            self.paint.push(Paint::Box(decor));
+            return Ok(());
+        }
+        let mut style = self.styles[index].text;
+        style.color = white;
+        style.size = (height * 0.85).max(6.0);
+        style.flags |= 1;
+        let run = Run {
+            atom: None,
+            text: "✓".into(),
+            style,
+            link: None,
+            element: None,
+        };
+        let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+        let text = Paragraph::new(&runs)?;
+        let (line, metrics) = text.break_line(0, length, width.max(style.size))?;
+        self.paint.push(Paint::Line {
+            x: x + (width - metrics.width) / 2.0,
+            baseline: y + (height + metrics.ascent - metrics.descent) / 2.0,
+            line,
+            targets: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Visible labels of a `<select>`'s options.
+    pub(super) fn select_labels(&self, select: usize) -> Vec<String> {
+        html::preorder(self.nodes, select)
+            .filter(|&id| self.nodes[id].name() == "option")
+            .take(256)
+            .map(|id| self.option_label(id))
+            .collect()
+    }
+
+    fn option_label(&self, option: usize) -> String {
+        let node = &self.nodes[option];
+        if let Some(label) = node.attribute("label") {
+            return label.trim().chars().take(256).collect();
+        }
+        let mut text = String::new();
+        for id in html::preorder(self.nodes, option) {
+            if let Kind::Text(content) = &self.nodes[id].kind {
+                text.push_str(content);
+            }
+        }
+        text.split(html::html_space)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(256)
+            .collect()
+    }
+
+    /// The selected option's label with a chevron at the right edge.
+    fn paint_select(
+        &mut self,
+        index: usize,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        padding: [f64; 4],
+    ) -> Result<(), String> {
+        let options: Vec<usize> = html::preorder(self.nodes, index)
+            .filter(|&id| self.nodes[id].name() == "option")
+            .take(256)
+            .collect();
+        let chosen = options
+            .iter()
+            .copied()
+            .find(|&id| self.nodes[id].attribute("selected").is_some())
+            .or_else(|| options.first().copied());
+        let style = self.styles[index].text;
+        if let Some(option) = chosen {
+            let label = self.option_label(option);
+            if !label.is_empty() {
+                self.paint_label(&label, style, x, y, width.max(1.0), height)?;
+            }
+        }
+        // Chevron in the right padding.
+        let mut chevron = style;
+        chevron.size = (style.size * 0.8).max(8.0);
+        chevron.color = (style.color & !255) | 0x99;
+        let [_, right, _, _] = padding;
+        let slot = right.max(14.0);
+        self.paint_label(
+            "▾",
+            chevron,
+            x + width + (right - slot) / 2.0 + 2.0,
+            y,
+            slot,
+            height,
+        )
+    }
+
+    /// Wraps `text` into lines of `line_height` inside a `height` tall area.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wrapped(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        x: f64,
+        y: f64,
+        width: f64,
+        line_height: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        let run = Run {
+            atom: None,
+            text: text.chars().take(2048).collect(),
+            style,
+            link: None,
+            element: None,
+        };
+        let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+        let paragraph = Paragraph::new(&runs)?;
+        let mut start = 0;
+        let mut top = y;
+        while start < length && top < y + height && width > 0.0 {
+            let (line, metrics) = paragraph.break_line(start, length, width)?;
+            self.paint.push(Paint::Line {
+                x,
+                baseline: top + (line_height + metrics.ascent - metrics.descent) / 2.0,
+                line,
+                targets: Vec::new(),
+            });
+            start = metrics.next;
+            top += line_height;
+        }
+        Ok(())
+    }
+
+    fn paint_label(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        let run = Run {
+            atom: None,
+            text: text.to_owned(),
+            style,
+            link: None,
+            element: None,
+        };
+        let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+        let paragraph = Paragraph::new(&runs)?;
+        let (line, metrics) = paragraph.break_line(0, length, width)?;
         self.paint.push(Paint::Line {
             x,
-            baseline,
+            baseline: y + (height + metrics.ascent - metrics.descent) / 2.0,
             line,
             targets: Vec::new(),
         });
