@@ -62,6 +62,7 @@ def sample(app, url, timeout):
     if paint is None:
         return None
     result["paint_ns"] = paint
+    result["launch_ns"] = result.get("launch_to_present_ns", result.get("launch_to_draw_ns", paint))
     return result
 
 
@@ -101,14 +102,15 @@ def main():
         print(url)
         for label, _ in apps:
             paints = [ms(item["paint_ns"]) for item in samples[label]]
+            launches = [ms(item["launch_ns"]) for item in samples[label]]
             if not paints:
                 print(f"  {label:10} no samples")
                 continue
             fetch = [ms(item.get("fetch_ns", 0)) for item in samples[label]]
             scripts = [ms(item.get("script_fetch_ns", 0)) for item in samples[label]]
             print(
-                f"  {label:10} n={len(paints):2} paint median {statistics.median(paints):7.1f} ms"
-                f"  min {min(paints):7.1f}  max {max(paints):7.1f}"
+                f"  {label:10} n={len(paints):2} nav->paint {statistics.median(paints):7.1f} ms"
+                f"  launch->paint {statistics.median(launches):7.1f} (min {min(launches):7.1f} max {max(launches):7.1f})"
                 f"  | fetch {statistics.median(fetch):6.1f}  scripts {statistics.median(scripts):6.1f}"
             )
     if args.output:
