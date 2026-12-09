@@ -1,3 +1,9 @@
+//! The `gust` binary: the command-line tools, the browser app and the renderer service.
+//!
+//! The same executable plays three roles depending on its name: `Gust` is the AppKit browser,
+//! `GustRenderer` is the sandboxed XPC renderer, and anything else is the command-line tool.
+//! `apple.rs` holds the Rust side of the Objective-C boundary (see `docs/ARCHITECTURE.md`).
+
 mod apple;
 
 use gust_js as js;

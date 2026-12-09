@@ -1,3 +1,10 @@
+//! Gust's renderer: HTML parsing, the CSS engine, layout, painting and page scripting.
+//!
+//! A [`RenderDocument`] owns one parsed page and its script realm (`gust-js`). The embedding
+//! process feeds it external resources and input events and asks it to paint pixels. Text and
+//! pixel work is done by the Core Text and Core Graphics code in `platform/macos/graphics`,
+//! which this crate's build script compiles.
+
 mod boxes;
 mod css;
 mod dom;
