@@ -309,6 +309,9 @@ pub struct Style {
     pub border_box: bool,
     pub clip: bool,
     pub flow_root: bool,
+    /// Inherited table properties: `border-collapse: collapse` and `border-spacing`.
+    pub border_collapse: bool,
+    pub border_spacing: (f64, f64),
     pub vertical_align: VerticalAlign,
     pub list_style: ListStyle,
     pub aspect: Option<f64>,
@@ -358,6 +361,8 @@ impl Default for Style {
             border_box: false,
             clip: false,
             flow_root: false,
+            border_collapse: false,
+            border_spacing: (0.0, 0.0),
             vertical_align: VerticalAlign::Baseline,
             list_style: ListStyle::Disc,
             aspect: None,
@@ -408,6 +413,8 @@ enum Value {
     ZIndex(Option<i32>),
     BoxSizing(bool),
     Clip(bool),
+    BorderCollapse(bool),
+    BorderSpacing(Length, Length),
     VerticalAlign(VerticalAlign),
     ListStyle(ListStyle),
     LetterSpacing(Length),
@@ -618,6 +625,8 @@ pub fn compute_all<'a>(
         let mut style = Style {
             text: parent.text,
             list_style: parent.list_style,
+            border_collapse: parent.border_collapse,
+            border_spacing: parent.border_spacing,
             ..Style::default()
         };
         if matches!(node.kind, Kind::Text(_)) {
@@ -767,9 +776,64 @@ pub fn compute_all<'a>(
         }
         extra = Some(copy);
     }
+    collapse_cell_borders(extra.as_deref().unwrap_or(nodes), &mut styles);
     Computed {
         styles,
         nodes: extra,
+    }
+}
+
+/// In a `border-collapse: collapse` table neighbouring cells share one border:
+/// only the first row and column draw their top and left edges.
+fn collapse_cell_borders(nodes: &[Node], styles: &mut [Style]) {
+    let mut changes = Vec::new();
+    for index in 0..nodes.len() {
+        if styles[index].display != Display::TableCell || !styles[index].border_collapse {
+            continue;
+        }
+        let Some(row) = nodes[index].parent else {
+            continue;
+        };
+        let is_cell = |id: usize| styles[id].display == Display::TableCell;
+        let has_previous_cell = nodes[row]
+            .children
+            .iter()
+            .take_while(|&&id| id != index)
+            .any(|&id| is_cell(id));
+        let in_first_row = |row: usize| -> bool {
+            let is_row = |id: usize| styles[id].display == Display::TableRow;
+            let Some(parent) = nodes[row].parent else {
+                return true;
+            };
+            if nodes[parent]
+                .children
+                .iter()
+                .take_while(|&&id| id != row)
+                .any(|&id| is_row(id))
+            {
+                return false;
+            }
+            if styles[parent].display == Display::TableRowGroup {
+                let Some(table) = nodes[parent].parent else {
+                    return true;
+                };
+                return !nodes[table]
+                    .children
+                    .iter()
+                    .take_while(|&&id| id != parent)
+                    .any(|&id| styles[id].display == Display::TableRowGroup);
+            }
+            true
+        };
+        changes.push((index, has_previous_cell, !in_first_row(row)));
+    }
+    for (index, left, top) in changes {
+        if left {
+            styles[index].border[3].style = BorderStyle::None;
+        }
+        if top {
+            styles[index].border[0].style = BorderStyle::None;
+        }
     }
 }
 
@@ -1332,6 +1396,20 @@ fn declaration(name: &str, v: &str, result: &mut Vec<Value>) {
             "content-box" => Some(Value::BoxSizing(false)),
             _ => None,
         },
+        "border-collapse" => match v {
+            "collapse" => Some(Value::BorderCollapse(true)),
+            "separate" => Some(Value::BorderCollapse(false)),
+            _ => None,
+        },
+        "border-spacing" => split_top(v)
+            .into_iter()
+            .map(|p| length(p, false))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|parts| match parts[..] {
+                [a] => Some(Value::BorderSpacing(a, a)),
+                [a, b] => Some(Value::BorderSpacing(a, b)),
+                _ => None,
+            }),
         "overflow" | "overflow-x" | "overflow-y" => {
             let first = v.split_ascii_whitespace().next().unwrap_or("");
             match first {
@@ -1897,6 +1975,18 @@ fn apply(value: Value, style: &mut Style, viewport: (f64, f64)) {
         Value::ZIndex(z) => style.z_index = z,
         Value::BoxSizing(border_box) => style.border_box = border_box,
         Value::Clip(clip) => style.clip = clip,
+        Value::BorderCollapse(collapse) => style.border_collapse = collapse,
+        Value::BorderSpacing(h, v) => {
+            let size = style.text.size;
+            style.border_spacing = (
+                h.resolve(size, size, viewport)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0),
+                v.resolve(size, size, viewport)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0),
+            );
+        }
         Value::VerticalAlign(align) => style.vertical_align = align,
         Value::ListStyle(list) => style.list_style = list,
         Value::LetterSpacing(length) => {

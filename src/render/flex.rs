@@ -9,8 +9,8 @@ use super::{html, svg, text_runs, video, Flow, Inline, Kind, Layout, Link, Paint
 
 #[derive(Clone, Copy)]
 pub(super) struct SizeLimits {
-    min: f64,
-    max: f64,
+    pub(super) min: f64,
+    pub(super) max: f64,
 }
 
 impl SizeLimits {
@@ -245,6 +245,8 @@ impl Layout<'_> {
                 self.link(x, x + area.width, y, height, link);
             }
             height
+        } else if matches!(style.display, Display::Table | Display::InlineTable) {
+            self.table(index, x, y, area.width, height, link)?
         } else if matches!(style.display, Display::Grid | Display::InlineGrid) {
             self.grid(index, x, y, area.width, height, link)?
         } else if matches!(style.display, Display::Flex | Display::InlineFlex) {
@@ -753,6 +755,12 @@ impl Layout<'_> {
     }
 
     pub(super) fn intrinsic_width(&self, index: usize) -> Result<f64, String> {
+        if matches!(
+            self.styles[index].display,
+            Display::Table | Display::InlineTable
+        ) {
+            return self.table_intrinsic_width(index);
+        }
         // Text contributes its measured width without wrapping. Separate block
         // descendants contribute separate lines; sibling inline runs share a line.
         let mut inline = Inline::default();
@@ -776,6 +784,20 @@ impl Layout<'_> {
             inline.append(text, style.text, None, None);
             return Ok(());
         }
+        if !style.width.is_percent() && index != 0 {
+            if let Some(width) = self.length(style.width, 0.0, style) {
+                // A box with a definite width contributes exactly that width.
+                let insets = self.insets(index, 0.0).total;
+                let pad = if style.border_box {
+                    0.0
+                } else {
+                    insets[1] + insets[3]
+                };
+                *widest = widest.max(measure_width(inline)?).max(width.max(0.0) + pad);
+                *inline = Inline::default();
+                return Ok(());
+            }
+        }
         let boundary =
             matches!(style.display, Display::Block | Display::Flex) || node.name() == "br";
         if boundary {
@@ -793,7 +815,7 @@ impl Layout<'_> {
     }
 }
 
-fn measure_width(inline: &Inline) -> Result<f64, String> {
+pub(super) fn measure_width(inline: &Inline) -> Result<f64, String> {
     if inline.runs.is_empty() {
         return Ok(0.0);
     }

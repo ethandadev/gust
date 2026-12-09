@@ -10,6 +10,7 @@ mod position;
 mod script;
 mod selectors;
 mod svg;
+mod table;
 mod values;
 mod video;
 
@@ -1025,7 +1026,7 @@ impl<'a> Layout<'a> {
         let mut preferred_width = preferred_width.map(|w| (w - extra_width).max(0.0));
         let preferred_height = preferred_height.map(|h| (h - extra_height).max(0.0));
         if preferred_width.is_none()
-            && (shrink || self.nodes[index].name() == "button")
+            && (shrink || self.nodes[index].name() == "button" || style.display == Display::Table)
             && self
                 .preferred_media_size(index, None, None, available)
                 .0
