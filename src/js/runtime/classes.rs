@@ -69,7 +69,6 @@ impl Evaluator<'_> {
                                 ObjectKind::Builtin(_)
                             ) =>
                         {
-                            parent_constructor = Some(*id);
                             None
                         }
                         _ => {

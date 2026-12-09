@@ -221,21 +221,12 @@ pub(super) fn opacity_pop(canvas: *mut c_void) {
     unsafe { gust_canvas_opacity_pop(canvas) };
 }
 
-/// Padding plus border widths on each side (top, right, bottom, left).
-pub(super) struct Insets {
-    /// Padding and border together: the distance from the border edge to the content.
-    pub total: [f64; 4],
-    pub border: [f64; 4],
-}
-
 impl Layout<'_> {
-    pub(super) fn insets(&self, index: usize, basis: f64) -> Insets {
+    /// Padding and border together on each side (top, right, bottom, left): the
+    /// distance from the border edge to the content.
+    pub(super) fn insets(&self, index: usize, basis: f64) -> [f64; 4] {
         let style = self.styles[index];
-        let total = self.insets_of(&style, basis);
-        Insets {
-            total,
-            border: style.border_widths(),
-        }
+        self.insets_of(&style, basis)
     }
 
     /// Padding plus border on each side for a style.

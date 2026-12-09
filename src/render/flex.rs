@@ -797,7 +797,7 @@ impl Layout<'_> {
                 self.defer_absolute(child, x, y, link);
                 continue;
             }
-            let padding = self.insets(child, width).total;
+            let padding = self.insets(child, width);
             let margin = child_style
                 .margin
                 .map(|value| self.length(value, width, child_style));
@@ -1068,7 +1068,7 @@ impl Layout<'_> {
         if !style.width.is_percent() && index != 0 {
             if let Some(width) = self.length(style.width, 0.0, style) {
                 // A box with a definite width contributes exactly that width.
-                let insets = self.insets(index, 0.0).total;
+                let insets = self.insets(index, 0.0);
                 let pad = if style.border_box {
                     0.0
                 } else {

@@ -1022,18 +1022,6 @@ impl<'a> Parser<'a> {
         !self.allow_in && (self.token_is_of(0) || self.peek() == Tag::In)
     }
 
-    fn declaration_head(&mut self) -> Result<(Declaration, Bindings), Error> {
-        let (mode, declarators) = self.declarators()?;
-        let mut bindings = Vec::new();
-        for declarator in declarators {
-            let Pattern::Name(name) = declarator.target else {
-                return Err(self.syntax("destructuring is not supported here"));
-            };
-            bindings.push((name, declarator.init));
-        }
-        Ok((mode, bindings))
-    }
-
     fn for_loop(&mut self) -> Result<Stmt, Error> {
         self.expect(Tag::For)?;
         let is_await = self.await_count.is_some() && self.word_at(0, "await");

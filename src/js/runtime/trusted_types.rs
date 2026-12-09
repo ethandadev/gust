@@ -1,6 +1,6 @@
 use super::{
-    Binding, Builtin, Declaration, Environment, Error, Evaluator, Host, Object, ObjectId,
-    ObjectKind, Realm, Value,
+    Binding, Builtin, Declaration, Environment, Error, Evaluator, Object, ObjectId, ObjectKind,
+    Realm, Value,
 };
 use std::collections::HashSet;
 
@@ -493,6 +493,7 @@ impl Evaluator<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Host;
     use super::*;
 
     #[test]

@@ -84,7 +84,7 @@ impl Layout<'_> {
             let margin = child_style
                 .margin
                 .map(|m| self.length(m, width, child_style).unwrap_or(0.0));
-            let insets = self.insets(child, width).total;
+            let insets = self.insets(child, width);
             items.push(Item {
                 index: child,
                 column: 0,

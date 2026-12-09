@@ -122,7 +122,7 @@ impl Layout<'_> {
         let index = pending.index;
         let style = self.styles[index];
         let (bx, by, bw, bh) = block;
-        let insets = self.insets(index, bw).total;
+        let insets = self.insets(index, bw);
         let (pad_h, pad_v) = (insets[1] + insets[3], insets[0] + insets[2]);
         let [mt, mr, mb, ml] = style
             .margin

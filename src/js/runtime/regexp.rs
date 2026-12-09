@@ -120,10 +120,6 @@ impl Evaluator<'_> {
         escape_source(source)
     }
 
-    pub(super) fn regexp_flag(&self, value: &str, flag: char) -> bool {
-        value.contains(flag)
-    }
-
     fn regex_id(&self, value: &Value) -> Result<Option<ObjectId>, Error> {
         Ok(match value {
             Value::Object(id) => matches!(

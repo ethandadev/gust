@@ -103,7 +103,7 @@ impl Layout<'_> {
                     }
                 }
                 let style = self.styles[cell];
-                let insets = self.insets(cell, width).total;
+                let insets = self.insets(cell, width);
                 let pad = insets[1] + insets[3];
                 let specified = self.length(style.width, width, style);
                 let max = match specified {

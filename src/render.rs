@@ -326,6 +326,7 @@ impl RenderDocument {
 
     /// Selects the `prefers-color-scheme` the page is styled for. Pages that
     /// do not use it, and all author colors, are unaffected.
+    #[cfg(test)]
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark.get() != dark {
             self.dark.set(dark);
@@ -508,7 +509,6 @@ impl RenderDocument {
         } else {
             0.0
         };
-        let viewport_bottom = scroll_y + viewport.1;
 
         let started = Instant::now();
         let mut pixels = vec![0; count * 4];
@@ -1078,7 +1078,7 @@ impl<'a> Layout<'a> {
         inherited_link: Option<usize>,
     ) -> Result<f64, String> {
         let style = self.styles[index];
-        let padding = self.insets(index, available).total;
+        let padding = self.insets(index, available);
         let [_, right, _, left] = padding;
         let [_, mr, _, ml] = style
             .margin
@@ -1253,7 +1253,7 @@ impl<'a> Layout<'a> {
         link: Option<usize>,
     ) -> Option<(usize, (f64, f64))> {
         let style = self.styles[index];
-        let insets = self.insets(index, flow.width).total;
+        let insets = self.insets(index, flow.width);
         let margin = (
             self.length(style.margin[3], flow.width, style)
                 .unwrap_or(0.0),
@@ -1277,7 +1277,7 @@ impl<'a> Layout<'a> {
         margin: (f64, f64),
     ) {
         let style = self.styles[index];
-        let insets = self.insets(index, flow.width).total;
+        let insets = self.insets(index, flow.width);
         Self::spacer(flow, margin.1 + insets[1], style.text, link);
         let last = flow.inline.runs.len() - 1;
         // A block inside the inline element flushed the runs the opening spacer belonged to.
@@ -1339,7 +1339,7 @@ impl<'a> Layout<'a> {
         let mut margin = Margin::of(self.length(style.margin[0], width, style).unwrap_or(0.0));
         let mut current = index;
         for _ in 0..64 {
-            if !self.collapses_through(current) || self.insets(current, width).total[0] != 0.0 {
+            if !self.collapses_through(current) || self.insets(current, width)[0] != 0.0 {
                 break;
             }
             let Some(child) = self.first_block_child(current) else {

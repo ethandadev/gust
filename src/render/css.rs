@@ -32,31 +32,6 @@ pub enum Display {
     None,
 }
 
-impl Display {
-    /// Boxes that start on their own line.
-    pub fn block_level(self) -> bool {
-        matches!(
-            self,
-            Self::Block
-                | Self::Flex
-                | Self::Grid
-                | Self::ListItem
-                | Self::Table
-                | Self::TableRowGroup
-                | Self::TableRow
-                | Self::TableCell
-        )
-    }
-
-    /// Inline-level boxes that lay out as one atom on a line.
-    pub fn atomic_inline(self) -> bool {
-        matches!(
-            self,
-            Self::InlineBlock | Self::InlineFlex | Self::InlineGrid | Self::InlineTable
-        )
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FlexDirection {
     Row,
@@ -212,16 +187,6 @@ pub enum WhiteSpace {
     Pre,
     PreWrap,
     PreLine,
-}
-
-impl WhiteSpace {
-    pub fn collapses(self) -> bool {
-        matches!(self, Self::Normal | Self::Nowrap | Self::PreLine)
-    }
-
-    pub fn wraps(self) -> bool {
-        matches!(self, Self::Normal | Self::PreWrap | Self::PreLine)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
