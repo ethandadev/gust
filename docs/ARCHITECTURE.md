@@ -207,7 +207,8 @@ needs:
   Property access, assignment, deletion, calls and construction are forwarded to `Host::get`,
   `set`, `delete`, `call` and `construct`. Missing names fall back to `Object.prototype` /
   `Function.prototype`, so `hasOwnProperty`, `call`, `apply` and `bind` work on them.
-- **Enumeration.** `Host::own_keys` lists a host object's own enumerable string keys; `for-in`,
+- **Enumeration.** `Host::own_keys` lists a host object's own enumerable string keys (the Web API
+  host reports `dataset`, `classList`, `attributes` and node collections); `for-in`,
   `Object.keys`, spread, `Object.assign`, `JSON.stringify` and descriptor queries use it.
 - **Classes.** A host function acts as a constructor through `Host::construct`, `instanceof`
   through `Host::has_instance`, and exposes `prototype` through `Host::get_function`.
@@ -281,12 +282,12 @@ These are the interfaces the library is coded against, with the fallback used to
 
 | Needs | Owner | Fallback now |
 |-------|-------|--------------|
-| `new ArrayBuffer(n)` / typed-array construction from a host function, `Uint8Array.subarray/slice/set`, `DataView`, `Int32Array`, `Uint32Array`, `Float64Array`, `Uint8ClampedArray` | engine | `Blob`, `fetch` bodies, `TextEncoder` and `crypto` use plain arrays plus `toArrayBuffer`; `ImageData.data` is a plain array |
+| `new ArrayBuffer(n)` / typed-array construction from a host function, `Uint8Array.subarray/slice/set`, `DataView`, `Int32Array`, `Uint32Array`, `Float64Array`, `Uint8ClampedArray` | engine | delivered: the engine has `ArrayBuffer`, every typed array and `DataView`; the library builds them in `toArrayBuffer`/`toUint8Array`, and `compatDefine` shims are no-ops. `ImageData.data` is still a plain array |
 | `class X extends HTMLElement` and `new X()` returning a host node (custom elements) | engine | `customElements.define` records the class and calls its `connectedCallback` once with `this` bound to existing matching elements; instances are not upgraded |
 | Getters on host objects that run JavaScript with a realm (`Host::get` receives no realm) | engine | data-derived properties are written in Rust |
 | `Symbol.iterator` on host collections (`for (x of document.querySelectorAll(...))`) | engine | `forEach`, `values()` arrays, `Array.from` |
-| `.call/.apply/.bind` on host functions | engine | JavaScript-implemented methods are real functions and support them |
-| `Intl`, `BigInt`, `WebAssembly` | engine | absent |
+| `.call/.apply/.bind` on host functions | engine | delivered (host functions fall back to `Function.prototype`) |
+| `Intl`, `BigInt`, `WebAssembly` | engine | `Intl` (minimal en-US) and `BigInt` delivered; `WebAssembly` is absent |
 | Cookie jar integration (`Cookie` header on fetch/XHR, `Set-Cookie` into `document.cookie`) | pipeline | `PageInfo::cookie` seeds `document.cookie`; script writes go to `take_cookie_writes` |
 | CORS/CSP/mixed-content policy for the request queue | pipeline | the queue forwards every request; the embedder decides |
 | Persisting `localStorage`; loading it into `PageInfo::local_storage` | pipeline | in-memory per document plus `take_storage_writes` |
