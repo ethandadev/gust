@@ -24,7 +24,7 @@ BODY = b"gust fixture\x00\xff\r\n"
 # `printf 'gust fixture\x00\xff\r\n' | brotli -c`
 BROTLI_BODY = bytes.fromhex("8f078067757374206669787475726500ff0d0a03")
 SCRIPT = "print('Crossing 港');\n".encode("utf-8")
-SCRIPT_LIMIT = 256 * 1024
+SCRIPT_LIMIT = 16 * 1024 * 1024
 PAGE_LIMIT = 32 * 1024 * 1024
 HTML = b"<!doctype html><title>t</title><p>hello</p>"
 
@@ -65,7 +65,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/downgrade": "http://127.0.0.1:1/",
             "/outside": "https://127.0.0.2:1/",
             "/script-redirect": "/assets/main.js",
-            "/script-other-port": "https://localhost:1/assets/main.js",
+            "/script-other-port": f"https://alt.localhost:{port}/assets/main.js",
+            "/script-refused": "https://localhost:1/assets/main.js",
             "/userinfo-redirect": f"https://user:pw@localhost:{port}/content",
             "/scheme-redirect": "javascript:alert(1)",
             "/file-redirect": "file:///etc/passwd",
@@ -319,12 +320,12 @@ keyUsage = critical,keyCertSign,cRLSign
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost
+subjectAltName = DNS:localhost,DNS:alt.localhost
 [selfsigned]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost
+subjectAltName = DNS:localhost,DNS:alt.localhost
 """,
         encoding="utf-8",
     )
@@ -346,7 +347,7 @@ commonName = supplied
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost
+subjectAltName = DNS:localhost,DNS:alt.localhost
 [wrong_name]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment

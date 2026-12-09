@@ -6,6 +6,13 @@ use std::panic::catch_unwind;
 use std::slice;
 use std::time::{Duration, Instant};
 
+/// Linked stylesheets and modules collected per document. Scripts have their own budget in
+/// the renderer (64 external scripts).
+const MAX_STYLESHEETS: usize = 16;
+const MAX_MODULES: usize = 16;
+/// One external script or stylesheet body handed to the renderer.
+const MAX_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
+
 extern "C" {
     fn gust_run_browser(url: *const c_char, setup_ns: u64);
     fn gust_run_renderer();
@@ -24,6 +31,8 @@ extern "C" {
         body: *const u8,
         body_len: usize,
         status: u16,
+        csp: *const u8,
+        csp_len: usize,
         restricts_scripts: bool,
         restricts_styles: bool,
         restricts_forms: bool,
@@ -88,6 +97,14 @@ extern "C" {
         specifier: *const u8,
         specifier_len: usize,
     );
+    fn gust_add_script_error(context: *mut c_void, message: *const u8, len: usize);
+    fn gust_add_script_fetch(
+        context: *mut c_void,
+        token: u32,
+        url: *const u8,
+        url_len: usize,
+        cors: u8,
+    );
     fn gust_set_buffered_video(context: *mut c_void, bytes: *const u8, len: usize);
     fn gust_set_module_response(
         context: *mut c_void,
@@ -97,6 +114,7 @@ extern "C" {
         source_len: usize,
     );
     fn gust_add_module_dependency(context: *mut c_void, specifier: *const u8, len: usize);
+    fn gust_add_cookie_write(context: *mut c_void, value: *const u8, len: usize);
     fn gust_add_socket_command(
         context: *mut c_void,
         kind: u8,
@@ -219,6 +237,18 @@ extern "C" fn gust_rust_load(url: *const c_char, context: *mut c_void) {
 }
 
 #[no_mangle]
+extern "C" fn gust_rust_load_from(
+    url: *const c_char,
+    initiator: *const c_char,
+    context: *mut c_void,
+) {
+    load_page(url, context, |url| {
+        let initiator = c_str(initiator).ok_or("navigation initiator is not valid UTF-8")?;
+        net::browse_from(url, initiator)
+    });
+}
+
+#[no_mangle]
 extern "C" fn gust_rust_post_form(
     url: *const c_char,
     document_url: *const c_char,
@@ -252,6 +282,8 @@ fn load_page(
                 page.body.as_ptr(),
                 page.body.len(),
                 page.status,
+                page.csp.as_ptr(),
+                page.csp.len(),
                 page.restricts_scripts,
                 page.restricts_styles,
                 page.restricts_forms,
@@ -271,13 +303,40 @@ extern "C" fn gust_rust_open_document(
     body: *const u8,
     len: usize,
     scripts_allowed: bool,
+    url: *const u8,
+    url_len: usize,
+    csp: *const u8,
+    csp_len: usize,
+    cookies: *const u8,
+    cookies_len: usize,
     context: *mut c_void,
 ) -> *mut c_void {
     let result = catch_unwind(|| {
         // NSData owns the buffer for the duration of this call, and the parser
         // retains its own DOM.
         let body = byte_slice(body, len).ok_or("document body pointer is null")?;
-        render::RenderDocument::prepare(body, scripts_allowed)
+        // An empty URL and policy describe a document that did not come from the network.
+        let text = |bytes: *const u8, len: usize| {
+            if len == 0 {
+                return Ok(String::new());
+            }
+            byte_slice(bytes, len)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(str::to_owned)
+                .ok_or("document security context is not valid UTF-8")
+        };
+        let url = text(url, url_len)?;
+        let context = render::SecurityContext {
+            user_agent: if url.is_empty() {
+                String::new()
+            } else {
+                gust_net::useragent::user_agent_for(&url)
+            },
+            url,
+            csp: text(csp, csp_len)?,
+            cookies: text(cookies, cookies_len)?,
+        };
+        render::RenderDocument::prepare_in(body, scripts_allowed, &context)
     });
     match result {
         Ok(Ok(document)) => Box::into_raw(Box::new(document)).cast(),
@@ -336,15 +395,30 @@ extern "C" fn gust_rust_collect_resources(
         let Some(document) = document_ref(document) else {
             return;
         };
-        for (slot, src) in document.external_scripts().take(8) {
-            unsafe { gust_add_external_resource(context, slot, 0, src.as_ptr(), src.len()) };
+        // Kind 0 is a plain script; 4 and 5 are `crossorigin` (anonymous / use-credentials) and
+        // must be fetched with a CORS check.
+        for fetch in document.external_script_fetches() {
+            let kind = match fetch.cors {
+                None => 0,
+                Some(render::CrossOrigin::Anonymous) => 4,
+                Some(render::CrossOrigin::UseCredentials) => 5,
+            };
+            unsafe {
+                gust_add_external_resource(
+                    context,
+                    fetch.slot,
+                    kind,
+                    fetch.url.as_ptr(),
+                    fetch.url.len(),
+                )
+            };
         }
         if styles_allowed {
-            for (slot, href) in document.external_stylesheets().take(8) {
+            for (slot, href) in document.external_stylesheets().take(MAX_STYLESHEETS) {
                 unsafe { gust_add_external_resource(context, slot, 1, href.as_ptr(), href.len()) };
             }
         }
-        for (slot, inline, input) in document.module_requests().take(4) {
+        for (slot, inline, input) in document.module_requests().take(MAX_MODULES) {
             unsafe {
                 gust_add_external_resource(
                     context,
@@ -471,6 +545,7 @@ extern "C" fn gust_rust_fetch_resource(
     src: *const u8,
     len: usize,
     stylesheet: bool,
+    cors: u8,
     context: *mut c_void,
 ) {
     let result = catch_unwind(|| {
@@ -483,6 +558,11 @@ extern "C" fn gust_rust_fetch_resource(
             .ok_or("invalid resource URL")?;
         let source = if stylesheet {
             net::fetch_browser_resource(document_url, src, true)?
+        } else if cors != 0 {
+            let (url, source) = gust_net::fetch::fetch_script(document_url, src, cors == 2)
+                .map_err(String::from)?;
+            unsafe { gust_set_resource_url(context, url.as_ptr(), url.len()) };
+            source
         } else {
             let (url, source) = net::fetch_browser_module(document_url, src)?;
             unsafe { gust_set_resource_url(context, url.as_ptr(), url.len()) };
@@ -527,6 +607,72 @@ extern "C" fn gust_rust_drain_module_imports(document: *mut c_void, context: *mu
             }
         }
     });
+}
+
+/// Reports the script and policy errors recorded since the last call.
+#[no_mangle]
+extern "C" fn gust_rust_drain_script_errors(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return;
+        };
+        for message in document.take_new_script_errors() {
+            unsafe { gust_add_script_error(context, message.as_ptr(), message.len()) };
+        }
+    });
+}
+
+/// Hands the external scripts that script inserted since the last call to the browser, which
+/// fetches each one. `cors` is 0 for a plain load, 1 for `crossorigin="anonymous"` and 2 for
+/// `use-credentials`.
+#[no_mangle]
+extern "C" fn gust_rust_drain_script_fetches(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return;
+        };
+        for fetch in document.drain_script_fetches() {
+            let cors = match fetch.cors {
+                None => 0,
+                Some(render::CrossOrigin::Anonymous) => 1,
+                Some(render::CrossOrigin::UseCredentials) => 2,
+            };
+            unsafe {
+                gust_add_script_fetch(
+                    context,
+                    fetch.token,
+                    fetch.url.as_ptr(),
+                    fetch.url.len(),
+                    cors,
+                )
+            };
+        }
+    });
+}
+
+/// Delivers an inserted script's source and final URL, or an `error` message when `url` is null.
+#[no_mangle]
+extern "C" fn gust_rust_complete_inserted_script(
+    document: *mut c_void,
+    token: u32,
+    source: *const u8,
+    len: usize,
+    url: *const c_char,
+    error: *const c_char,
+) -> bool {
+    catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return false;
+        };
+        let fetched = match (c_str(url), byte_slice(source, len)) {
+            (Some(url), Some(bytes)) if error.is_null() => std::str::from_utf8(bytes)
+                .map(|source| (source, url))
+                .map_err(|_| "The script is not valid UTF-8"),
+            _ => Err(c_str(error).unwrap_or("The script could not be loaded")),
+        };
+        document.complete_inserted_script(token, fetched)
+    })
+    .unwrap_or(false)
 }
 
 #[no_mangle]
@@ -652,7 +798,7 @@ extern "C" fn gust_rust_provide_resource(
     len: usize,
     stylesheet: bool,
 ) {
-    if len > 0 && len <= 256 * 1024 {
+    if len > 0 && len <= MAX_RESOURCE_BYTES {
         let _ = catch_unwind(|| {
             let Some(source) =
                 byte_slice(source, len).and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -703,6 +849,51 @@ extern "C" fn gust_rust_click_document(document: *mut c_void, node: usize, trust
         document.click(node, trusted)
     });
     result.unwrap_or(false)
+}
+
+/// Browser process: the cookies a script at `url` may read, written into `buffer`. Returns the
+/// byte length, which can exceed `capacity` (nothing is then written).
+#[no_mangle]
+extern "C" fn gust_rust_document_cookies(
+    url: *const c_char,
+    buffer: *mut u8,
+    capacity: usize,
+) -> usize {
+    catch_unwind(|| {
+        let Some(url) = c_str(url) else {
+            return 0;
+        };
+        let cookies = net::document_cookie(url);
+        if cookies.len() <= capacity && !buffer.is_null() {
+            // SAFETY: The caller provides `capacity` writable bytes.
+            unsafe { buffer.copy_from_nonoverlapping(cookies.as_ptr(), cookies.len()) };
+        }
+        cookies.len()
+    })
+    .unwrap_or(0)
+}
+
+/// Browser process: applies a page's `document.cookie` assignment to the cookie jar.
+#[no_mangle]
+extern "C" fn gust_rust_set_document_cookie(url: *const c_char, value: *const c_char) -> bool {
+    catch_unwind(|| match (c_str(url), c_str(value)) {
+        (Some(url), Some(value)) => net::set_document_cookie(url, value),
+        _ => false,
+    })
+    .unwrap_or(false)
+}
+
+/// Renderer process: hands the cookie writes a page made to `gust_add_cookie_write`.
+#[no_mangle]
+extern "C" fn gust_rust_drain_cookie_writes(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return;
+        };
+        for write in document.drain_cookie_writes() {
+            unsafe { gust_add_cookie_write(context, write.as_ptr(), write.len()) };
+        }
+    });
 }
 
 #[no_mangle]

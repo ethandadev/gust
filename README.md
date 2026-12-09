@@ -70,6 +70,7 @@ Command line, without the window (build with `cargo build --release --locked` fi
 
 ```sh
 target/release/gust fetch https://example.com/ > page.html      # body to stdout, errors to stderr
+target/release/gust report https://m.youtube.com/               # JSON: CSP, scripts blocked by policy, script errors
 target/release/gust measure fixtures/static-snapshot.html       # render headlessly, print timings
 target/release/gust screenshot fixtures/static-snapshot.html out.png 800 600 1
 target/release/gust js script.js                                # run a script in the interpreter

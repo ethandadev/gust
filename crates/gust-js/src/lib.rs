@@ -173,6 +173,12 @@ pub trait Host {
         true
     }
 
+    /// Reports whether `eval` and `Function` may compile a string. An embedder that enforces
+    /// a Content-Security-Policy without `'unsafe-eval'` returns the message of the `EvalError`.
+    fn allow_string_compilation(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Constructs an opaque host object from a host constructor.
     fn construct(&mut self, _constructor: u64, _args: &[Value]) -> Result<Option<Value>, String> {
         Ok(None)

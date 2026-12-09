@@ -271,6 +271,29 @@ and the intentional "Da" feature-detect `catch`. Timing: whole-page run 0.1-0.7 
 Effort estimates are focused days for one engineer who knows the codebase. Each
 milestone has an acceptance test that does not depend on a human eyeballing it.
 
+### M0 policy and pipeline status (B01-B06, B29)
+
+Implemented on the `worktree-agent-a4a23f5380e3b10d3` branch (details in `SECURITY.md`):
+
+| Blocker | Status |
+| --- | --- |
+| B01 UA | Done. Explicit mobile-Safari-compatible UA with a `Gust/x.y` token, `GUST_USER_AGENT`, per-site table and `GUST_UA_SITES`, `navigator.userAgent` consistent, no `Sec-CH-UA`. |
+| B02 CSP | Done for `script-src` (nonce, hashes, `strict-dynamic`, `unsafe-*`, meta CSP, SRI). `m.youtube.com` is no longer blocked: `gust report https://m.youtube.com/` shows `scripts_blocked_by_policy: 0`. Trusted Types enforcement lives in the engine. |
+| B03 async/defer/integrity | Done: blocking, then defer and module, then async, each in document order; integrity checked; `noscript` skipped when scripting is on. |
+| B04 caps | Done: 16 MiB per script, 2 MiB per stylesheet, 48 MiB per page, 64 external and 512 inline scripts (the 8-script cap is gone). |
+| B05 subresources | Done for scripts and stylesheets (any HTTPS origin, no credentials, no private-network targets for a public page, CORS for `crossorigin`). The CORS-aware network `fetch` API exists in Rust (`gust_net::fetch`); exposing it to script is part of B21. |
+| B06 cookies | Done: in-memory jar, SameSite Lax default, third-party blocked, `document.cookie` bridge. |
+| B29 dynamic `<script>` | Done: inline and external, CSP/`strict-dynamic`, integrity, `load`/`error` events. Dynamic module scripts are not supported. |
+
+First failure now (observed with `gust report https://m.youtube.com/` and in a window with
+`GUST_TIMING=1 Gust.app/Contents/MacOS/Gust browse https://m.youtube.com/`, which prints
+`GUST_SCRIPT error ...`): the page's scripts are allowed and fetched, and the first problem is an
+engine limit, `JavaScript resource limit
+exceeded: token count`, not a policy block (engine work, B07 onwards).
+
+`tools/compat/compat_corpus.py` no longer passes a script-driven site on a server-rendered
+skeleton: `www.youtube.com` now reports `scripts_failed`.
+
 ### M0: Policy, pipeline and engine prerequisites (about 12-15 days)
 
 B01 (explicit mobile UA), B02 (nonce/`strict-dynamic`, Trusted Types policy: ignore
@@ -369,6 +392,53 @@ M0 12-15 d, M1 25-40 d (or M1-S 4-6 d as a shortcut), M2 6-8 d, M3 15-20 d, M4 8
 roughly 70-95 focused days to "watch one H.264 video on YouTube mobile" via the
 engine path, against ~25 days for a reader-style adapter plus native HLS/itag 18.
 M5-M6 are not part of that estimate.
+
+## Progress
+
+Status of the Web API work (B12-B29) on branch `worktree-agent-a5029e2ab9dd99b33`. Numbers come
+from `tools/test/web_api_probe.py` run against `target/debug/gust` (515 names; baseline before this
+work: 89 present, 426 missing).
+
+| Group | Before | After |
+|-------|--------|-------|
+| window | 34 / 241 | 233 / 241 |
+| document | 3 / 68 | 68 / 68 |
+| element | 11 / 114 | 114 / 114 |
+| navigator | 3 / 30 | 30 / 30 |
+| location, history, screen, performance, console | 0 / 63 | 63 / 63 |
+| **Total** | **89 / 515** | **507 / 515** |
+
+Per blocker:
+
+| # | Status |
+|---|--------|
+| B12 | Partly done. `window`, `self`, `top`, `parent`, `frames` are the host window and `window.x = 1` creates a global. `this` at top level is still the engine's global (engine). |
+| B13, B14 | Prototypes exist for every DOM interface (`Element.prototype`, `instanceof Element`, ...) and host objects carry JavaScript methods. Enumeration of host objects, `Object.defineProperty` on them and `.call/.apply` on host functions remain engine work. |
+| B15-B17 | Engine, not touched. `structuredClone`, `atob/btoa`, `performance`, `TextEncoder/TextDecoder` and `URL` are done. |
+| B18-B20 | Done: `location` (same-document hash navigation, `popstate`/`hashchange`), `history` (push/replace/go, scroll restoration), `screen`, viewport properties, `navigator` (userAgent, platform, mediaCapabilities, sendBeacon, connection, storage, permissions, clipboard, userAgentData, serviceWorker stub), `performance` (marks, measures, timing, navigation/paint/resource entries, `PerformanceObserver`). |
+| B21 | Done on the page side: `fetch`, `XMLHttpRequest`, `Headers`, `Request`, `Response`, `AbortController`, `AbortSignal`, `Blob`, `File`, `FormData`, streams, over a request queue. Needs the pipeline to serve it (cookies, CORS, `/youtubei` traffic). Binary bodies are limited by the engine's typed arrays. |
+| B22 | Done: the full `Event` hierarchy, `EventTarget` with capture/bubble/once/passive/signal, `on*` handlers, and `DOMContentLoaded`, `readystatechange`, `load`, `pageshow`, `popstate`, `hashchange`, `resize` delivered. `visibilitychange`, `pagehide`, `beforeunload` are not fired by anything yet. |
+| B23 | Done: timers, `requestAnimationFrame`, `requestIdleCallback`, `queueMicrotask`, `MessageChannel`, `BroadcastChannel`, `postMessage`. |
+| B24 | Done: `MutationObserver` (host mutation log, delivered after the microtask checkpoint), `IntersectionObserver` and `ResizeObserver` (from layout rectangles; treated as visible when no geometry is known), `PerformanceObserver`. |
+| B25 | Basics: `<template>.content`, `DocumentFragment`, comments, `attachShadow` (a detached fragment, so shadow content is not rendered or reachable from `document.querySelector`), a `customElements` registry without instance upgrade. Desktop-site support remains out of scope. |
+| B26 | Done: `localStorage` (persisted through `take_storage_writes`, quota enforced), `sessionStorage`, `document.cookie` (read/write/expire), `indexedDB` and Cache API stubs that fail cleanly. |
+| B27 | Done: `URL`, `URLSearchParams`, `TextEncoder/TextDecoder`, `atob/btoa`, `crypto.getRandomValues/randomUUID/subtle.digest`, `structuredClone`, `matchMedia` with change events, `getComputedStyle` (real cascade over inline and user-agent styles), `Image`/`Audio`/`Option` with `load`/`error` events through the request queue. |
+| B28 | Done: `document.head/readyState/currentScript/cookie/URL/...`, `createDocumentFragment/Comment/ElementNS/Range/TreeWalker`, `getElementsBy*`, `elementFromPoint`, `classList`, `dataset`, `attributes`, `closest`, `matches`, `cloneNode`, `innerHTML/outerHTML`, reflected attributes (`href`, `src`, `rel`, `disabled`, ...), `getBoundingClientRect`, `offset*`, `client*`, `focus/blur/click`, CSSOM sheets, `document.fonts`. `document.styleSheets` is filled once after load; constructed and adopted sheets do not restyle the page. |
+| B29 | Not done (pipeline). |
+| B30 | Unchanged. Collections are now a 1024-slot ring instead of a hard cap. |
+| B31 | Not investigated: the engine and pipeline prerequisites (B02-B11, B29) have not landed on `main` (still `e7b5e84`), so the app cannot boot far enough to stall. The platform pieces the earlier trace listed as candidate awaiters (`MessageChannel`, `rAF`, `matchMedia` change events, `ResizeObserver` callbacks, `fetch`) now exist. |
+
+Still missing from the probe (all engine work): `Intl`, `WebAssembly`, `BigInt`, `DataView`,
+`Uint32Array`, `Int32Array`, `Float64Array`, `Uint8ClampedArray`. `document.append/prepend/replaceChildren`
+exist but throw `HierarchyRequestError` for non-empty input (a document has one child), and
+`Element.assignedSlot` returns `null`.
+
+Known approximations a reader of a failing page should check first:
+
+- Geometry is the last layout's, in document coordinates, for block-level boxes only.
+- `getComputedStyle` ignores external stylesheets and reports a fixed property set.
+- Custom elements are not upgraded; shadow roots are detached fragments.
+- Typed-array-heavy code (protobuf, MP4, crypto) is blocked on the engine regardless of the library.
 
 ## Appendix: one-liners used above
 

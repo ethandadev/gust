@@ -23,9 +23,17 @@ fn exported_functions_refuse_null_pointers() {
         null(),
         context,
     );
-    gust_rust_fetch_resource(null(), null(), 0, false, context);
-    gust_rust_fetch_resource(c"https://example.com/".as_ptr(), null(), 4, true, context);
-    gust_rust_fetch_resource(null(), b"a.js".as_ptr(), 4, false, context);
+    gust_rust_fetch_resource(null(), null(), 0, false, 0, context);
+    gust_rust_fetch_resource(
+        c"https://example.com/".as_ptr(),
+        null(),
+        4,
+        true,
+        0,
+        context,
+    );
+    gust_rust_fetch_resource(null(), b"a.js".as_ptr(), 4, false, 0, context);
+    gust_rust_fetch_resource(null(), b"a.js".as_ptr(), 4, false, 2, context);
     gust_rust_fetch_module(null(), null(), context);
     gust_rust_fetch_module(c"https://example.com/".as_ptr(), null(), context);
     gust_rust_collect_resources(null(), true, context);
@@ -35,7 +43,20 @@ fn exported_functions_refuse_null_pointers() {
     gust_rust_provide_module_source(null_mut(), c"key".as_ptr(), b"x".as_ptr(), 1);
     gust_rust_provide_module_edge(null_mut(), c"a".as_ptr(), c"b".as_ptr(), c"c".as_ptr());
     gust_rust_drain_module_imports(null_mut(), context);
+    gust_rust_drain_script_fetches(null_mut(), context);
+    gust_rust_drain_script_errors(null_mut(), context);
+    assert!(!gust_rust_complete_inserted_script(
+        null_mut(),
+        1,
+        b"x".as_ptr(),
+        1,
+        null(),
+        null()
+    ));
     gust_rust_drain_sockets(null_mut(), context);
+    gust_rust_drain_cookie_writes(null_mut(), context);
+    assert_eq!(gust_rust_document_cookies(null(), null_mut(), 0), 0);
+    assert!(!gust_rust_set_document_cookie(null(), null()));
     gust_rust_buffered_video(null(), 0, c"key".as_ptr(), context);
     gust_rust_socket_event(null_mut(), 0, 0, null(), 0, 0, true);
     gust_rust_close_document(null_mut());
@@ -79,7 +100,10 @@ fn exported_functions_refuse_null_pointers() {
     ));
     assert!(!gust_rust_might_request_resources(null(), 100));
     // A nonzero length with no bytes cannot open a document.
-    assert!(gust_rust_open_document(null(), 5, false, context).is_null());
+    assert!(
+        gust_rust_open_document(null(), 5, false, null(), 0, null(), 0, null(), 0, context)
+            .is_null()
+    );
 }
 
 #[test]
@@ -94,6 +118,7 @@ fn exported_functions_refuse_invalid_text_and_sizes() {
         invalid.as_ptr(),
         invalid.len(),
         false,
+        1,
         context,
     );
     gust_rust_fetch_module(text.as_ptr(), c"a.js".as_ptr(), context);
@@ -128,15 +153,27 @@ fn exported_functions_refuse_invalid_text_and_sizes() {
     ));
 
     // An empty document opens and closes cleanly.
-    let document = gust_rust_open_document(null(), 0, false, context);
+    let document =
+        gust_rust_open_document(null(), 0, false, null(), 0, null(), 0, null(), 0, context);
     assert!(!document.is_null());
     gust_rust_close_document(document);
 
     // Resources larger than the limit are ignored rather than copied, and a null or
     // non-UTF-8 key never reaches a string constructor.
-    let document = gust_rust_open_document(b"<p>x</p>".as_ptr(), 8, true, context);
+    let document = gust_rust_open_document(
+        b"<p>x</p>".as_ptr(),
+        8,
+        true,
+        null(),
+        0,
+        null(),
+        0,
+        null(),
+        0,
+        context,
+    );
     assert!(!document.is_null());
-    gust_rust_provide_resource(document, 0, b"x".as_ptr(), 256 * 1024 + 1, false);
+    gust_rust_provide_resource(document, 0, b"x".as_ptr(), 16 * 1024 * 1024 + 1, false);
     gust_rust_provide_resource(document, 0, null(), 4, true);
     gust_rust_provide_module(document, 0, null());
     gust_rust_provide_module(document, 0, text.as_ptr());

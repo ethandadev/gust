@@ -21,11 +21,17 @@ pub struct Response {
     pub url: String,
     pub status: u16,
     pub content_type: String,
+    /// True when scripts cannot run at all: a sandbox without `allow-scripts` and
+    /// `allow-same-origin`, or a `Content-Security-Policy` header that cannot be parsed.
+    /// Everything else in the policy is enforced by the renderer from [`Response::csp`].
     pub restricts_scripts: bool,
     pub restricts_styles: bool,
     pub restricts_forms: bool,
     pub restricts_sockets: bool,
     pub restricts_media: bool,
+    /// The enforced `Content-Security-Policy` header value (repeated headers joined with commas),
+    /// or empty. `Content-Security-Policy-Report-Only` is never read, so it can block nothing.
+    pub csp: String,
     pub body: Vec<u8>,
     pub headers_elapsed: Option<Duration>,
     /// The protocol the system negotiated, such as `h2` or `http/1.1`. Empty when unknown.
@@ -150,7 +156,7 @@ pub struct NetError {
 }
 
 impl NetError {
-    fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
         Self {
             kind,
             detail: detail.into(),
@@ -192,6 +198,47 @@ impl NativeBytes {
     }
 }
 
+/// Per-request settings the native loader applies. Keep this layout identical to
+/// `RustwebOptions` in platform/macos/net/net.m.
+#[repr(C)]
+struct NativeOptions {
+    user_agent: NativeBytes,
+    accept_language: NativeBytes,
+    /// The page that started a navigation, empty when the person did.
+    initiator: NativeBytes,
+    /// The browsing session's cookie jar, or null for a request that keeps no cookies.
+    cookie_jar: *const c_void,
+    cookie_header: Option<
+        unsafe extern "C" fn(
+            *const c_void,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            u8,
+            *mut u8,
+            usize,
+        ) -> usize,
+    >,
+    cookie_store: Option<
+        unsafe extern "C" fn(
+            *const c_void,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            u8,
+            *const u8,
+            usize,
+        ),
+    >,
+    cookie_same_site: Option<unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> bool>,
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct NativeResponse {
@@ -201,6 +248,8 @@ struct NativeResponse {
     body: NativeBytes,
     error: NativeBytes,
     protocol: NativeBytes,
+    csp: NativeBytes,
+    headers: NativeBytes,
     headers_elapsed_nanos: u64,
     status: u16,
     has_headers_elapsed: u8,
@@ -243,34 +292,60 @@ unsafe extern "C" {
         browser_session: *const c_void,
         form_body: NativeBytes,
         is_form_post: u8,
+        options: *const NativeOptions,
         out: *mut NativeResponse,
     );
     fn rustweb_release_fetch_response(owner: *const c_void);
+    #[allow(clippy::too_many_arguments)]
+    fn rustweb_request(
+        url: NativeBytes,
+        method: NativeBytes,
+        headers: NativeBytes,
+        body: NativeBytes,
+        document_url: NativeBytes,
+        fixture_root: NativeBytes,
+        use_cookies: u8,
+        browser_session: *const c_void,
+        options: *const NativeOptions,
+        out: *mut NativeResponse,
+    );
     fn rustweb_clear_cache();
     fn gust_create_browser_session(fixture_root: NativeBytes) -> *mut c_void;
     fn gust_release_browser_session(session: *const c_void);
 }
 
-struct BrowserSession(NonNull<c_void>);
+/// One browsing session: the native connection pool plus its cookie jar. Foundation's own cookie
+/// storage is switched off, so [`CookieJar`](crate::cookies::Jar) is the only place cookies live.
+pub(crate) struct BrowserSession {
+    handle: NonNull<c_void>,
+    pub(crate) jar: crate::cookies::Jar,
+    /// Successful CORS preflights, remembered for `Access-Control-Max-Age`.
+    pub(crate) preflight: crate::fetch::PreflightCache,
+}
 
-// The retained native handle points to immutable configuration and a thread-safe NSURLSession.
+// The retained native handle points to immutable configuration and a thread-safe NSURLSession,
+// and the jar is behind a lock.
 unsafe impl Send for BrowserSession {}
 unsafe impl Sync for BrowserSession {}
 
 impl BrowserSession {
-    fn new(fixture_root: &[u8]) -> Option<Self> {
+    pub(crate) fn new(fixture_root: &[u8]) -> Option<Self> {
         NonNull::new(unsafe { gust_create_browser_session(NativeBytes::borrowed(fixture_root)) })
-            .map(Self)
+            .map(|handle| Self {
+                handle,
+                jar: crate::cookies::Jar::default(),
+                preflight: crate::fetch::PreflightCache::default(),
+            })
     }
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        unsafe { gust_release_browser_session(self.0.as_ptr()) };
+        unsafe { gust_release_browser_session(self.handle.as_ptr()) };
     }
 }
 
-fn browser_session() -> Option<&'static BrowserSession> {
+pub(crate) fn browser_session() -> Option<&'static BrowserSession> {
     static SESSION: OnceLock<Option<BrowserSession>> = OnceLock::new();
     SESSION.get_or_init(|| BrowserSession::new(&[])).as_ref()
 }
@@ -282,6 +357,8 @@ struct Request<'a> {
     loads_stylesheet: bool,
     browser: Option<&'a BrowserSession>,
     form_body: Option<&'a str>,
+    /// The URL of the page that started this navigation; empty for the address bar.
+    initiator: &'a str,
 }
 
 pub fn fetch(url: &str) -> Result<Response, String> {
@@ -302,13 +379,38 @@ pub fn clear_cache() {
 }
 
 pub fn browse(url: &str) -> Result<Response, String> {
+    browse_from(url, "")
+}
+
+/// Loads a document the way a navigation does. `initiator` is the URL of the page the person
+/// clicked a link on, or empty for the address bar, a bookmark or a reload; it decides which
+/// `SameSite` cookies travel.
+pub fn browse_from(url: &str, initiator: &str) -> Result<Response, String> {
     Ok(fetch_inner(
         url,
         Request {
             browser: browser_session(),
+            initiator,
             ..Request::default()
         },
     )?)
+}
+
+/// What `document.cookie` returns for a page at `url`: the browsing session's cookies for that
+/// URL without the `HttpOnly` ones. Empty for anything but an HTTPS URL.
+pub fn document_cookie(url: &str) -> String {
+    if !url.starts_with("https://") {
+        return String::new();
+    }
+    browser_session().map_or_else(String::new, |session| session.jar.script_visible(url))
+}
+
+/// Applies a `document.cookie = value` assignment made by a page at `url` to the browsing
+/// session's jar with the same rules as a response header, except that a script cannot create or
+/// replace an `HttpOnly` cookie. Returns whether the cookie was stored.
+pub fn set_document_cookie(url: &str, value: &str) -> bool {
+    url.starts_with("https://")
+        && browser_session().is_some_and(|session| session.jar.set_from_script(url, value).is_ok())
 }
 
 pub fn submit_form(url: &str, document_url: &str, body: &str) -> Result<Response, String> {
@@ -444,6 +546,27 @@ pub(crate) fn fetch_script_with_fixture_root(
 
 fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
     let mut raw = NativeResponse::default();
+    // Subresources and form posts identify as the document that made them, so a page and its
+    // scripts never see two different browsers.
+    let agent = crate::useragent::user_agent_for(if request.document_url.is_empty() {
+        url
+    } else {
+        request.document_url
+    });
+    // Only requests made through a browsing session keep cookies; plain fetches send and store
+    // none, whatever a server answers.
+    let jar: *const c_void = request
+        .browser
+        .map_or(ptr::null(), |browser| ptr::from_ref(&browser.jar).cast());
+    let options = NativeOptions {
+        user_agent: NativeBytes::borrowed(agent.as_bytes()),
+        accept_language: NativeBytes::borrowed(crate::useragent::ACCEPT_LANGUAGE.as_bytes()),
+        initiator: NativeBytes::borrowed(request.initiator.as_bytes()),
+        cookie_jar: jar,
+        cookie_header: Some(crate::cookies::ffi::cookie_header),
+        cookie_store: Some(crate::cookies::ffi::cookie_store),
+        cookie_same_site: Some(crate::cookies::ffi::cookie_same_site),
+    };
     // SAFETY: The input slices stay alive through this synchronous call. The native side
     // initializes raw and retains the allocations needed to copy out the result.
     unsafe {
@@ -454,9 +577,10 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
             u8::from(request.loads_stylesheet),
             request
                 .browser
-                .map_or(ptr::null(), |browser| browser.0.as_ptr()),
+                .map_or(ptr::null(), |browser| browser.handle.as_ptr()),
             NativeBytes::borrowed(request.form_body.unwrap_or_default().as_bytes()),
             u8::from(request.form_body.is_some()),
+            &options,
             &mut raw,
         );
     }
@@ -484,6 +608,7 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
         restricts_forms: raw.restricts_forms != 0,
         restricts_sockets: raw.restricts_sockets != 0,
         restricts_media: raw.restricts_media != 0,
+        csp: String::from_utf8_lossy(raw.bytes(raw.csp)).into_owned(),
         body: raw.bytes(raw.body).to_vec(),
         headers_elapsed: (raw.has_headers_elapsed != 0)
             .then(|| Duration::from_nanos(raw.headers_elapsed_nanos)),
@@ -499,3 +624,93 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
 #[cfg(test)]
 #[path = "tests/net.rs"]
 mod tests;
+
+/// One HTTP exchange for [`crate::fetch`]: the caller's method, headers and body, no redirect
+/// following and every response header returned.
+pub(crate) struct Exchange<'a> {
+    pub url: &'a str,
+    pub method: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body: &'a [u8],
+    /// The document the request is made for: its site decides which cookies may travel, and a
+    /// public document may not reach a private-network address.
+    pub document_url: &'a str,
+    pub use_cookies: bool,
+    pub browser: Option<&'a BrowserSession>,
+    pub fixture_root: &'a [u8],
+}
+
+pub(crate) struct RawResponse {
+    pub url: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub(crate) fn exchange(request: &Exchange<'_>) -> Result<RawResponse, NetError> {
+    let mut raw = NativeResponse::default();
+    let agent = crate::useragent::user_agent_for(if request.document_url.is_empty() {
+        request.url
+    } else {
+        request.document_url
+    });
+    let jar: *const c_void = request
+        .browser
+        .map_or(ptr::null(), |browser| ptr::from_ref(&browser.jar).cast());
+    let options = NativeOptions {
+        user_agent: NativeBytes::borrowed(agent.as_bytes()),
+        accept_language: NativeBytes::borrowed(crate::useragent::ACCEPT_LANGUAGE.as_bytes()),
+        initiator: NativeBytes::default(),
+        cookie_jar: jar,
+        cookie_header: Some(crate::cookies::ffi::cookie_header),
+        cookie_store: Some(crate::cookies::ffi::cookie_store),
+        cookie_same_site: Some(crate::cookies::ffi::cookie_same_site),
+    };
+    let header_text: String = request
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\n"))
+        .collect();
+    // SAFETY: The input slices stay alive through this synchronous call. The native side
+    // initializes raw and retains the allocations needed to copy out the result.
+    unsafe {
+        rustweb_request(
+            NativeBytes::borrowed(request.url.as_bytes()),
+            NativeBytes::borrowed(request.method.as_bytes()),
+            NativeBytes::borrowed(header_text.as_bytes()),
+            NativeBytes::borrowed(request.body),
+            NativeBytes::borrowed(request.document_url.as_bytes()),
+            NativeBytes::borrowed(request.fixture_root),
+            u8::from(request.use_cookies),
+            request
+                .browser
+                .map_or(ptr::null(), |browser| browser.handle.as_ptr()),
+            &options,
+            &mut raw,
+        );
+    }
+    if raw.owner.is_null() {
+        return Err(NetError::new(
+            ErrorKind::Internal,
+            "the macOS HTTPS loader returned no response",
+        ));
+    }
+    if raw.error.len != 0 {
+        return Err(NetError::new(
+            ErrorKind::from_native(raw.error_kind),
+            String::from_utf8_lossy(raw.bytes(raw.error)).into_owned(),
+        ));
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in String::from_utf8_lossy(raw.bytes(raw.headers)).lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    Ok(RawResponse {
+        url: String::from_utf8_lossy(raw.bytes(raw.url)).into_owned(),
+        status: raw.status,
+        headers,
+        body: raw.bytes(raw.body).to_vec(),
+    })
+}

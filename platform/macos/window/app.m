@@ -26,11 +26,24 @@ extern void gust_set_test_fixture_root(const uint8_t *der, size_t length);
 #endif
 
 static NSString *const rendererService = @"dev.gust.browser.renderer";
+static const NSUInteger maxCSPBytes = 64u * 1024u;
+// What document.cookie shows when a document opens, and how many assignments one reply may carry.
+static const NSUInteger maxCookieBytes = 64u * 1024u;
+static const NSUInteger maxCookieWritesPerReply = 64;
 static const NSUInteger maxHTMLBytes = 8u * 1024u * 1024u;
 static const NSUInteger maxPixelCount = 16u * 1024u * 1024u;
-static const NSUInteger maxExternalResources = 20;
+// External scripts (64), stylesheets and modules a document may request.
+static const NSUInteger maxExternalResources = 96;
+// Bytes of external scripts and stylesheets one document may pull in, so 64 large scripts cannot
+// exhaust the browser or renderer process.
+static const NSUInteger maxResourceBytesPerPage = 48u * 1024u * 1024u;
 static const NSUInteger maxModuleImportBatch = 256;
 static const NSUInteger maxDocumentModuleImports = 64;
+// Scripts a page may insert at run time: per reply, and fetched per document.
+static const NSUInteger maxScriptFetchBatch = 64;
+static const NSUInteger maxScriptErrorsPerReply = 16;
+static const NSUInteger maxScriptErrorBytes = 1024;
+static const NSUInteger maxDocumentInsertedScripts = 256;
 
 static NSOperationQueue *ResourceQueue(void) {
     static NSOperationQueue *queue;
@@ -44,11 +57,18 @@ static NSOperationQueue *ResourceQueue(void) {
 }
 
 extern void gust_rust_load(const char *url, void *context);
+// A navigation another page started (a link, a GET form): the initiator decides which SameSite
+// cookies the request carries. Address bar, bookmark, reload and history loads use gust_rust_load.
+extern void gust_rust_load_from(const char *url, const char *initiator, void *context);
 extern void gust_rust_warm_up(void);
 extern void gust_rust_post_form(const char *url, const char *documentURL, const char *body,
                                void *context);
+extern size_t gust_rust_document_cookies(const char *url, uint8_t *buffer, size_t capacity);
+extern bool gust_rust_set_document_cookie(const char *url, const char *value);
+extern void gust_rust_drain_cookie_writes(void *document, void *context);
 extern void *gust_rust_open_document(const uint8_t *body, size_t len, bool scriptsAllowed,
-                                    void *context);
+                                    const uint8_t *url, size_t urlLen, const uint8_t *csp, size_t cspLen,
+                                    const uint8_t *cookies, size_t cookiesLen, void *context);
 extern void gust_rust_close_document(void *document);
 extern bool gust_rust_click_document(void *document, size_t node, bool trusted);
 extern bool gust_rust_form_input(const void *document, size_t node, void *result);
@@ -56,8 +76,10 @@ extern bool gust_rust_form_set_input(void *document, size_t node, const uint8_t 
 extern bool gust_rust_form_submission(const void *document, size_t node, bool implicit, void *result);
 extern bool gust_rust_might_request_resources(const uint8_t *body, size_t len);
 extern void gust_rust_collect_resources(const void *document, bool stylesAllowed, void *context);
+// cors: 0 for a plain load, 1 for crossorigin="anonymous", 2 for "use-credentials". A CORS load
+// is refused unless the server's Access-Control-Allow-Origin names the document's origin.
 extern void gust_rust_fetch_resource(const char *documentURL, const uint8_t *src, size_t len,
-                                     bool stylesheet, void *context);
+                                     bool stylesheet, uint8_t cors, void *context);
 extern void gust_rust_provide_resource(void *document, size_t slot, const uint8_t *source, size_t len,
                                         bool stylesheet);
 extern void gust_rust_provide_script_url(void *document, size_t slot, const char *url);
@@ -65,6 +87,11 @@ extern void gust_rust_provide_module(void *document, size_t slot, const char *ke
 extern void gust_rust_provide_module_source(void *document, const char *key, const uint8_t *source, size_t len);
 extern void gust_rust_provide_module_edge(void *document, const char *importer, const char *specifier, const char *resolved);
 extern void gust_rust_drain_module_imports(void *document, void *context);
+// Scripts inserted at run time that the browser must fetch, and the answer for one of them.
+extern void gust_rust_drain_script_fetches(void *document, void *context);
+extern void gust_rust_drain_script_errors(void *document, void *context);
+extern bool gust_rust_complete_inserted_script(void *document, uint32_t token, const uint8_t *source,
+                                               size_t len, const char *url, const char *error);
 extern bool gust_rust_complete_module_import(void *document, uint32_t request, const char *key, const char *error);
 extern void gust_rust_drain_sockets(void *document, void *context);
 extern void gust_rust_socket_event(void *document, uint32_t socket, uint8_t kind, const uint8_t *text,
@@ -77,11 +104,19 @@ extern void gust_rust_paint_document(void *document, uint32_t width, uint32_t he
 extern void gust_drop_pixels(uint8_t *pixels, size_t len);
 
 @protocol GustRenderer
+// documentURL and csp describe the document's origin and its enforced Content-Security-Policy
+// header. The renderer applies the policy script by script; it never sees the network. cookies
+// is what document.cookie shows when the document opens (no HttpOnly cookies); the page's writes
+// come back as a trailing @[@"cookie", @[assignments]] row and are applied to the browser's jar.
 - (void)prepareHTML:(NSData *)body documentID:(uint64_t)documentID
+        documentURL:(NSString *)documentURL csp:(NSString *)csp cookies:(NSString *)cookies
     scriptsAllowed:(BOOL)scriptsAllowed stylesAllowed:(BOOL)stylesAllowed
               reply:(void (^)(NSArray *, NSString *))reply;
 - (void)renderHTML:(NSData *)body
         documentID:(uint64_t)documentID
+       documentURL:(NSString *)documentURL
+               csp:(NSString *)csp
+           cookies:(NSString *)cookies
     scriptsAllowed:(BOOL)scriptsAllowed
      stylesAllowed:(BOOL)stylesAllowed
     resources:(NSArray *)resources
@@ -98,6 +133,11 @@ extern void gust_drop_pixels(uint8_t *pixels, size_t len);
                code:(uint16_t)code clean:(BOOL)clean reply:(void (^)(NSArray *))reply;
 - (void)completeModuleImport:(uint64_t)documentID request:(uint32_t)request graph:(NSArray *)graph
                        error:(NSString *)error reply:(void (^)(BOOL, NSArray *))reply;
+// Answers one script the page inserted at run time (a trailing @[@"script", @[@[token, url, cors]]]
+// row asked for it): its source and final URL, or an error message.
+- (void)completeInsertedScript:(uint64_t)documentID token:(uint32_t)token source:(NSString *)source
+                           url:(NSString *)url error:(NSString *)error
+                         reply:(void (^)(BOOL, NSArray *))reply;
 - (void)videoEvent:(uint64_t)documentID node:(uint64_t)node source:(NSString *)source
               kind:(uint8_t)kind time:(double)time
           duration:(double)duration paused:(BOOL)paused ended:(BOOL)ended ready:(uint8_t)ready
@@ -113,6 +153,20 @@ static uint64_t nowNS(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
+// The cookies a script at `url` may read, taken from the browsing session's jar.
+static NSString *GustDocumentCookies(NSString *url) {
+    if (url.length == 0) return @"";
+    uint8_t stack[4096];
+    size_t needed = gust_rust_document_cookies(url.UTF8String, stack, sizeof stack);
+    if (needed == 0 || needed > maxCookieBytes) return @"";
+    if (needed <= sizeof stack) {
+        return [[NSString alloc] initWithBytes:stack length:needed encoding:NSUTF8StringEncoding] ?: @"";
+    }
+    NSMutableData *large = [NSMutableData dataWithLength:needed];
+    if (gust_rust_document_cookies(url.UTF8String, large.mutableBytes, large.length) != needed) return @"";
+    return [[NSString alloc] initWithBytes:large.bytes length:needed encoding:NSUTF8StringEncoding] ?: @"";
+}
+
 static NSString *stringFromBytes(const uint8_t *bytes, size_t len) {
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
 }
@@ -123,6 +177,7 @@ static NSString *stringFromBytes(const uint8_t *bytes, size_t len) {
 @property(strong) NSData *body;
 @property(copy) NSString *error;
 @property uint16_t status;
+@property(copy) NSString *csp;
 @property BOOL restrictsScripts;
 @property BOOL restrictsStyles;
 @property BOOL restrictsForms;
@@ -212,7 +267,8 @@ void gust_add_form_field(void *context, const uint8_t *name, size_t nameLen,
 
 void gust_set_page(void *context, const uint8_t *url, size_t urlLen,
                    const uint8_t *contentType, size_t typeLen, const uint8_t *body,
-                   size_t bodyLen, uint16_t status, bool restrictsScripts, bool restrictsStyles,
+                   size_t bodyLen, uint16_t status, const uint8_t *csp, size_t cspLen,
+                   bool restrictsScripts, bool restrictsStyles,
                    bool restrictsForms, bool restrictsSockets, bool restrictsMedia,
                    uint64_t headersNS, uint64_t fetchNS) {
     GustPage *page = (__bridge GustPage *)context;
@@ -220,7 +276,9 @@ void gust_set_page(void *context, const uint8_t *url, size_t urlLen,
     page.contentType = stringFromBytes(contentType, typeLen);
     page.body = [NSData dataWithBytes:body length:bodyLen];
     page.status = status;
-    page.restrictsScripts = restrictsScripts;
+    page.csp = stringFromBytes(csp, cspLen) ?: @"";
+    // A policy the renderer cannot take whole is not enforced halfway: scripts stay off.
+    page.restrictsScripts = restrictsScripts || cspLen > maxCSPBytes;
     page.restrictsStyles = restrictsStyles;
     page.restrictsForms = restrictsForms;
     page.restrictsSockets = restrictsSockets;
@@ -284,6 +342,12 @@ void gust_add_socket_command(void *context, uint8_t kind, uint32_t socket, const
     if (text) [commands addObject:@[@(kind), @(socket), text, @(code)]];
 }
 
+void gust_add_cookie_write(void *context, const uint8_t *bytes, size_t len) {
+    NSMutableArray *writes = (__bridge NSMutableArray *)context;
+    NSString *assignment = len > 0 && len <= 8192 ? stringFromBytes(bytes, len) : nil;
+    if (assignment && writes.count < maxCookieWritesPerReply) [writes addObject:assignment];
+}
+
 void gust_add_module_import(void *context, uint32_t request, const uint8_t *referrer,
                             size_t referrerLen, const uint8_t *specifier, size_t specifierLen) {
     NSMutableArray *commands = (__bridge NSMutableArray *)context;
@@ -292,6 +356,44 @@ void gust_add_module_import(void *context, uint32_t request, const uint8_t *refe
     NSString *input = specifierLen > 0 && specifierLen <= 8192
         ? stringFromBytes(specifier, specifierLen) : nil;
     [commands addObject:@[@(request), base ?: @"", base && input ? input : @""]];
+}
+
+// Appends the page's document.cookie assignments as a trailing @[@"cookie", @[...]] row.
+static void AppendCookieWrites(void *document, NSMutableArray *output) {
+    NSMutableArray *writes = [NSMutableArray array];
+    gust_rust_drain_cookie_writes(document, (__bridge void *)writes);
+    if (writes.count) [output addObject:@[@"cookie", writes]];
+}
+
+void gust_add_script_error(void *context, const uint8_t *message, size_t len) {
+    NSMutableArray *errors = (__bridge NSMutableArray *)context;
+    NSString *text = len > 0 ? stringFromBytes(message, MIN(len, maxScriptErrorBytes)) : nil;
+    if (text && errors.count < maxScriptErrorsPerReply) [errors addObject:text];
+}
+
+// Appends the errors scripts and the script policy produced since the last reply as a trailing
+// @[@"errors", @[...]] row. The browser prints them when GUST_TIMING is set.
+static void AppendScriptErrors(void *document, NSMutableArray *output) {
+    NSMutableArray *errors = [NSMutableArray array];
+    gust_rust_drain_script_errors(document, (__bridge void *)errors);
+    if (errors.count) [output addObject:@[@"errors", errors]];
+}
+
+void gust_add_script_fetch(void *context, uint32_t token, const uint8_t *url, size_t urlLen, uint8_t cors) {
+    NSMutableArray *fetches = (__bridge NSMutableArray *)context;
+    NSString *address = urlLen > 0 && urlLen <= 8192 ? stringFromBytes(url, urlLen) : nil;
+    if (address && fetches.count < maxScriptFetchBatch) [fetches addObject:@[@(token), address, @(cors)]];
+}
+
+// Appends the scripts the page inserted at run time as a trailing @[@"script", @[...]] row and
+// remembers which tokens may be answered.
+static void AppendScriptFetches(void *document, NSMutableArray *output, NSMutableSet<NSNumber *> *pending) {
+    NSMutableArray *fetches = [NSMutableArray array];
+    gust_rust_drain_script_fetches(document, (__bridge void *)fetches);
+    if (fetches.count) {
+        for (NSArray *fetch in fetches) [pending addObject:fetch[0]];
+        [output addObject:@[@"script", fetches]];
+    }
 }
 
 static void AppendModuleImports(void *document, NSMutableArray *output, NSMutableSet<NSNumber *> *pending) {
@@ -375,10 +477,10 @@ void gust_set_resource_url(void *context, const uint8_t *url, size_t len) {
 static NSXPCInterface *makeRendererInterface(void) {
     NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(GustRenderer)];
     NSSet *classes = [NSSet setWithArray:@[NSArray.class, NSNumber.class, NSString.class]];
-    SEL prepareSelector = @selector(prepareHTML:documentID:scriptsAllowed:stylesAllowed:reply:);
+    SEL prepareSelector = @selector(prepareHTML:documentID:documentURL:csp:cookies:scriptsAllowed:stylesAllowed:reply:);
     [interface setClasses:classes forSelector:prepareSelector argumentIndex:0 ofReply:YES];
-    SEL renderSelector = @selector(renderHTML:documentID:scriptsAllowed:stylesAllowed:resources:width:height:scale:scrollY:reply:);
-    [interface setClasses:classes forSelector:renderSelector argumentIndex:4 ofReply:NO];
+    SEL renderSelector = @selector(renderHTML:documentID:documentURL:csp:cookies:scriptsAllowed:stylesAllowed:resources:width:height:scale:scrollY:reply:);
+    [interface setClasses:classes forSelector:renderSelector argumentIndex:7 ofReply:NO];
     [interface setClasses:classes forSelector:renderSelector argumentIndex:1 ofReply:YES];
     [interface setClasses:classes forSelector:renderSelector argumentIndex:2 ofReply:YES];
     [interface setClasses:classes forSelector:@selector(clickDocument:node:trusted:reply:)
@@ -387,6 +489,8 @@ static NSXPCInterface *makeRendererInterface(void) {
            argumentIndex:0 ofReply:YES];
     [interface setClasses:classes forSelector:@selector(socketEvent:socket:kind:text:code:clean:reply:)
              argumentIndex:0 ofReply:YES];
+    SEL insertedSelector = @selector(completeInsertedScript:token:source:url:error:reply:);
+    [interface setClasses:classes forSelector:insertedSelector argumentIndex:1 ofReply:YES];
     SEL moduleSelector = @selector(completeModuleImport:request:graph:error:reply:);
     [interface setClasses:classes forSelector:moduleSelector argumentIndex:2 ofReply:NO];
     [interface setClasses:classes forSelector:moduleSelector argumentIndex:1 ofReply:YES];
@@ -401,6 +505,7 @@ static NSXPCInterface *makeRendererInterface(void) {
     BOOL _paintedDocument;
     BOOL _scriptsAllowed;
     NSMutableSet<NSNumber *> *_pendingModuleImports;
+    NSMutableSet<NSNumber *> *_pendingInsertedScripts;
 }
 
 - (void)dealloc {
@@ -409,6 +514,7 @@ static NSXPCInterface *makeRendererInterface(void) {
 
 // Called while holding the service lock, so a resize cannot replace an open document.
 - (BOOL)openHTML:(NSData *)body documentID:(uint64_t)documentID
+     documentURL:(NSString *)documentURL csp:(NSString *)csp cookies:(NSString *)cookies
    scriptsAllowed:(BOOL)scriptsAllowed result:(GustPixels *)result {
     if (_document && _documentID == documentID) {
         return YES;
@@ -417,23 +523,36 @@ static NSXPCInterface *makeRendererInterface(void) {
         result.error = @"Stale or oversized document";
         return NO;
     }
+    NSData *urlBytes = [documentURL ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *cspBytes = [csp ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *cookieBytes = [cookies ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    if (!cookieBytes || cookieBytes.length > maxCookieBytes) cookieBytes = [NSData data];
+    if (!urlBytes || !cspBytes || urlBytes.length > 8192 || cspBytes.length > maxCSPBytes) {
+        // Never run a document under a policy that was cut short.
+        scriptsAllowed = NO;
+        cspBytes = [NSData data];
+    }
     gust_rust_close_document(_document);
     _document = gust_rust_open_document(body.bytes, body.length, scriptsAllowed,
-                                       (__bridge void *)result);
+                                       urlBytes.bytes, urlBytes.length, cspBytes.bytes, cspBytes.length,
+                                       cookieBytes.bytes, cookieBytes.length, (__bridge void *)result);
     _documentID = documentID;
     _paintedDocument = NO;
     _scriptsAllowed = scriptsAllowed;
     _pendingModuleImports = [NSMutableSet set];
+    _pendingInsertedScripts = [NSMutableSet set];
     return _document != NULL;
 }
 
 - (void)prepareHTML:(NSData *)body documentID:(uint64_t)documentID
+        documentURL:(NSString *)documentURL csp:(NSString *)csp cookies:(NSString *)cookies
     scriptsAllowed:(BOOL)scriptsAllowed stylesAllowed:(BOOL)stylesAllowed
               reply:(void (^)(NSArray *, NSString *))reply {
     GustPixels *result = [[GustPixels alloc] init];
     result.requestedResources = [NSMutableArray array];
     @synchronized (self) {
-        if ([self openHTML:body documentID:documentID scriptsAllowed:scriptsAllowed result:result]) {
+        if ([self openHTML:body documentID:documentID documentURL:documentURL csp:csp cookies:cookies
+            scriptsAllowed:scriptsAllowed result:result]) {
             gust_rust_collect_resources(_document, stylesAllowed, (__bridge void *)result);
         }
     }
@@ -441,6 +560,7 @@ static NSXPCInterface *makeRendererInterface(void) {
 }
 
 - (void)renderHTML:(NSData *)body documentID:(uint64_t)documentID
+       documentURL:(NSString *)documentURL csp:(NSString *)csp cookies:(NSString *)cookies
     scriptsAllowed:(BOOL)scriptsAllowed stylesAllowed:(BOOL)stylesAllowed resources:(NSArray *)resources
              width:(uint32_t)width height:(uint32_t)height scale:(double)scale
            scrollY:(double)scrollY
@@ -454,7 +574,8 @@ static NSXPCInterface *makeRendererInterface(void) {
     GustPixels *frame = [[GustPixels alloc] init];
     frame.links = [NSMutableArray array];
     @synchronized (self) {
-        if ([self openHTML:body documentID:documentID scriptsAllowed:scriptsAllowed result:frame]) {
+        if ([self openHTML:body documentID:documentID documentURL:documentURL csp:csp cookies:cookies
+            scriptsAllowed:scriptsAllowed result:frame]) {
             if (!_paintedDocument && resources.count <= maxExternalResources) {
                 for (NSArray *entry in resources) {
                     if ([entry isKindOfClass:NSArray.class] && entry.count == 3 &&
@@ -483,6 +604,9 @@ static NSXPCInterface *makeRendererInterface(void) {
             gust_rust_drain_sockets(_document, (__bridge void *)commands);
             if (commands.count) [frame.links addObject:@[@"socket", commands]];
             AppendModuleImports(_document, frame.links, _pendingModuleImports);
+            AppendScriptFetches(_document, frame.links, _pendingInsertedScripts);
+            AppendScriptErrors(_document, frame.links);
+            AppendCookieWrites(_document, frame.links);
             _paintedDocument = YES;
         }
     }
@@ -498,6 +622,9 @@ static NSXPCInterface *makeRendererInterface(void) {
             gust_rust_socket_event(_document, socket, kind, bytes.bytes, bytes.length, code, clean);
             gust_rust_drain_sockets(_document, (__bridge void *)commands);
             AppendModuleImports(_document, commands, _pendingModuleImports);
+            AppendScriptFetches(_document, commands, _pendingInsertedScripts);
+            AppendScriptErrors(_document, commands);
+                AppendCookieWrites(_document, commands);
         }
     }
     reply(commands);
@@ -524,6 +651,38 @@ static NSXPCInterface *makeRendererInterface(void) {
                 gust_rust_drain_sockets(_document, (__bridge void *)sockets);
                 if (sockets.count) [commands addObject:@[@"socket", sockets]];
                 AppendModuleImports(_document, commands, _pendingModuleImports);
+                AppendScriptFetches(_document, commands, _pendingInsertedScripts);
+                AppendScriptErrors(_document, commands);
+                AppendCookieWrites(_document, commands);
+            }
+        }
+    }
+    reply(accepted, commands);
+}
+
+- (void)completeInsertedScript:(uint64_t)documentID token:(uint32_t)token source:(NSString *)source
+                           url:(NSString *)url error:(NSString *)error
+                         reply:(void (^)(BOOL, NSArray *))reply {
+    BOOL accepted = NO;
+    NSMutableArray *commands = [NSMutableArray array];
+    @synchronized (self) {
+        if (_document && _paintedDocument && _scriptsAllowed && _documentID == documentID &&
+            [_pendingInsertedScripts containsObject:@(token)]) {
+            [_pendingInsertedScripts removeObject:@(token)];
+            NSData *bytes = source.length ? [source dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
+            BOOL usable = !error.length && url.length && url.length <= 8192 && bytes.length <= 16u * 1024u * 1024u;
+            const char *message = usable ? NULL : [(error.length && error.length <= 256
+                ? error : @"The script could not be loaded") UTF8String];
+            accepted = gust_rust_complete_inserted_script(_document, token, bytes.bytes, bytes.length,
+                                                          usable ? url.UTF8String : NULL, message);
+            if (accepted) {
+                NSMutableArray *sockets = [NSMutableArray array];
+                gust_rust_drain_sockets(_document, (__bridge void *)sockets);
+                if (sockets.count) [commands addObject:@[@"socket", sockets]];
+                AppendModuleImports(_document, commands, _pendingModuleImports);
+                AppendScriptFetches(_document, commands, _pendingInsertedScripts);
+                AppendScriptErrors(_document, commands);
+                AppendCookieWrites(_document, commands);
             }
         }
     }
@@ -928,11 +1087,14 @@ static BOOL ReduceMotionPreferred(void) {
 @property(strong) NSMutableDictionary<NSNumber *, GustPageSocket *> *pageSockets;
 @property(strong) NSMutableDictionary<NSNumber *, NSOperation *> *moduleImports;
 @property NSUInteger moduleImportCount;
+@property(strong) NSMutableDictionary<NSNumber *, NSOperation *> *scriptFetches;
+@property NSUInteger scriptFetchCount;
 @property CGFloat scrollY;
 @property CGFloat contentHeight;
 - (void)cancelResourceRequests;
 - (void)cancelPageSockets;
 - (void)cancelModuleImports;
+- (void)cancelScriptFetches;
 @end
 @implementation GustTab
 - (instancetype)init {
@@ -950,6 +1112,11 @@ static BOOL ReduceMotionPreferred(void) {
     for (NSOperation *operation in self.moduleImports.allValues) [operation cancel];
     self.moduleImports = nil;
     self.moduleImportCount = 0;
+}
+- (void)cancelScriptFetches {
+    for (NSOperation *operation in self.scriptFetches.allValues) [operation cancel];
+    self.scriptFetches = nil;
+    self.scriptFetchCount = 0;
 }
 - (void)cancelPageSockets {
     NSArray<GustPageSocket *> *sockets = self.pageSockets.allValues;
@@ -1211,6 +1378,7 @@ static BOOL ReduceMotionPreferred(void) {
     [closing cancelResourceRequests];
     [closing cancelPageSockets];
     [closing cancelModuleImports];
+    [closing cancelScriptFetches];
     [closing.renderer invalidate];
     [self updateChrome];
 }
@@ -1763,7 +1931,7 @@ static void SyncEntry(GustDownloadEntry *entry, GustDownloadItem *item) {
     NSURL *absolute = [[NSURL URLWithString:link
         relativeToURL:[NSURL URLWithString:self.page.url]] absoluteURL];
     if (absolute.absoluteString) {
-        [self navigate:absolute.absoluteString];
+        [self navigate:absolute.absoluteString initiator:self.page.url];
     }
 }
 
@@ -1792,7 +1960,7 @@ static void SyncEntry(GustDownloadEntry *entry, GustDownloadItem *item) {
         [self navigate:target.URL.absoluteString postBody:body documentURL:documentURL.absoluteString];
     } else {
         target.percentEncodedQuery = body;
-        [self navigate:target.URL.absoluteString];
+        [self navigate:target.URL.absoluteString initiator:documentURL.absoluteString];
     }
 }
 
@@ -2067,10 +2235,22 @@ static NSRect inlineVideoRect(NSArray *entry) {
 }
 
 - (void)navigate:(NSString *)url {
-    [self navigate:url postBody:nil documentURL:nil];
+    [self navigate:url postBody:nil documentURL:nil initiator:nil];
+}
+
+// A navigation started by the page at `initiator` (a followed link or a GET form).
+- (void)navigate:(NSString *)url initiator:(NSString *)initiator {
+    [self navigate:url postBody:nil documentURL:nil initiator:initiator];
 }
 
 - (void)navigate:(NSString *)url postBody:(NSString *)postBody documentURL:(NSString *)documentURL {
+    [self navigate:url postBody:postBody documentURL:documentURL initiator:nil];
+}
+
+- (void)navigate:(NSString *)url
+        postBody:(NSString *)postBody
+     documentURL:(NSString *)documentURL
+       initiator:(NSString *)initiator {
     NSURL *requestedURL = [NSURL URLWithString:url];
     if (![requestedURL.scheme.lowercaseString isEqualToString:@"https"] || !requestedURL.host.length) {
         self.status.stringValue = @"Gust currently opens HTTPS pages.";
@@ -2123,7 +2303,7 @@ static NSRect inlineVideoRect(NSArray *entry) {
 
     GustEarlyLoad *early = self.earlyLoad;
     self.earlyLoad = nil;
-    if (postBody || ![early.url isEqualToString:url]) early = nil;
+    if (postBody || initiator.length != 0 || ![early.url isEqualToString:url]) early = nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         GustPage *page;
         if (early) {
@@ -2133,6 +2313,8 @@ static NSRect inlineVideoRect(NSArray *entry) {
             if (postBody) {
                 gust_rust_post_form(url.UTF8String, documentURL.UTF8String, postBody.UTF8String,
                                     (__bridge void *)page);
+            } else if (initiator.length != 0) {
+                gust_rust_load_from(url.UTF8String, initiator.UTF8String, (__bridge void *)page);
             } else {
                 gust_rust_load(url.UTF8String, (__bridge void *)page);
             }
@@ -2259,6 +2441,7 @@ static NSRect inlineVideoRect(NSArray *entry) {
         tab.renderer = nil;
         [tab cancelPageSockets];
         [tab cancelModuleImports];
+        [tab cancelScriptFetches];
     }
     if (self.activeTab == tab && self.renderer == connection) {
         self.renderer = nil;
@@ -2344,6 +2527,108 @@ static NSRect inlineVideoRect(NSArray *entry) {
     }
 }
 
+// With GUST_TIMING set, prints what a page's scripts reported: policy refusals ("Refused to ...")
+// and the first missing Web API or uncaught error, one line each, so a window-mode load shows
+// where a page stopped instead of only that it rendered.
+- (void)reportScriptErrors:(NSArray *)errors tab:(GustTab *)tab navigation:(uint64_t)navigation {
+    if (!self.timing || ![errors isKindOfClass:NSArray.class] || tab.navigation != navigation) return;
+    for (NSString *error in errors) {
+        if (![error isKindOfClass:NSString.class]) continue;
+        BOOL policy = [error hasPrefix:@"Refused to "] || [error hasPrefix:@"Failed to find a valid digest"];
+        fprintf(stderr, "GUST_SCRIPT %s %s\n", policy ? "policy" : "error", error.UTF8String);
+    }
+}
+
+- (void)finishInsertedScript:(NSNumber *)token source:(NSString *)source url:(NSString *)url
+                       error:(NSString *)error tab:(GustTab *)tab navigation:(uint64_t)navigation
+                  connection:(NSXPCConnection *)connection {
+    if (!tab.page || !connection || tab.navigation != navigation || tab.renderer != connection) return;
+    id<GustRenderer> remote = [connection remoteObjectProxyWithErrorHandler:^(NSError *failure) {
+        (void)failure;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self recoverRenderer:connection tab:tab]; });
+    }];
+    [remote completeInsertedScript:navigation token:token.unsignedIntValue source:source ?: @"" url:url ?: @""
+        error:error ?: @"" reply:^(BOOL accepted, NSArray *commands) {
+        if (!accepted) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (tab.navigation != navigation || tab.renderer != connection) return;
+            [self consumePageCommands:commands tab:tab navigation:navigation connection:connection];
+            if (self.activeTab == tab) [self scheduleRender];
+        });
+    }];
+}
+
+// Scripts the page inserted at run time. The renderer already checked each URL against the
+// document's policy; the browser still applies the loader's rules (HTTPS, no private network for a
+// public page, size and time limits, JavaScript content type, CORS for crossorigin) and a
+// per-document count, then answers over XPC.
+- (void)handleScriptFetches:(NSArray *)fetches tab:(GustTab *)tab navigation:(uint64_t)navigation
+                 connection:(NSXPCConnection *)connection {
+    if (![fetches isKindOfClass:NSArray.class] || fetches.count > maxScriptFetchBatch || !tab.page ||
+        !connection || tab.navigation != navigation || tab.renderer != connection) return;
+    if (!tab.scriptFetches) tab.scriptFetches = [NSMutableDictionary dictionary];
+    for (NSArray *fetch in fetches) {
+        if (![fetch isKindOfClass:NSArray.class] || fetch.count != 3 ||
+            ![fetch[0] isKindOfClass:NSNumber.class] || ![fetch[1] isKindOfClass:NSString.class] ||
+            ![fetch[2] isKindOfClass:NSNumber.class]) continue;
+        NSNumber *token = fetch[0];
+        if (![token isEqualToNumber:@(token.unsignedIntValue)] || tab.scriptFetches[token]) continue;
+        NSString *address = fetch[1];
+        NSUInteger cors = [fetch[2] unsignedIntegerValue];
+        NSData *src = [address dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *failure = nil;
+        if (tab.page.restrictsScripts) {
+            failure = @"Scripts are blocked by the document’s policy";
+        } else if (tab.scriptFetchCount >= maxDocumentInsertedScripts) {
+            failure = @"Too many scripts were inserted into the document";
+        } else if (src.length == 0 || src.length > 8192 || cors > 2) {
+            failure = @"Unsupported or invalid script URL";
+        }
+        if (failure) {
+            [self finishInsertedScript:token source:nil url:nil error:failure tab:tab navigation:navigation
+                            connection:connection];
+            continue;
+        }
+        tab.scriptFetchCount++;
+        NSString *documentURL = tab.page.url;
+        __weak GustBrowser *weakSelf = self;
+        __weak GustTab *weakTab = tab;
+        __weak NSXPCConnection *weakConnection = connection;
+        NSBlockOperation *operation = [[NSBlockOperation alloc] init];
+        __weak NSOperation *weakOperation = operation;
+        [operation addExecutionBlock:^{
+            GustResourceResponse *response = [[GustResourceResponse alloc] init];
+            gust_rust_fetch_resource(documentURL.UTF8String, src.bytes, src.length, false, (uint8_t)cors,
+                                     (__bridge void *)response);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                GustTab *owner = weakTab;
+                NSOperation *finished = weakOperation;
+                if (!finished || finished.cancelled || owner.scriptFetches[token] != finished) return;
+                [owner.scriptFetches removeObjectForKey:token];
+                [weakSelf finishInsertedScript:token source:response.source url:response.url
+                                         error:response.source ? nil : (response.error ?: @"The script could not be loaded")
+                                           tab:owner navigation:navigation connection:weakConnection];
+            });
+        }];
+        tab.scriptFetches[token] = operation;
+        [ResourceQueue() addOperation:operation];
+    }
+}
+
+// document.cookie assignments from the renderer. The jar applies the full cookie rules to each
+// one for the document's own URL, so a compromised renderer can do no more than the page's script.
+- (void)handleCookieWrites:(NSArray *)writes tab:(GustTab *)tab navigation:(uint64_t)navigation
+                connection:(NSXPCConnection *)connection {
+    if (![writes isKindOfClass:NSArray.class] || writes.count > maxCookieWritesPerReply || !tab.page ||
+        tab.navigation != navigation || tab.renderer != connection) return;
+    NSURL *documentURL = [NSURL URLWithString:tab.page.url];
+    if (![documentURL.scheme.lowercaseString isEqualToString:@"https"] || documentURL.host.length == 0) return;
+    for (NSString *assignment in writes) {
+        if (![assignment isKindOfClass:NSString.class] || assignment.length > 8192) continue;
+        gust_rust_set_document_cookie(tab.page.url.UTF8String, assignment.UTF8String);
+    }
+}
+
 - (NSArray *)consumePageCommands:(NSArray *)rows tab:(GustTab *)tab navigation:(uint64_t)navigation
                        connection:(NSXPCConnection *)connection {
     NSUInteger count = rows.count;
@@ -2352,8 +2637,14 @@ static NSRect inlineVideoRect(NSArray *entry) {
         if (![tail isKindOfClass:NSArray.class] || tail.count != 2) break;
         if ([tail[0] isEqual:@"module"]) {
             [self handleModuleImports:tail[1] tab:tab navigation:navigation connection:connection];
+        } else if ([tail[0] isEqual:@"errors"]) {
+            [self reportScriptErrors:tail[1] tab:tab navigation:navigation];
+        } else if ([tail[0] isEqual:@"script"]) {
+            [self handleScriptFetches:tail[1] tab:tab navigation:navigation connection:connection];
         } else if ([tail[0] isEqual:@"socket"]) {
             [self handleSocketCommands:tail[1] tab:tab navigation:navigation connection:connection];
+        } else if ([tail[0] isEqual:@"cookie"]) {
+            [self handleCookieWrites:tail[1] tab:tab navigation:navigation connection:connection];
         } else {
             break;
         }
@@ -2486,7 +2777,9 @@ static NSRect inlineVideoRect(NSArray *entry) {
             }
         });
     }];
-    [remote prepareHTML:page.body documentID:navigation scriptsAllowed:!page.restrictsScripts
+    [remote prepareHTML:page.body documentID:navigation documentURL:page.url csp:page.csp
+        cookies:GustDocumentCookies(page.url)
+        scriptsAllowed:!page.restrictsScripts
         stylesAllowed:!page.restrictsStyles reply:^(NSArray *requests, NSString *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (tab.navigation != navigation || ![self.tabs containsObject:tab]) {
@@ -2500,10 +2793,14 @@ static NSRect inlineVideoRect(NSArray *entry) {
             dispatch_group_t pending = dispatch_group_create();
             NSMutableDictionary<NSNumber *, NSArray *> *sources = [NSMutableDictionary dictionary];
             NSMutableArray<NSOperation *> *operations = [NSMutableArray array];
+            __block NSUInteger fetchedBytes = 0;
             for (NSArray *entry in requests) {
                 if (!IsResourceEntry(entry)) continue;
                 NSUInteger kind = [entry[1] unsignedIntegerValue];
-                if (kind > 3) continue;
+                if (kind > 5) continue;
+                // 4 and 5 are crossorigin scripts; the renderer is told they are plain scripts.
+                uint8_t cors = kind == 4 ? 1 : (kind == 5 ? 2 : 0);
+                if (cors) kind = 0;
                 NSData *src = [entry[2] dataUsingEncoding:NSUTF8StringEncoding];
                 if (src.length == 0 || src.length > (kind == 3 ? 256 * 1024 : 8192)) continue;
                 NSNumber *index = @(operations.count);
@@ -2523,12 +2820,24 @@ static NSRect inlineVideoRect(NSArray *entry) {
                     }
                     GustResourceResponse *response = [[GustResourceResponse alloc] init];
                     gust_rust_fetch_resource(page.url.UTF8String, src.bytes, src.length,
-                                              kind == 1, (__bridge void *)response);
+                                              kind == 1, cors, (__bridge void *)response);
                     if (response.source) {
                         NSArray *resource = kind == 0 && response.url
-                            ? @[entry[0], entry[1], response.source, response.url]
-                            : @[entry[0], entry[1], response.source];
-                        @synchronized (sources) { sources[index] = resource; }
+                            ? @[entry[0], @(kind), response.source, response.url]
+                            : @[entry[0], @(kind), response.source];
+                        NSUInteger length = [response.source lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+                        @synchronized (sources) {
+                            if (length <= maxResourceBytesPerPage - fetchedBytes) {
+                                fetchedBytes += length;
+                                sources[index] = resource;
+                            } else if (self.timing) {
+                                fprintf(stderr, "GUST_RESOURCE slot=%lu dropped: page resource budget exceeded\n",
+                                        [entry[0] unsignedLongValue]);
+                            }
+                        }
+                    } else if (self.timing && response.error) {
+                        fprintf(stderr, "GUST_RESOURCE slot=%lu error=%s\n", [entry[0] unsignedLongValue],
+                                response.error.UTF8String);
                     }
                 }];
                 operation.completionBlock = ^{ dispatch_group_leave(pending); };
@@ -2651,7 +2960,9 @@ static NSRect inlineVideoRect(NSArray *entry) {
             }
         });
     }];
-    [remote renderHTML:self.page.body documentID:self.navigation scriptsAllowed:!self.page.restrictsScripts
+    [remote renderHTML:self.page.body documentID:self.navigation
+        documentURL:self.page.url csp:self.page.csp cookies:GustDocumentCookies(self.page.url)
+        scriptsAllowed:!self.page.restrictsScripts
         stylesAllowed:!self.page.restrictsStyles resources:self.page.externalResources ?: @[]
                  width:width height:height scale:scale
                  scrollY:requestedScroll reply:reply];
@@ -2858,7 +3169,7 @@ static BOOL verifyRendererForm(id<GustRenderer> remote) {
     __block NSNumber *passwordNode;
     __block NSNumber *submitNode;
     __block NSNumber *cancelledNode;
-    [remote renderHTML:fixture documentID:3 scriptsAllowed:YES stylesAllowed:YES resources:@[]
+    [remote renderHTML:fixture documentID:3 documentURL:@"" csp:@"" cookies:@"" scriptsAllowed:YES stylesAllowed:YES resources:@[]
         width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
         (void)timing;
@@ -2959,7 +3270,7 @@ int gust_verify_renderer(const char *probePath) {
                          "<body><div id='box'></div>"
                          "<script>document.querySelector('title').textContent = 'Scripted recovery';</script>"
                        dataUsingEncoding:NSUTF8StringEncoding];
-        [next prepareHTML:body documentID:1 scriptsAllowed:YES stylesAllowed:YES
+        [next prepareHTML:body documentID:1 documentURL:@"" csp:@"" cookies:@"" scriptsAllowed:YES stylesAllowed:YES
             reply:^(NSArray *requests, NSString *error) {
             NSArray *entry = requests.firstObject;
             if (error || requests.count != 1 || !IsResourceEntry(entry) ||
@@ -2968,7 +3279,7 @@ int gust_verify_renderer(const char *probePath) {
                 return;
             }
             NSString *css = @"body { margin:0 } #box { width:100px; height:80px; background:#19324b }";
-            [next renderHTML:body documentID:1 scriptsAllowed:YES stylesAllowed:YES resources:@[@[entry[0], entry[1], css]]
+            [next renderHTML:body documentID:1 documentURL:@"" csp:@"" cookies:@"" scriptsAllowed:YES stylesAllowed:YES resources:@[@[entry[0], entry[1], css]]
                 width:200 height:100 scale:1 scrollY:0
                 reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *renderError) {
                     (void)links;
@@ -2991,7 +3302,7 @@ int gust_verify_renderer(const char *probePath) {
                             dataUsingEncoding:NSUTF8StringEncoding];
         uint64_t timerStart = nowNS();
         if (recovered) {
-            [next renderHTML:timerBody documentID:2 scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
+            [next renderHTML:timerBody documentID:2 documentURL:@"" csp:@"" cookies:@"" scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
                 reply:^(NSData *initial, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
                     (void)links;
                     if (error || initial.length != 200 * 100 * 4 || timing.count < 9 ||
@@ -3001,7 +3312,7 @@ int gust_verify_renderer(const char *probePath) {
                     }
                     int64_t delay = [timing[8] longLongValue];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                        [next renderHTML:timerBody documentID:2 scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
+                        [next renderHTML:timerBody documentID:2 documentURL:@"" csp:@"" cookies:@"" scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
                             reply:^(NSData *updated, NSArray *updatedLinks, NSArray *updatedTiming, NSString *updatedTitle, NSString *updatedError) {
                                 (void)updatedLinks;
                                 (void)updatedTiming;
@@ -3017,6 +3328,7 @@ int gust_verify_renderer(const char *probePath) {
         BOOL formVerified = recovered && verifyRendererForm(next);
         BOOL webVerified = recovered && verifyWebPlatform(next);
         BOOL importsVerified = recovered && verifyRendererDynamicImports(next);
+        BOOL insertedVerified = recovered && verifyRendererInsertedScripts(next);
         [connection invalidate];
         fprintf(stderr, "Renderer recovery and linked stylesheet frame %s.\n",
                 recovered ? "verified" : "failed");
@@ -3026,6 +3338,8 @@ int gust_verify_renderer(const char *probePath) {
                 webVerified ? "verified" : "failed");
         fprintf(stderr, "Renderer dynamic module imports %s.\n",
                 importsVerified ? "verified" : "failed");
-        return recovered && timerVerified && formVerified && webVerified && importsVerified ? 0 : 1;
+        fprintf(stderr, "Renderer inserted scripts %s.\n", insertedVerified ? "verified" : "failed");
+        return recovered && timerVerified && formVerified && webVerified && importsVerified &&
+            insertedVerified ? 0 : 1;
     }
 }

@@ -6,6 +6,22 @@ everything is under "Unreleased" and the version in `Cargo.toml` (0.1.0) is a pl
 
 ## [Unreleased]
 
+### Added (YouTube milestone M0: script policy and load pipeline)
+
+- Pages with a `Content-Security-Policy` now run their scripts under the policy instead of none:
+  `script-src` with nonces, hashes, `strict-dynamic` and `unsafe-*`, meta CSP, and Subresource
+  Integrity. Scripts are ordered blocking, then defer/module, then async; the 8-script cap is gone.
+- Scripts and stylesheets may come from any HTTPS origin without credentials (not from private
+  networks for a public page); limits are 16 MiB per script and 48 MiB per page. `crossorigin`
+  scripts get a CORS check. Scripts inserted at run time with `createElement('script')` now run.
+- An in-memory cookie jar (SameSite Lax default, prefixes, limits, public-suffix-aware, no
+  third-party cookies) and a `document.cookie` bridge; an explicit, configurable `User-Agent`
+  (`GUST_USER_AGENT`, `GUST_UA_SITES`) reported as `navigator.userAgent`.
+- `gust_net::fetch`: a Rust `fetch(request) -> response` with CORS, preflight, credentials modes,
+  redirect modes and referrer policies (not yet exposed to script).
+- `gust report <https-url>`, `GUST_SCRIPT` lines under `GUST_TIMING=1` in window mode, and
+  `scripts_blocked` / `scripts_failed` verdicts in `tools/compat/compat_corpus.py`.
+
 ### Changed
 
 - The repository is now a Cargo workspace: `gust-js`, `gust-render`, `gust-net`, `gust-ext` and the

@@ -5,6 +5,7 @@
 //! `apple.rs` holds the Rust side of the Objective-C boundary (see `docs/ARCHITECTURE.md`).
 
 mod apple;
+mod report;
 
 use gust_js as js;
 use gust_net::{net, socket};
@@ -16,7 +17,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 const DEFAULT_URL: &str = "https://example.com/";
-const USAGE: &str = "Usage: gust js <script-file>\n       gust fetch <https-url>\n       gust browse [https-url]\n       gust socket <wss-url> <https-origin> [text]\n       gust measure <html-file> [width height scale]\n       gust screenshot <html-file> <png-file> [width height scale]\n       gust session <html-file> [width height scale]";
+const USAGE: &str = "Usage: gust js <script-file>\n       gust fetch <https-url>\n       gust report <https-url>\n       gust browse [https-url]\n       gust socket <wss-url> <https-origin> [text]\n       gust measure <html-file> [width height scale]\n       gust screenshot <html-file> <png-file> [width height scale]\n       gust session <html-file> [width height scale]";
 
 fn main() -> ExitCode {
     let started = Instant::now();
@@ -50,6 +51,7 @@ fn run(started: Instant) -> Result<(), String> {
     match args.as_slice() {
         [command, path] if command == "js" => javascript(path),
         [command, url] if command == "fetch" => fetch(url, started),
+        [command, url] if command == "report" => report::run(url),
         [command, url, origin, payload @ ..] if command == "socket" && payload.len() <= 1 => {
             verify_socket(url, origin, payload.first().map(String::as_str))
         }

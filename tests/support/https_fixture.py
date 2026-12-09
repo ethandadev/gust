@@ -8,12 +8,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 
 
+CORS_LOG = []
+CORS_LOCK = threading.Lock()
 BODY = b"gust fixture\x00\xff\r\n"
 SCRIPT = "print('Crossing 港');\n".encode("utf-8")
 STYLESHEET = "body::before { content: '港'; }\n".encode("utf-8")
-SUBRESOURCE_LIMIT = 256 * 1024
+SCRIPT_LIMIT = 16 * 1024 * 1024
+STYLESHEET_LIMIT = 2 * 1024 * 1024
 ENFORCING_POLICIES = {
     "self": ["default-src 'none'; style-src  'self'; script-src 'none'"],
     "elem": ["style-src 'none'; STYLE-SRC-ELEM 'SELF'"],
@@ -67,8 +71,86 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def cors(self, body=b""):
+        """/cors/<name>?acao=..&acac=..&acam=..&acah=..&maxage=..&expose=..&redirect=..&setcookie=..
+
+        Answers with whatever CORS headers the query asks for and echoes what it saw, so tests can
+        check both what the client sent and what it was allowed to read. /cors-log lists every
+        request received since /cors-reset."""
+        url = urllib.parse.urlsplit(self.path)
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(url.query).items()}
+        origin = self.headers.get("Origin")
+        with CORS_LOCK:
+            CORS_LOG.append(
+                f"{self.command} {url.path} origin={origin or ''} "
+                f"cookie={self.headers.get('Cookie', '')} referer={self.headers.get('Referer', '')} "
+                f"acrm={self.headers.get('Access-Control-Request-Method', '')} "
+                f"acrh={self.headers.get('Access-Control-Request-Headers', '')}"
+            )
+        headers = []
+        acao = query.get("acao")
+        if acao is not None:
+            headers.append(("Access-Control-Allow-Origin", origin or "" if acao == "origin" else acao))
+        for key, name in (("acac", "Access-Control-Allow-Credentials"),
+                          ("acam", "Access-Control-Allow-Methods"),
+                          ("acah", "Access-Control-Allow-Headers"),
+                          ("maxage", "Access-Control-Max-Age"),
+                          ("expose", "Access-Control-Expose-Headers")):
+            if key in query:
+                headers.append((name, query[key]))
+        headers.append(("X-Open", "open"))
+        headers.append(("X-Secret", "secret"))
+        if "setcookie" in query:
+            headers.append(("Set-Cookie", query["setcookie"]))
+        if self.command == "OPTIONS":
+            self.html(int(query.get("pstatus", 204)), b"", headers)
+            return
+        if "redirect" in query:
+            headers.append(("Location", query["redirect"]))
+            self.html(int(query.get("rstatus", 302)), b"", headers)
+            return
+        if "js" in query:
+            script = b"// cors script\n"
+            self.send_response(200)
+            self.send_header("Content-Type", query.get("ctype", "text/javascript"))
+            self.send_header("Content-Length", str(len(script)))
+            for name, value in headers:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(script)
+            return
+        text = (f"{self.command} cookie={self.headers.get('Cookie', '')} origin={origin or ''} "
+                f"referer={self.headers.get('Referer', '')} ct={self.headers.get('Content-Type', '')} "
+                f"auth={self.headers.get('Authorization', '')} body={body.decode()}")
+        self.html(200, text.encode(), headers)
+
+    def do_OPTIONS(self):
+        if self.path.startswith("/cors/"):
+            self.cors()
+        else:
+            self.html(405, b"")
+
+    def do_PUT(self):
+        self.do_other()
+
+    def do_DELETE(self):
+        self.do_other()
+
+    def do_PATCH(self):
+        self.do_other()
+
+    def do_other(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/cors/"):
+            self.cors(body)
+        else:
+            self.html(405, b"")
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/cors/"):
+            self.cors(body)
+            return
         origin = f"https://localhost:{self.server.server_port}"
         if self.path == "/form-post" and self.headers.get("Origin") == origin and \
                 self.headers.get("Content-Type") == "application/x-www-form-urlencoded" and \
@@ -82,6 +164,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.html(401, b"Sign-in failed")
 
     def do_GET(self):
+        if self.path.startswith("/cors/"):
+            self.cors()
+            return
+        if self.path == "/cors-log":
+            with CORS_LOCK:
+                self.html(200, "\n".join(CORS_LOG).encode())
+            return
+        if self.path == "/cors-reset":
+            with CORS_LOCK:
+                CORS_LOG.clear()
+            self.html(200, b"ok")
+            return
         if self.path == "/form-start":
             self.html(200, b"<form method='post' action='/form-post'><input name='email'>"
                       b"<input name='password' type='password'><button>Sign in</button></form>",
@@ -98,9 +192,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/downgrade": "http://127.0.0.1:1/",
             "/outside": "https://127.0.0.2:1/",
             "/script-redirect": "/assets/main.js",
-            "/script-other-port": "https://localhost:1/assets/main.js",
+            "/script-other-port": f"https://alt.localhost:{self.server.server_port}/assets/main.js",
+            "/script-refused": "https://localhost:1/assets/main.js",
             "/stylesheet-redirect": "/assets/main.css",
-            "/stylesheet-other-port": "https://localhost:1/assets/main.css",
+            "/stylesheet-other-port": f"https://alt.localhost:{self.server.server_port}/assets/main.css",
         }
         if self.path in redirects:
             self.send_response(302)
@@ -109,8 +204,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if self.path == "/assets/echo-cookie.js":
+            body = ("// cookie: " + self.headers.get("Cookie", "") + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if self.path.startswith("/assets/"):
             self.send_subresource()
+            return
+
+        # Cookie routes. Every host name the fixture answers to serves them, so a test can set
+        # cookies on localhost and on alt.localhost (a different site) separately.
+        if self.path == "/cookie-set":
+            self.html(200, b"set", [
+                ("Set-Cookie", "plain=1; Path=/"),
+                ("Set-Cookie", "strict=2; Path=/; SameSite=Strict"),
+                ("Set-Cookie", "open=3; Path=/; SameSite=None; Secure"),
+                ("Set-Cookie", "hidden=4; Path=/; HttpOnly"),
+                ("Set-Cookie", "dated=5; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT"),
+                ("Set-Cookie", "__Host-pinned=6; Path=/; Secure"),
+                ("Set-Cookie", "__Secure-bad=7; Path=/"),
+                ("Set-Cookie", "wide=8; Path=/; Domain=com"),
+            ])
+            return
+        if self.path == "/cookie-echo":
+            self.html(200, self.headers.get("Cookie", "").encode())
+            return
+        if self.path in ("/cookie-redirect", "/cookie-cross"):
+            target = "/cookie-echo"
+            if self.path == "/cookie-cross":
+                target = f"https://alt.localhost:{self.server.server_port}/cookie-echo"
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Set-Cookie", "hop=1; Path=/; SameSite=Lax")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if self.path == "/echo-headers":
+            body = "".join(f"{name}: {value}\n" for name, value in self.headers.items()).encode()
+            self.html(200, body)
             return
 
         self.send_response(404 if self.path == "/missing" else 200)
@@ -132,6 +269,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def send_subresource(self):
         name = Path(self.path).stem
         stylesheet = self.path.endswith(".css")
+        limit = STYLESHEET_LIMIT if stylesheet else SCRIPT_LIMIT
         body = STYLESHEET if stylesheet else SCRIPT
         media_type = "Text/CSS" if stylesheet else "Text/JavaScript"
         mime = f"{media_type}; charset=utf-8"
@@ -152,15 +290,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = b"\xff"
         elif name == "oversized":
             body = b""
-            length = SUBRESOURCE_LIMIT + 1
+            length = limit + 1
         elif name == "small-compressed":
             body = gzip.compress(body)
             encoding = "gzip"
         elif name == "large-compressed":
-            body = gzip.compress(b"x" * (SUBRESOURCE_LIMIT + 1))
+            body = gzip.compress(b"x" * (limit + 1))
             encoding = "gzip"
         elif name == "max-compressed":
-            body = gzip.compress(b"x" * SUBRESOURCE_LIMIT)
+            body = gzip.compress(b"x" * limit)
             encoding = "gzip"
 
         self.send_response(status)
@@ -191,7 +329,7 @@ keyUsage = critical,keyCertSign,cRLSign
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost
+subjectAltName = DNS:localhost,DNS:alt.localhost
 """,
         encoding="utf-8",
     )

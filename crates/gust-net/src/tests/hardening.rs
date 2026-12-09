@@ -470,13 +470,8 @@ fn scripts_require_valid_same_origin_https_before_connecting() {
         "",
         "http://localhost:9977/script.js",
         "https://user@localhost:9977/script.js",
-        "https://127.0.0.1:9977/script.js",
-        "https://localhost:9988/script.js",
-        "https://localhost/script.js",
         "javascript:print(0)",
-        "//127.0.0.1:9977/script.js",
-        // A trailing dot and escaped letters are different origins from the document.
-        "https://localhost.:9977/script.js",
+        // Escaped letters in a host could be read differently by two components.
         "https://%6cocalhost:9977/script.js",
         "https://localhost%2e:9977/script.js",
         "https://localhost:09977x/script.js",
@@ -486,9 +481,9 @@ fn scripts_require_valid_same_origin_https_before_connecting() {
         "file:///etc/passwd",
     ] {
         let error = fetch_script(document, src)
-            .expect_err("off-origin or invalid script URL")
+            .expect_err("invalid script URL")
             .to_string();
-        assert!(error.contains("script URL must share"), "{src}: {error}");
+        assert!(error.contains("absolute HTTPS URL"), "{src}: {error}");
     }
 
     for document in [
@@ -514,6 +509,7 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
         "main.js",
         "  main.js  ",
         "/script-redirect",
+        "/script-other-port",
         "/assets/small-compressed.js",
         "/assets/quoted-mime.js",
         &format!("//LOCALHOST:{}/assets/main.js", fixture.port),
@@ -523,15 +519,9 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
             expected
         );
     }
-    assert_eq!(script("max-compressed.js").unwrap().len(), 256 * 1024);
+    assert_eq!(script("max-compressed.js").unwrap().len(), 16 * 1024 * 1024);
 
     for (src, kind, detail) in [
-        (
-            "/script-other-port",
-            ErrorKind::Blocked,
-            "script redirect must stay",
-        ),
-        ("/outside", ErrorKind::Blocked, "script redirect must stay"),
         (
             "/downgrade",
             ErrorKind::RedirectBlocked,
@@ -550,8 +540,8 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
             "JavaScript Content-Type",
         ),
         ("bad-utf8.js", ErrorKind::BadResponse, "valid UTF-8"),
-        ("oversized.js", ErrorKind::TooLarge, "256 KiB"),
-        ("large-compressed.js", ErrorKind::TooLarge, "256 KiB"),
+        ("oversized.js", ErrorKind::TooLarge, "16 MiB"),
+        ("large-compressed.js", ErrorKind::TooLarge, "16 MiB"),
     ] {
         let error = script(src).expect_err("script must be rejected");
         assert_eq!(error.kind, kind, "{src}: {error}");
@@ -663,10 +653,13 @@ fn never_stores_what_the_server_forbids_or_cannot_be_reused() {
 fn cached_pages_keep_their_security_headers_and_scripts_are_checked_again() {
     let fixture = Fixture::start();
     let url = fixture.cache_url("csp");
-    assert!(fixture.fetch_url(&url).unwrap().restricts_scripts);
+    let first = fixture.fetch_url(&url).unwrap();
+    assert_eq!(first.csp, "script-src 'none'");
+    assert!(!first.restricts_scripts);
     let cached = fixture.fetch_url(&url).unwrap();
     assert_eq!(cached.cache, CacheState::Fresh);
-    assert!(cached.restricts_scripts);
+    assert_eq!(cached.csp, "script-src 'none'");
+    assert!(!cached.restricts_scripts);
 
     // A cacheable script is downloaded once.
     for _ in 0..3 {
