@@ -36,6 +36,22 @@ unsafe extern "C" {
         identifier: *const c_char,
         out: *mut NativeInfo,
     ) -> c_int;
+    fn gust_downloads_pause(manager: *mut c_void, identifier: *const c_char) -> c_int;
+    fn gust_downloads_resume(manager: *mut c_void, identifier: *const c_char) -> c_int;
+    fn gust_downloads_cancel(manager: *mut c_void, identifier: *const c_char) -> c_int;
+    fn gust_downloads_retry(manager: *mut c_void, identifier: *const c_char) -> c_int;
+    fn gust_downloads_remove(
+        manager: *mut c_void,
+        identifier: *const c_char,
+        trash_file: c_int,
+    ) -> c_int;
+    fn gust_downloads_clear_finished(manager: *mut c_void);
+    fn gust_downloads_reveal(manager: *mut c_void, identifier: *const c_char) -> c_int;
+    fn gust_downloads_set_reveal_callback(
+        manager: *mut c_void,
+        callback: Option<extern "C" fn(*const c_char, *mut c_void)>,
+        context: *mut c_void,
+    );
     fn gust_downloads_list_json(manager: *mut c_void) -> *mut c_char;
     fn gust_downloads_free_string(text: *mut c_char);
     fn gust_download_sanitize_filename(name: *const c_char, out: *mut c_char, capacity: usize)
@@ -261,6 +277,64 @@ impl Manager {
             error: text(&raw.error),
             mime_type: text(&raw.mime_type),
         })
+    }
+
+    /// Keeps the partial file; `resume` continues it. False if the state does not allow it.
+    pub fn pause(&self, id: &str) -> bool {
+        let id = c_string(id);
+        // SAFETY: `id` is a valid NUL terminated string for the call.
+        unsafe { gust_downloads_pause(self.0, id.as_ptr()) != 0 }
+    }
+
+    pub fn resume(&self, id: &str) -> bool {
+        let id = c_string(id);
+        // SAFETY: as in `pause`.
+        unsafe { gust_downloads_resume(self.0, id.as_ptr()) != 0 }
+    }
+
+    /// Stops the transfer and deletes the partial file; the entry stays listed.
+    pub fn cancel(&self, id: &str) -> bool {
+        let id = c_string(id);
+        // SAFETY: as in `pause`.
+        unsafe { gust_downloads_cancel(self.0, id.as_ptr()) != 0 }
+    }
+
+    pub fn retry(&self, id: &str) -> bool {
+        let id = c_string(id);
+        // SAFETY: as in `pause`.
+        unsafe { gust_downloads_retry(self.0, id.as_ptr()) != 0 }
+    }
+
+    /// Removes the entry. A finished file is kept unless `trash_file` moves it to the Trash.
+    pub fn remove(&self, id: &str, trash_file: bool) -> bool {
+        let id = c_string(id);
+        // SAFETY: as in `pause`.
+        unsafe { gust_downloads_remove(self.0, id.as_ptr(), c_int::from(trash_file)) != 0 }
+    }
+
+    /// Removes completed, failed and cancelled entries (finished files stay on disk).
+    pub fn clear_finished(&self) {
+        // SAFETY: the handle is valid for the lifetime of `self`.
+        unsafe { gust_downloads_clear_finished(self.0) };
+    }
+
+    /// Asks Finder to show the file. False when only the folder could be shown.
+    pub fn reveal(&self, id: &str) -> bool {
+        let id = c_string(id);
+        // SAFETY: as in `pause`.
+        unsafe { gust_downloads_reveal(self.0, id.as_ptr()) != 0 }
+    }
+
+    /// Replaces the Finder call; the callback runs on the manager's event queue.
+    ///
+    /// # Safety
+    /// As for `set_event_callback`.
+    pub unsafe fn set_reveal_callback(
+        &self,
+        callback: Option<extern "C" fn(*const c_char, *mut c_void)>,
+        context: *mut c_void,
+    ) {
+        unsafe { gust_downloads_set_reveal_callback(self.0, callback, context) };
     }
 
     /// JSON array describing every download.

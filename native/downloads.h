@@ -104,6 +104,29 @@ typedef void (^GustDownloadEventHandler)(GustDownloadItem *item, GustDownloadEve
                                      error:(NSError **)error;
 - (NSArray<GustDownloadItem *> *)downloads;  // oldest first
 - (GustDownloadItem *)downloadWithIdentifier:(NSString *)identifier;
+
+// Controls. Each returns NO when the download does not exist or is in a state where the
+// action makes no sense (for example pausing a finished download).
+// Keeps the partial file; a later resume continues from it when the server allows.
+- (BOOL)pauseDownload:(NSString *)identifier;
+// Paused or failed downloads. Sends Range + If-Range when the partial file can be
+// continued, otherwise starts again from the first byte.
+- (BOOL)resumeDownload:(NSString *)identifier;
+// Stops and deletes the partial file. The entry stays so it can be retried or removed.
+- (BOOL)cancelDownload:(NSString *)identifier;
+// Failed or cancelled downloads: continues the partial file if possible, else restarts.
+- (BOOL)retryDownload:(NSString *)identifier;
+// Removes the entry from the list. Stops it first and deletes its partial file. A
+// finished file stays put unless `trashFile` is YES, which moves it to the Trash.
+- (BOOL)removeDownload:(NSString *)identifier trashFile:(BOOL)trashFile;
+// Removes every completed, failed and cancelled entry. Finished files stay on disk.
+- (void)clearFinished;
+// Shows the file (or its partial file, or the folder) in Finder. Returns NO when the
+// exact file is gone and the folder was shown instead.
+- (BOOL)revealDownloadInFinder:(NSString *)identifier;
+// Replaces the Finder call (tests, or embedding apps). Runs on the callback queue.
+@property(copy) void (^revealHandler)(NSURL *fileURL);
+
 // Stops all transfers, keeps partial files and writes the list. Call before releasing a
 // manager; the session retains it until then.
 - (void)invalidate;
@@ -201,6 +224,18 @@ int gust_downloads_start(GustDownloadManagerRef manager, const char *url, const 
                          size_t error_capacity);
 int gust_downloads_info(GustDownloadManagerRef manager, const char *identifier,
                         GustDownloadInfo *out);
+int gust_downloads_pause(GustDownloadManagerRef manager, const char *identifier);
+int gust_downloads_resume(GustDownloadManagerRef manager, const char *identifier);
+int gust_downloads_cancel(GustDownloadManagerRef manager, const char *identifier);
+int gust_downloads_retry(GustDownloadManagerRef manager, const char *identifier);
+int gust_downloads_remove(GustDownloadManagerRef manager, const char *identifier, int trash_file);
+void gust_downloads_clear_finished(GustDownloadManagerRef manager);
+// Asks Finder to show the file (main queue). Returns 0 if only the folder could be shown.
+int gust_downloads_reveal(GustDownloadManagerRef manager, const char *identifier);
+// Called with the path that would be revealed, on the event queue. Replaces Finder.
+typedef void (*GustDownloadRevealCallback)(const char *path, void *context);
+void gust_downloads_set_reveal_callback(GustDownloadManagerRef manager,
+                                        GustDownloadRevealCallback callback, void *context);
 // Malloc'd JSON array of every download; release with gust_downloads_free_string.
 char *gust_downloads_list_json(GustDownloadManagerRef manager);
 void gust_downloads_free_string(char *text);

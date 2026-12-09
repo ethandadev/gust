@@ -530,3 +530,244 @@ fn delivers_progress_and_state_events_as_json() {
     let list = manager.list_json();
     assert!(list.starts_with('[') && list.contains("\"filename\":\"events.bin\""), "{list}");
 }
+
+fn partial_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+}
+
+/// Waits until at least `bytes` have been received while the download is running.
+fn wait_for_bytes(manager: &Manager, id: &str, bytes: i64) {
+    wait_until(&format!("{bytes} bytes"), || {
+        let info = manager.info(id).expect("info");
+        assert_ne!(info.state, State::Failed, "failed: {}", info.error);
+        info.received >= bytes
+    });
+}
+
+#[test]
+fn pause_keeps_the_partial_file_and_resume_continues_with_a_range_request() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("pause");
+    let manager = manager_for(&fixture, &directory);
+    let size = 2_000_000;
+    let path = format!("/file/{size}?chunk=50000&delay=40&lm=1&cd=attachment%3B%20filename%3Dpause.bin");
+    let id = manager.start(&fixture.url(&path), None).expect("start");
+
+    wait_for_bytes(&manager, &id, 300_000);
+    assert!(manager.pause(&id));
+    let paused = manager.info(&id).expect("info");
+    assert_eq!(paused.state, State::Paused);
+    assert!(paused.resumable);
+    // The file on disk holds exactly the bytes counted, and nothing more arrives.
+    let partial = directory.join("pause.bin.download");
+    assert_eq!(partial_size(&partial), paused.received as u64);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(partial_size(&partial), paused.received as u64);
+    assert_eq!(manager.info(&id).expect("info").state, State::Paused);
+    assert!(!manager.pause(&id), "pausing twice is refused");
+
+    assert!(manager.resume(&id));
+    let done = wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(done.received, size as i64);
+    assert_eq!(std::fs::read(directory.join("pause.bin")).expect("read"), expected(size));
+    assert_eq!(directory.files(), ["pause.bin"]);
+    assert!(done.quarantined);
+
+    // The second request asked for the rest, guarded by the strong validator.
+    let requests = fixture.requests();
+    let resumed = requests
+        .iter()
+        .find(|line| line.contains(&format!("range=bytes={}-", paused.received)))
+        .unwrap_or_else(|| panic!("no Range request for {} in {requests:?}", paused.received));
+    assert!(resumed.contains(&format!("if-range=\"fixture-{size}-0\"")), "{resumed}");
+}
+
+#[test]
+fn retry_resumes_a_dropped_connection_from_where_it_stopped() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("retry");
+    let manager = manager_for(&fixture, &directory);
+    let size = 300_000;
+    let id = manager
+        .start(&fixture.url(&format!("/file/{size}?break=120000&cd=attachment%3B%20filename%3Dretry.bin")), None)
+        .expect("start");
+    let failed = wait_for_state(&manager, &id, State::Failed);
+    assert_eq!(failed.received, 120_000);
+    assert!(failed.resumable);
+    assert!(directory.join("retry.bin.download").exists());
+
+    assert!(manager.retry(&id));
+    let done = wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(done.filename, "retry.bin");
+    assert_eq!(std::fs::read(directory.join("retry.bin")).expect("read"), expected(size));
+    assert!(fixture.requests().iter().any(|line| line.contains("range=bytes=120000-")));
+    assert!(done.error.is_empty());
+}
+
+#[test]
+fn resume_starts_over_when_the_server_ignores_range() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("noranges");
+    let manager = manager_for(&fixture, &directory);
+    let size = 1_500_000;
+    let id = manager
+        .start(&fixture.url(&format!("/file/{size}?ranges=0&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dfull.bin")), None)
+        .expect("start");
+    wait_for_bytes(&manager, &id, 200_000);
+    assert!(manager.pause(&id));
+    assert!(manager.resume(&id));
+    let done = wait_for_state(&manager, &id, State::Completed);
+    // Restarted from byte zero: no duplicated or missing bytes.
+    assert_eq!(done.received, size as i64);
+    assert_eq!(std::fs::read(directory.join("full.bin")).expect("read"), expected(size));
+}
+
+#[test]
+fn resume_downloads_the_new_content_when_the_file_changed() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("changed");
+    let manager = manager_for(&fixture, &directory);
+    let size = 1_500_000;
+    let id = manager
+        .start(&fixture.url(&format!("/file/{size}?versioned=1&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dchanged.bin")), None)
+        .expect("start");
+    wait_for_bytes(&manager, &id, 200_000);
+    assert!(manager.pause(&id));
+    fixture.curl("/__bump");
+    assert!(manager.resume(&id));
+    let done = wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(done.received, size as i64);
+    // If-Range no longer matched, so the server sent version 1 from the start.
+    assert_eq!(std::fs::read(directory.join("changed.bin")).expect("read"), expected_version(size, 1));
+}
+
+#[test]
+fn resume_without_a_validator_restarts_instead_of_guessing() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("novalidator");
+    let manager = manager_for(&fixture, &directory);
+    let size = 1_500_000;
+    let id = manager
+        .start(&fixture.url(&format!("/file/{size}?etag=0&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dplain.bin")), None)
+        .expect("start");
+    wait_for_bytes(&manager, &id, 200_000);
+    assert!(manager.pause(&id));
+    assert!(!manager.info(&id).expect("info").resumable);
+    assert!(manager.resume(&id));
+    wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(std::fs::read(directory.join("plain.bin")).expect("read"), expected(size));
+    assert!(
+        fixture.requests().iter().all(|line| line.contains("range=-")),
+        "a Range header was sent without a validator: {:?}",
+        fixture.requests()
+    );
+}
+
+#[test]
+fn cancel_deletes_the_partial_file_and_retry_downloads_again() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("cancel");
+    let manager = manager_for(&fixture, &directory);
+    let size = 1_000_000;
+    let id = manager
+        .start(&fixture.url(&format!("/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dcancel.bin")), None)
+        .expect("start");
+    wait_for_bytes(&manager, &id, 100_000);
+    assert!(manager.cancel(&id));
+    let cancelled = manager.info(&id).expect("info");
+    assert_eq!(cancelled.state, State::Cancelled);
+    assert!(directory.files().is_empty(), "files left: {:?}", directory.files());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(directory.files().is_empty(), "late bytes were written: {:?}", directory.files());
+    assert!(!manager.cancel(&id), "cancelling twice is refused");
+    assert!(!manager.pause(&id));
+
+    assert!(manager.retry(&id));
+    let done = wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(done.received, size as i64);
+    assert_eq!(std::fs::read(directory.join("cancel.bin")).expect("read"), expected(size));
+    assert!(!manager.retry(&id), "a finished download cannot be retried");
+    assert!(!manager.cancel(&id));
+    assert!(!manager.resume(&id));
+}
+
+#[test]
+fn remove_forgets_entries_and_only_trashes_files_when_asked() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("remove");
+    let manager = manager_for(&fixture, &directory);
+    let url = |name: &str, extra: &str| {
+        fixture.url(&format!("/file/200000?{extra}cd=attachment%3B%20filename%3D{name}"))
+    };
+
+    let kept = manager.start(&url("kept.bin", ""), None).expect("kept");
+    wait_for_state(&manager, &kept, State::Completed);
+    assert!(manager.remove(&kept, false));
+    assert!(manager.info(&kept).is_none());
+    assert!(directory.join("kept.bin").exists(), "removing an entry must not delete the file");
+
+    let trashed = manager.start(&url("trashed.bin", ""), None).expect("trashed");
+    wait_for_state(&manager, &trashed, State::Completed);
+    assert!(manager.remove(&trashed, true));
+    assert!(!directory.join("trashed.bin").exists());
+
+    let running = manager.start(&url("running.bin", "chunk=20000&delay=30&"), None).expect("running");
+    wait_for_bytes(&manager, &running, 40_000);
+    assert!(manager.remove(&running, false));
+    assert!(manager.info(&running).is_none());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(directory.files(), ["kept.bin"], "a removed download leaves no partial file");
+
+    assert!(!manager.remove("no-such-id", false));
+    assert!(manager.info("no-such-id").is_none());
+
+    let failed = manager.start(&fixture.url("/status/500"), None).expect("failed");
+    wait_for_state(&manager, &failed, State::Failed);
+    let other = manager.start(&url("other.bin", ""), None).expect("other");
+    wait_for_state(&manager, &other, State::Completed);
+    manager.clear_finished();
+    assert_eq!(manager.list_json(), "[]");
+    assert_eq!(directory.files(), ["kept.bin", "other.bin"]);
+}
+
+extern "C" fn collect_reveal(path: *const std::ffi::c_char, context: *mut c_void) {
+    // SAFETY: the native side passes a valid NUL terminated string for this call.
+    let text = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    // SAFETY: `context` is the Arc raw pointer owned by the test.
+    let sink = unsafe { &*(context as *const Mutex<Vec<String>>) };
+    sink.lock().expect("reveals").push(text);
+}
+
+#[test]
+fn reveal_in_finder_targets_the_file_the_partial_file_or_the_folder() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("reveal");
+    let manager = manager_for(&fixture, &directory);
+    let sink = Arc::new(Mutex::new(Vec::<String>::new()));
+    // SAFETY: `sink` outlives every callback; the callback is cleared before it drops.
+    unsafe { manager.set_reveal_callback(Some(collect_reveal), Arc::as_ptr(&sink) as *mut c_void) };
+
+    let slow = manager
+        .start(&fixture.url("/file/1000000?chunk=20000&delay=30&cd=attachment%3B%20filename%3Dshow.bin"), None)
+        .expect("start");
+    wait_for_bytes(&manager, &slow, 20_000);
+    assert!(manager.reveal(&slow));
+    let partial = directory.join("show.bin.download").to_string_lossy().into_owned();
+    wait_until("partial reveal", || sink.lock().expect("reveals").len() == 1);
+    assert_eq!(sink.lock().expect("reveals")[0], partial);
+
+    assert!(manager.cancel(&slow));
+    assert!(!manager.reveal(&slow), "no file left: only the folder is shown");
+    wait_until("folder reveal", || sink.lock().expect("reveals").len() == 2);
+    assert_eq!(sink.lock().expect("reveals")[1], directory.path().to_string_lossy());
+
+    let done = manager.start(&fixture.url("/file/100?cd=attachment%3B%20filename%3Ddone.bin"), None).expect("start");
+    let info = wait_for_state(&manager, &done, State::Completed);
+    assert!(manager.reveal(&done));
+    wait_until("file reveal", || sink.lock().expect("reveals").len() == 3);
+    assert_eq!(sink.lock().expect("reveals")[2], info.path);
+
+    assert!(!manager.reveal("no-such-id"));
+    // SAFETY: clearing the callback makes the context unused.
+    unsafe { manager.set_reveal_callback(None, std::ptr::null_mut()) };
+}

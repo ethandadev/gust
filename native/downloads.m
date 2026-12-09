@@ -503,6 +503,7 @@ int gust_download_should_handle_response(const char *content_type, const char *c
 // Downloads
 // ===========================================================================
 
+#import <AppKit/AppKit.h>
 #import <Security/Security.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1520,6 +1521,148 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
 }
 
+// ---- Controls --------------------------------------------------------------
+
+// Runs `block` with the item on the manager queue; NO when there is no such download.
+- (BOOL)withItem:(NSString *)identifier do:(BOOL (^)(GustDownloadItem *item))block {
+    __block BOOL result = NO;
+    [self sync:^{
+        GustDownloadItem *item = [self itemLocked:identifier];
+        result = item != nil && !self->_invalidated && block(item);
+    }];
+    return result;
+}
+
+- (BOOL)pauseDownload:(NSString *)identifier {
+    return [self withItem:identifier do:^BOOL(GustDownloadItem *item) {
+        if (item.state != GustDownloadStateDownloading && item.state != GustDownloadStateQueued) {
+            return NO;
+        }
+        // Closing the file here, on the queue that writes it, means no byte can land after
+        // the pause and the file size equals receivedBytes.
+        [self stopTaskLocked:item];
+        [self closeFileLocked:item];
+        item.state = GustDownloadStatePaused;
+        [self changedLocked:item];
+        return YES;
+    }];
+}
+
+- (BOOL)requeueLocked:(GustDownloadItem *)item {
+    item.state = GustDownloadStateQueued;
+    item.error = nil;
+    item.restarted = NO;
+    [self changedLocked:item];
+    return YES;
+}
+
+- (BOOL)resumeDownload:(NSString *)identifier {
+    return [self withItem:identifier do:^BOOL(GustDownloadItem *item) {
+        if (item.state != GustDownloadStatePaused && item.state != GustDownloadStateFailed) {
+            return NO;
+        }
+        return [self requeueLocked:item];
+    }];
+}
+
+- (BOOL)retryDownload:(NSString *)identifier {
+    return [self withItem:identifier do:^BOOL(GustDownloadItem *item) {
+        if (item.state != GustDownloadStateFailed && item.state != GustDownloadStateCancelled) {
+            return NO;
+        }
+        return [self requeueLocked:item];
+    }];
+}
+
+- (BOOL)cancelDownload:(NSString *)identifier {
+    return [self withItem:identifier do:^BOOL(GustDownloadItem *item) {
+        if (item.state == GustDownloadStateCompleted || item.state == GustDownloadStateCancelled) {
+            return NO;
+        }
+        [self stopTaskLocked:item];
+        [self discardPartialLocked:item];  // closes the file and deletes it
+        item.state = GustDownloadStateCancelled;
+        item.error = nil;
+        [self changedLocked:item];
+        return YES;
+    }];
+}
+
+- (BOOL)removeDownload:(NSString *)identifier trashFile:(BOOL)trashFile {
+    return [self withItem:identifier do:^BOOL(GustDownloadItem *item) {
+        [self stopTaskLocked:item];
+        [self closeFileLocked:item];
+        if (item.state == GustDownloadStateCompleted) {
+            if (trashFile && item.filename.length) {
+                [[NSFileManager defaultManager] trashItemAtURL:[NSURL fileURLWithPath:item.destinationPath]
+                                              resultingItemURL:nil
+                                                         error:NULL];
+            }
+        } else if (item.filename.length) {
+            unlink(item.partialPath.fileSystemRepresentation);
+        }
+        [self->_items removeObject:item];
+        [self emitLocked:item kind:GustDownloadEventRemoved];
+        [self saveLocked];
+        [self scheduleLocked];
+        return YES;
+    }];
+}
+
+- (void)clearFinished {
+    [self sync:^{
+        for (GustDownloadItem *item in [self->_items copy]) {
+            if (item.state == GustDownloadStateCompleted || item.state == GustDownloadStateFailed ||
+                item.state == GustDownloadStateCancelled) {
+                if (item.state != GustDownloadStateCompleted && item.filename.length) {
+                    unlink(item.partialPath.fileSystemRepresentation);
+                }
+                [self->_items removeObject:item];
+                [self emitLocked:item kind:GustDownloadEventRemoved];
+            }
+        }
+        [self saveLocked];
+    }];
+}
+
+- (BOOL)revealDownloadInFinder:(NSString *)identifier {
+    __block NSString *path = nil;
+    __block BOOL exact = NO;
+    [self sync:^{
+        GustDownloadItem *item = [self itemLocked:identifier];
+        if (item == nil) {
+            return;
+        }
+        NSString *candidate = item.state == GustDownloadStateCompleted ? item.destinationPath : item.partialPath;
+        struct stat info;
+        if (candidate != nil && lstat(candidate.fileSystemRepresentation, &info) == 0) {
+            path = candidate;
+            exact = YES;
+        } else {
+            path = item.directory;  // the file is gone: show where it was
+        }
+    }];
+    if (path == nil) {
+        return NO;
+    }
+    NSURL *url = [NSURL fileURLWithPath:path isDirectory:!exact];
+    void (^handler)(NSURL *) = self.revealHandler;
+    if (handler) {
+        dispatch_async(_callbackQueue, ^{
+            handler(url);
+        });
+        return exact;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (exact) {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+        } else {
+            [[NSWorkspace sharedWorkspace] openURL:url];
+        }
+    });
+    return exact;
+}
+
 // ---- Shutdown --------------------------------------------------------------
 
 - (void)invalidate {
@@ -1666,4 +1809,53 @@ char *gust_downloads_list_json(GustDownloadManagerRef ref) {
 
 void gust_downloads_free_string(char *text) {
     free(text);
+}
+
+int gust_downloads_pause(GustDownloadManagerRef ref, const char *identifier) {
+    @autoreleasepool {
+        return [ManagerFor(ref) pauseDownload:StringFromC(identifier)];
+    }
+}
+
+int gust_downloads_resume(GustDownloadManagerRef ref, const char *identifier) {
+    @autoreleasepool {
+        return [ManagerFor(ref) resumeDownload:StringFromC(identifier)];
+    }
+}
+
+int gust_downloads_cancel(GustDownloadManagerRef ref, const char *identifier) {
+    @autoreleasepool {
+        return [ManagerFor(ref) cancelDownload:StringFromC(identifier)];
+    }
+}
+
+int gust_downloads_retry(GustDownloadManagerRef ref, const char *identifier) {
+    @autoreleasepool {
+        return [ManagerFor(ref) retryDownload:StringFromC(identifier)];
+    }
+}
+
+int gust_downloads_remove(GustDownloadManagerRef ref, const char *identifier, int trash_file) {
+    @autoreleasepool {
+        return [ManagerFor(ref) removeDownload:StringFromC(identifier) trashFile:trash_file != 0];
+    }
+}
+
+void gust_downloads_clear_finished(GustDownloadManagerRef ref) {
+    @autoreleasepool {
+        [ManagerFor(ref) clearFinished];
+    }
+}
+
+int gust_downloads_reveal(GustDownloadManagerRef ref, const char *identifier) {
+    @autoreleasepool {
+        return [ManagerFor(ref) revealDownloadInFinder:StringFromC(identifier)];
+    }
+}
+
+void gust_downloads_set_reveal_callback(GustDownloadManagerRef ref, GustDownloadRevealCallback callback,
+                                        void *context) {
+    ManagerFor(ref).revealHandler = callback == NULL ? nil : ^(NSURL *url) {
+        callback(url.path.fileSystemRepresentation, context);
+    };
 }
