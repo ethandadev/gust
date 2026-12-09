@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// The page the library tests run in: a real http URL so relative URLs resolve.
+pub(super) fn test_page() -> PageInfo {
+    PageInfo {
+        url: "http://a.test/".into(),
+        ..PageInfo::default()
+    }
+}
+
 /// Runs `body` as a function body in a fresh document and returns what it returned.
 /// A thrown exception comes back as `THROW <message>`; library or script errors fail the test.
 pub(super) fn eval(body: &str) -> String {
@@ -23,7 +31,12 @@ pub(super) fn eval_page_errors(markup: &str, body: &str) -> (Document, String, V
     );
     let mut document = Document::parse(page.as_bytes()).unwrap();
     let scripts = document.scripts();
-    let (_, errors) = run(&mut document, scripts);
+    let (_, errors) = run_with_modules(
+        &mut document,
+        scripts,
+        crate::ModuleGraph::default(),
+        test_page(),
+    );
     let out = document.by_id("out").unwrap();
     let text = document.text_content(out).unwrap_or_default();
     (document, text, errors)
@@ -39,7 +52,12 @@ pub(super) fn eval_timers(body: &str, rounds: usize) -> String {
     );
     let mut document = Document::parse(page.as_bytes()).unwrap();
     let scripts = document.scripts();
-    let (mut state, errors) = run(&mut document, scripts);
+    let (mut state, errors) = run_with_modules(
+        &mut document,
+        scripts,
+        crate::ModuleGraph::default(),
+        test_page(),
+    );
     assert!(errors.is_empty(), "{errors:?}");
     let mut fired = 0;
     while fired < rounds && state.next_timer_delay().is_some() {

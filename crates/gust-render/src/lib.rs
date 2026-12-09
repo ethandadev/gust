@@ -37,8 +37,8 @@ use html::{Kind, Node};
 
 pub use forms::{FormMethod, FormSubmission};
 pub use script::{
-    NetRequest, NetResponse, VideoPlaybackEvent, VideoPlaybackState, WebSocketCommand,
-    WebSocketEvent,
+    Navigation, NetRequest, NetResponse, StorageWrite, VideoPlaybackEvent, VideoPlaybackState,
+    WebSocketCommand, WebSocketEvent,
 };
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
@@ -204,6 +204,41 @@ impl RenderDocument {
     pub fn set_script_viewport(&mut self, width: f64, height: f64, scale: f64) {
         self.page.viewport = (width, height);
         self.page.scale = scale;
+        if let Some(state) = &mut self.script_state {
+            state.set_viewport(&mut self.document, width, height, scale);
+            self.display_list.get_mut().take();
+        }
+    }
+
+    /// The `document.referrer` scripts see.
+    pub fn set_referrer(&mut self, referrer: &str) {
+        self.page.referrer = referrer.to_owned();
+    }
+
+    /// The origin's `localStorage` contents, visible to scripts as `localStorage`.
+    pub fn set_local_storage(&mut self, entries: Vec<(String, String)>) {
+        self.page.local_storage = entries;
+    }
+
+    /// Navigations scripts asked for (`location.assign`, `location.href = ...`, `reload`).
+    pub fn take_navigations(&mut self) -> Vec<Navigation> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_navigations)
+    }
+
+    /// `localStorage` changes scripts made, for the embedder to persist.
+    pub fn take_storage_writes(&mut self) -> Vec<StorageWrite> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_storage_writes)
+    }
+
+    /// `document.cookie` writes scripts made, for the embedder's cookie jar.
+    pub fn take_cookie_writes(&mut self) -> Vec<String> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_cookie_writes)
     }
 
     pub fn external_stylesheets(&self) -> impl Iterator<Item = (usize, &str)> {
@@ -359,10 +394,14 @@ impl RenderDocument {
 
     /// Selects the `prefers-color-scheme` the page is styled for. Pages that
     /// do not use it, and all author colors, are unaffected.
-    #[cfg(test)]
+    /// Switches the colour scheme (`prefers-color-scheme`) used for layout, paint and scripts.
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark.get() != dark {
             self.dark.set(dark);
+            self.page.dark = dark;
+            if let Some(state) = &mut self.script_state {
+                state.set_color_scheme(&mut self.document, dark);
+            }
             self.display_list.get_mut().take();
         }
     }

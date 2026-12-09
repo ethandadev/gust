@@ -28,6 +28,9 @@ const LANGUAGES: u64 = WINDOW + 3;
 const MEDIA_PROTOTYPE: u64 = WINDOW + 4;
 /// The `__gust` object the page-facing JavaScript library uses to reach the host.
 const NATIVE: u64 = WINDOW + 5;
+/// Expando owner for global functions that need `window` as their receiver, such as the
+/// bare `addEventListener(...)`.
+const GLOBAL_ALIAS: u64 = WINDOW + 6;
 /// Function ids of the natives behind `NATIVE`, one per entry of `native::NATIVES`.
 const NATIVE_FN: u64 = 1 << 41;
 const EVENT_START: u64 = WINDOW + 4096;
@@ -169,6 +172,76 @@ struct HostState {
     protos: HashMap<&'static str, Value>,
     page: PageInfo,
     net: net::NetState,
+    outbox: Outbox,
+    /// Properties of `window` or `document` whose assignment the library handles.
+    accessors: Vec<(u64, String)>,
+    deferred_sets: Vec<(u64, String, Value)>,
+}
+
+/// A navigation the page asked for (`location.assign`, `location.href = ...`, `reload`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Navigation {
+    pub url: String,
+    /// Replace the current history entry instead of adding one.
+    pub replace: bool,
+    pub reload: bool,
+}
+
+/// A change to `localStorage` the embedder should persist for the document's origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageWrite {
+    Set { key: String, value: String },
+    Remove { key: String },
+    Clear,
+}
+
+/// Things scripts produced that only the embedder can act on.
+#[derive(Default)]
+struct Outbox {
+    navigations: Vec<Navigation>,
+    storage: Vec<StorageWrite>,
+    cookies: Vec<String>,
+}
+
+impl ScriptState {
+    /// Navigations requested by script since the last call.
+    pub fn take_navigations(&mut self) -> Vec<Navigation> {
+        std::mem::take(&mut self.host.outbox.navigations)
+    }
+
+    /// `localStorage` changes since the last call, in order.
+    pub fn take_storage_writes(&mut self) -> Vec<StorageWrite> {
+        std::mem::take(&mut self.host.outbox.storage)
+    }
+
+    /// `document.cookie = ...` strings scripts wrote since the last call.
+    pub fn take_cookie_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.host.outbox.cookies)
+    }
+
+    /// Updates the viewport and tells the page (`resize`, `matchMedia` listeners).
+    pub fn set_viewport(&mut self, document: &mut Document, width: f64, height: f64, scale: f64) {
+        self.host.page.viewport = (width, height);
+        self.host.page.scale = scale;
+        let args = [
+            Value::Number(width),
+            Value::Number(height),
+            Value::Number(scale),
+        ];
+        for error in call_entry(self, document, "viewport", &args).1 {
+            eprintln!("page event: {error}");
+        }
+    }
+
+    /// Switches the colour scheme `matchMedia('(prefers-color-scheme: dark)')` reports.
+    pub fn set_color_scheme(&mut self, document: &mut Document, dark: bool) {
+        if self.host.page.dark != dark {
+            self.host.page.dark = dark;
+            for error in call_entry(self, document, "colorScheme", &[Value::Bool(dark)]).1 {
+                eprintln!("page event: {error}");
+            }
+        }
+    }
 }
 
 /// What the embedder tells scripts about the page they run in.
@@ -178,6 +251,10 @@ pub struct PageInfo {
     pub user_agent: String,
     pub viewport: (f64, f64),
     pub scale: f64,
+    pub referrer: String,
+    pub dark: bool,
+    /// `localStorage` of the document's origin when it was loaded.
+    pub local_storage: Vec<(String, String)>,
 }
 
 impl Default for PageInfo {
@@ -187,6 +264,9 @@ impl Default for PageInfo {
             user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Gust/0.1 Safari/605.1.15".to_owned(),
             viewport: (1280.0, 800.0),
             scale: 1.0,
+            referrer: String::new(),
+            dark: false,
+            local_storage: Vec::new(),
         }
     }
 }
@@ -240,6 +320,9 @@ pub(super) fn run_with_modules(
             protos: HashMap::new(),
             page,
             net: net::NetState::default(),
+            outbox: Outbox::default(),
+            accessors: Vec::new(),
+            deferred_sets: Vec::new(),
         },
     };
     let mut host = DocumentHost {
@@ -581,13 +664,33 @@ fn call_entry(
 }
 
 fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut Vec<String>) {
-    errors.extend(
-        realm
-            .drain_jobs(host)
-            .into_iter()
-            .map(|error| error.to_string()),
-    );
-    mse::checkpoint(realm, host, errors);
+    for _ in 0..8 {
+        errors.extend(
+            realm
+                .drain_jobs(host)
+                .into_iter()
+                .map(|error| error.to_string()),
+        );
+        mse::checkpoint(realm, host, errors);
+        let sets = std::mem::take(&mut host.state.deferred_sets);
+        let entry = host.state.entries.get("accessorSet").cloned();
+        match (sets.is_empty(), entry) {
+            (false, Some(entry)) => {
+                for (object, name, value) in sets {
+                    let owner = if object == 0 { "document" } else { "window" };
+                    if let Err(error) = realm.call(
+                        entry.clone(),
+                        Value::Undefined,
+                        &[Value::String(owner.into()), Value::String(name), value],
+                        host,
+                    ) {
+                        errors.push(error.to_string());
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
     errors.append(&mut host.state.pending_errors);
 }
 
@@ -714,6 +817,9 @@ impl Host for DocumentHost<'_> {
             return Ok(self.state.native_open.then_some(Value::HostObject(NATIVE)));
         }
         if let Some(value) = self.state.expandos.get(&(WINDOW, name.to_owned())) {
+            return Ok(Some(value.clone()));
+        }
+        if let Some(value) = self.state.expandos.get(&(GLOBAL_ALIAS, name.to_owned())) {
             return Ok(Some(value.clone()));
         }
         if let Some(constructor) = dom_constructor(name) {
@@ -893,6 +999,21 @@ impl Host for DocumentHost<'_> {
 
     fn set(&mut self, object: u64, name: &str, value: Value) -> Result<(), String> {
         if self.state.mse.is_read_only(object, name) {
+            return Ok(());
+        }
+        if (object == WINDOW || object == 0)
+            && self
+                .state
+                .accessors
+                .iter()
+                .any(|(owner, property)| *owner == object && property == name)
+        {
+            // Library-implemented setter: run it once the current script step ends.
+            if self.state.deferred_sets.len() < 64 {
+                self.state
+                    .deferred_sets
+                    .push((object, name.to_owned(), value));
+            }
             return Ok(());
         }
         if let Some(canvas) = canvas2d_node(object) {
@@ -2141,6 +2262,8 @@ mod tests_blob;
 mod tests_net;
 #[cfg(test)]
 mod tests_url;
+#[cfg(test)]
+mod tests_window;
 
 #[cfg(test)]
 mod tests {
