@@ -666,7 +666,7 @@
   // The element storage is native (`ObjectKind::TypedArray`); the generic methods are here.
   const typedConstructors = [
     Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
-    Int32Array, Uint32Array, Float32Array, Float64Array,
+    Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
   ];
   const nativeIsView = ArrayBuffer.isView;
   const isTypedArray = (value) => nativeIsView(value);
@@ -680,7 +680,8 @@
   install(TypedArrayPrototype, { constructor: TypedArray });
   const typedNames = [
     'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
-    'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+    'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array',
+    'BigUint64Array',
   ];
   typedConstructors.forEach((C, index) => {
     // Builtins resolve `name` through their prototype chain; pin it before re-parenting.
@@ -756,7 +757,7 @@
     fill(value, start, end) {
       validateTypedArray(this, 'fill');
       const length = this.length;
-      const number = +value;
+      const number = typeof value === 'bigint' ? value : +value;
       const from = relativeIndex(start, length, 0);
       const to = relativeIndex(end, length, length);
       for (let k = from; k < to; k++) this[k] = number;
@@ -930,6 +931,7 @@
   });
 
   // DataView: bounds-checked, endian-aware access to a buffer, built on a scratch buffer.
+  const bigIntAsIntN = BigInt.asIntN;
   const scratch = new ArrayBuffer(8);
   const scratchBytes = new Uint8Array(scratch);
   const scratchViews = {
@@ -937,6 +939,7 @@
     Int16: new Int16Array(scratch, 0, 1), Uint16: new Uint16Array(scratch, 0, 1),
     Int32: new Int32Array(scratch, 0, 1), Uint32: new Uint32Array(scratch, 0, 1),
     Float32: new Float32Array(scratch, 0, 1), Float64: new Float64Array(scratch, 0, 1),
+    BigInt64: new BigInt64Array(scratch, 0, 1), BigUint64: new BigUint64Array(scratch, 0, 1),
   };
   function toIndex(value) {
     const integer = toIntegerOrInfinity(value);
@@ -971,7 +974,8 @@
   const dataViewMethods = {};
   for (const [type, size] of [
     ['Int8', 1], ['Uint8', 1], ['Int16', 2], ['Uint16', 2],
-    ['Int32', 4], ['Uint32', 4], ['Float32', 4], ['Float64', 8],
+    ['Int32', 4], ['Uint32', 4], ['Float32', 4], ['Float64', 8], ['BigInt64', 8],
+    ['BigUint64', 8],
   ]) {
     const view = scratchViews[type];
     dataViewMethods['get' + type] = {
@@ -989,7 +993,7 @@
       ['set' + type](byteOffset, value, littleEndian) {
         const slots = slotsOf(this);
         const index = toIndex(byteOffset);
-        const number = +value;
+        const number = type.startsWith('Big') ? bigIntAsIntN(64, value) : +value;
         if (index + size > slots.length) throw new RangeError('Offset is outside the bounds of the DataView');
         view[0] = number;
         const bytes = slots.bytes;

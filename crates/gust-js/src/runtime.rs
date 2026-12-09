@@ -825,6 +825,8 @@ enum Builtin {
     Int32Array,
     Uint32Array,
     Float64Array,
+    BigInt64Array,
+    BigUint64Array,
     BigInt,
     Symbol,
     SymbolFor,
@@ -952,6 +954,8 @@ impl Builtin {
         Self::Int32Array,
         Self::Uint32Array,
         Self::Float64Array,
+        Self::BigInt64Array,
+        Self::BigUint64Array,
         Self::BigInt,
         Self::Symbol,
         Self::SymbolFor,
@@ -2826,9 +2830,7 @@ impl<'a> Evaluator<'a> {
                     if let ObjectKind::TypedArray(view) = object.kind {
                         if binary::is_numeric_key(key) {
                             return Ok(binary::view_index(view, key)
-                                .map_or(Value::Undefined, |i| {
-                                    Value::Number(self.realm.view_element(view, i))
-                                }));
+                                .map_or(Value::Undefined, |i| self.realm.view_value(view, i)));
                         }
                     }
                     if let Some(exports) = &object.module_exports {
@@ -3852,7 +3854,7 @@ impl<'a> Evaluator<'a> {
                         return Err(Error::limit("iterable items"));
                     }
                     return Ok((0..view.length)
-                        .map(|index| Value::Number(self.realm.view_element(view, index)))
+                        .map(|index| self.realm.view_value(view, index))
                         .collect());
                 }
                 if let ObjectKind::Set { values } = &object.kind {

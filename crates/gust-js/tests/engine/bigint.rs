@@ -254,3 +254,88 @@ fn bigints_cross_the_host_boundary_as_values() {
     assert!(matches!(run("5n"), Value::BigInt(_)));
     assert_eq!(run("5n").to_js_string(), "5");
 }
+
+#[test]
+fn bigint_typed_arrays_store_64_bit_integers() {
+    assert_eq!(
+        text("new BigInt64Array([1n, -1n, 2n ** 63n]).join()"),
+        "1,-1,-9223372036854775808"
+    );
+    assert_eq!(
+        text("new BigUint64Array([1n, -1n, 2n ** 64n + 5n]).join()"),
+        "1,18446744073709551615,5"
+    );
+    assert_eq!(text("typeof new BigInt64Array(1)[0]"), "bigint");
+    assert_eq!(text("new BigInt64Array(3).length"), "3");
+    assert_eq!(text("BigInt64Array.BYTES_PER_ELEMENT"), "8");
+    assert_eq!(text("new BigUint64Array(2).byteLength"), "16");
+    assert_eq!(
+        text("BigInt64Array.name + BigUint64Array.name"),
+        "BigInt64ArrayBigUint64Array"
+    );
+    assert_eq!(
+        text("Object.prototype.toString.call(new BigInt64Array(1))"),
+        "[object BigInt64Array]"
+    );
+    assert_eq!(
+        text("const a = new BigInt64Array(2); a[0] = 5n; a[1] = -3n; a[0] + a[1] === 2n"),
+        "true"
+    );
+    assert_eq!(
+        text("const a = new BigInt64Array(2); a.fill(7n); a.join()"),
+        "7,7"
+    );
+    assert_eq!(
+        text("new BigInt64Array(new BigInt64Array([4n, 5n])).join()"),
+        "4,5"
+    );
+    assert_eq!(
+        text("new BigInt64Array([3n, 1n, 2n]).sort().join()"),
+        "1,2,3"
+    );
+    assert_eq!(
+        text("new BigInt64Array([1n, 2n, 3n]).map(x => x * 2n).join()"),
+        "2,4,6"
+    );
+    assert_eq!(text("[...new BigInt64Array([1n, 2n])].join()"), "1,2");
+    assert_eq!(text("new BigInt64Array([1n, 2n]).subarray(1).length"), "1");
+    assert_eq!(
+        text("const b = new ArrayBuffer(16); new BigUint64Array(b)[1] = 2n ** 64n - 1n; new Uint8Array(b)[15]"),
+        "255"
+    );
+    assert!(failure("new BigInt64Array([1])").contains("BigInt"));
+    assert!(failure("const a = new BigInt64Array(1); a[0] = 1").contains("BigInt"));
+    assert!(failure("const a = new Int8Array(1); a[0] = 1n").contains("BigInt"));
+    assert!(failure("new BigInt64Array(new Int8Array(1))").contains("BigInt"));
+    assert_eq!(
+        text("const a = new BigInt64Array(1); a[0] = '12'; a[0] === 12n"),
+        "true"
+    );
+}
+
+#[test]
+fn data_view_reads_and_writes_bigints() {
+    assert_eq!(
+        text("const v = new DataView(new ArrayBuffer(8)); v.setBigInt64(0, -2n); String(v.getBigInt64(0))"),
+        "-2"
+    );
+    assert_eq!(
+        text("const v = new DataView(new ArrayBuffer(8)); v.setBigUint64(0, 2n ** 64n - 1n); String(v.getBigUint64(0))"),
+        "18446744073709551615"
+    );
+    assert_eq!(
+        text("const v = new DataView(new ArrayBuffer(8)); v.setBigUint64(0, 1n, true); v.getUint8(0) + ',' + v.getUint8(7)"),
+        "1,0"
+    );
+    assert_eq!(
+        text("const v = new DataView(new ArrayBuffer(8)); v.setBigUint64(0, 1n); v.getUint8(0) + ',' + v.getUint8(7)"),
+        "0,1"
+    );
+    assert_eq!(
+        text("const v = new DataView(new ArrayBuffer(8)); v.setBigInt64(0, 2n ** 63n); String(v.getBigInt64(0))"),
+        "-9223372036854775808"
+    );
+    assert!(failure("new DataView(new ArrayBuffer(8)).setBigInt64(0, 1)").contains("BigInt"));
+    assert!(failure("new DataView(new ArrayBuffer(4)).getBigInt64(0)").contains("Offset"));
+    assert!(failure("new DataView(new ArrayBuffer(8)).setInt8(0, 1n)").contains("BigInt"));
+}

@@ -289,6 +289,8 @@ impl Evaluator<'_> {
                             | Builtin::Int32Array
                             | Builtin::Uint32Array
                             | Builtin::Float64Array
+                            | Builtin::BigInt64Array
+                            | Builtin::BigUint64Array
                             | Builtin::Date
                             | Builtin::Number
                             | Builtin::Boolean

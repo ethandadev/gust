@@ -18,10 +18,12 @@ pub(super) enum ElemKind {
     Uint32,
     Float32,
     Float64,
+    BigInt64,
+    BigUint64,
 }
 
 impl ElemKind {
-    pub(super) const ALL: [ElemKind; 9] = [
+    pub(super) const ALL: [ElemKind; 11] = [
         Self::Int8,
         Self::Uint8,
         Self::Uint8Clamped,
@@ -31,6 +33,8 @@ impl ElemKind {
         Self::Uint32,
         Self::Float32,
         Self::Float64,
+        Self::BigInt64,
+        Self::BigUint64,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -44,6 +48,8 @@ impl ElemKind {
             Self::Uint32 => "Uint32Array",
             Self::Float32 => "Float32Array",
             Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
         }
     }
 
@@ -52,8 +58,13 @@ impl ElemKind {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
             Self::Int16 | Self::Uint16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
-            Self::Float64 => 8,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
+    }
+
+    /// True for the element types whose values are BigInts.
+    pub(super) fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
     }
 
     pub(super) fn builtin(self) -> Builtin {
@@ -67,6 +78,8 @@ impl ElemKind {
             Self::Uint32 => Builtin::Uint32Array,
             Self::Float32 => Builtin::Float32Array,
             Self::Float64 => Builtin::Float64Array,
+            Self::BigInt64 => Builtin::BigInt64Array,
+            Self::BigUint64 => Builtin::BigUint64Array,
         }
     }
 
@@ -87,6 +100,25 @@ impl ElemKind {
             Self::Uint32 => f64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap())),
             Self::Float32 => f64::from(f32::from_le_bytes(bytes[..4].try_into().unwrap())),
             Self::Float64 => f64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            Self::BigInt64 | Self::BigUint64 => unreachable!("BigInt elements use read_value"),
+        }
+    }
+
+    /// Decodes one element as a script value.
+    pub(super) fn read_value(self, bytes: &[u8]) -> Value {
+        let bits = || u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        match self {
+            Self::BigInt64 => Value::BigInt(Rc::new(crate::BigInt::from_i64(bits() as i64))),
+            Self::BigUint64 => Value::BigInt(Rc::new(crate::BigInt::from_u64(bits()))),
+            _ => Value::Number(self.read(bytes)),
+        }
+    }
+
+    /// Encodes a converted element (a number for numeric kinds, a BigInt for BigInt kinds).
+    pub(super) fn write_value(self, out: &mut [u8], value: &Value) {
+        match value {
+            Value::BigInt(big) => out[..8].copy_from_slice(&big.to_u64_wrapping().to_le_bytes()),
+            other => self.write(out, other.number()),
         }
     }
 
@@ -116,6 +148,7 @@ impl ElemKind {
             }
             Self::Float32 => out[..4].copy_from_slice(&(value as f32).to_le_bytes()),
             Self::Float64 => out[..8].copy_from_slice(&value.to_le_bytes()),
+            Self::BigInt64 | Self::BigUint64 => unreachable!("BigInt elements use write_value"),
         }
     }
 }
@@ -251,11 +284,20 @@ impl Realm {
         &bytes[view.offset..view.offset + view.byte_length()]
     }
 
-    /// Element `index` of a view as a number. `index` must be below `view.length`.
+    /// Element `index` of a view as a number. `index` must be below `view.length` and the view
+    /// must not hold BigInts.
     pub(super) fn view_element(&self, view: ByteView, index: usize) -> f64 {
         let size = view.kind.size();
         let bytes = self.byte_view(view);
         view.kind.read(&bytes[index * size..(index + 1) * size])
+    }
+
+    /// Element `index` of a view as a script value (a number or a BigInt).
+    pub(super) fn view_value(&self, view: ByteView, index: usize) -> Value {
+        let size = view.kind.size();
+        let bytes = self.byte_view(view);
+        view.kind
+            .read_value(&bytes[index * size..(index + 1) * size])
     }
 
     /// A view as a `Float32Array` value for hosts that expect one, if it is a `Float32Array`.
@@ -371,20 +413,16 @@ impl Evaluator<'_> {
         }
 
         // Everything else copies into a fresh buffer.
-        let values: Option<Vec<f64>> = match first {
+        let values: Option<Vec<Value>> = match first {
             Value::Object(id) => {
                 let index = self.realm.check_object(*id)?;
-                let numbers = |this: &mut Self, values: Vec<Value>| -> Vec<f64> {
-                    let _ = this;
-                    values.iter().map(Value::number).collect()
-                };
                 if let ObjectKind::TypedArray(source) = self.realm.objects[index].kind {
                     if source.length > MAX_PROPERTIES {
                         return Err(Error::limit("typed array input length"));
                     }
                     Some(
                         (0..source.length)
-                            .map(|i| self.realm.view_element(source, i))
+                            .map(|i| self.realm.view_value(source, i))
                             .collect(),
                     )
                 } else if matches!(
@@ -393,13 +431,11 @@ impl Evaluator<'_> {
                         | ObjectKind::Set { .. }
                         | ObjectKind::MapCollection { .. }
                 ) {
-                    let values = self.spread_values(first.clone())?;
-                    Some(numbers(self, values))
+                    Some(self.spread_values(first.clone())?)
                 } else {
                     let method = self.get_key(first, &Value::Symbol(3, None))?;
                     if self.is_callable(&method) {
-                        let values = self.spread_values(first.clone())?;
-                        Some(numbers(self, values))
+                        Some(self.spread_values(first.clone())?)
                     } else {
                         let length = to_index(&self.get_property(first, "length")?)?;
                         if length > MAX_PROPERTIES {
@@ -408,19 +444,28 @@ impl Evaluator<'_> {
                         let mut values = Vec::with_capacity(length);
                         for index in 0..length {
                             self.step()?;
-                            values.push(self.get_property(first, &index.to_string())?.number());
+                            values.push(self.get_property(first, &index.to_string())?);
                         }
                         Some(values)
                     }
                 }
             }
-            Value::Float32Array(_) | Value::HostObject(_) => Some(
-                self.spread_values(first.clone())?
-                    .iter()
-                    .map(Value::number)
-                    .collect(),
-            ),
+            Value::Float32Array(_) | Value::HostObject(_) => {
+                Some(self.spread_values(first.clone())?)
+            }
             _ => None,
+        };
+        // Convert every element up front (this can run script and can throw).
+        let values = match values {
+            Some(values) => {
+                let mut converted = Vec::with_capacity(values.len());
+                for value in &values {
+                    self.step()?;
+                    converted.push(self.coerce_element(kind, value)?);
+                }
+                Some(converted)
+            }
+            None => None,
         };
         let length = match &values {
             Some(values) => values.len(),
@@ -434,7 +479,7 @@ impl Evaluator<'_> {
             let mut bytes = vec![0; byte_length];
             if let Some(values) = &values {
                 for (i, value) in values.iter().enumerate() {
-                    kind.write(&mut bytes[i * size..(i + 1) * size], *value);
+                    kind.write_value(&mut bytes[i * size..(i + 1) * size], value);
                 }
             }
             Ok(bytes)
@@ -448,6 +493,16 @@ impl Evaluator<'_> {
         self.realm
             .new_binary_object(builtin, ObjectKind::TypedArray(view))
             .map(Value::Object)
+    }
+
+    /// Converts a script value to what an element of `kind` stores: a number (`ToNumber`) or,
+    /// for the BigInt array types, a BigInt (`ToBigInt`).
+    fn coerce_element(&mut self, kind: ElemKind, value: &Value) -> Result<Value, Error> {
+        if kind.is_bigint() {
+            Ok(Value::BigInt(self.coerce_bigint(value)?))
+        } else {
+            Ok(Value::Number(self.coerce_number(value)?))
+        }
     }
 
     fn reserve_view_and_buffer(&self) -> Result<(), Error> {
@@ -464,10 +519,7 @@ impl Evaluator<'_> {
         value: &Value,
     ) -> Result<bool, Error> {
         if is_numeric_key(key) {
-            if matches!(value, Value::Symbol(..)) {
-                return Err(Error::type_error("cannot convert a Symbol to a number"));
-            }
-            let number = value.number();
+            let element = self.coerce_element(view.kind, value)?;
             if let Some(index) = view_index(view, key) {
                 let size = view.kind.size();
                 let ObjectKind::ArrayBuffer(bytes) =
@@ -476,7 +528,8 @@ impl Evaluator<'_> {
                     unreachable!("a byte view always refers to an ArrayBuffer");
                 };
                 let start = view.offset + index * size;
-                view.kind.write(&mut bytes[start..start + size], number);
+                view.kind
+                    .write_value(&mut bytes[start..start + size], &element);
             }
             return Ok(true);
         }
