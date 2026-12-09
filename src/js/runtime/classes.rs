@@ -222,7 +222,7 @@ impl Evaluator<'_> {
                         FunctionKind::Ordinary
                             | FunctionKind::Constructor
                             | FunctionKind::DerivedConstructor
-                    ) && !closure.function.asynchronous
+                    ) && !closure.function.asynchronous && !closure.function.generator
                 }
                 Some(ObjectKind::BoundFunction { .. }) => true,
                 Some(ObjectKind::Builtin(builtin)) => matches!(

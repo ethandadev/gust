@@ -45,12 +45,12 @@ mod promise;
 use promise::{PromiseCallback, PromiseJob, PromiseState};
 
 mod async_function;
-use async_function::AsyncContinuation;
 
 mod binary;
 mod classes;
 mod coroutine;
 mod iterators;
+mod task;
 mod json;
 mod library;
 mod native;
@@ -120,6 +120,9 @@ pub struct Realm {
     symbol_prototype: Option<ObjectId>,
     intrinsics: HashMap<&'static str, ObjectId>,
     global_object: Option<ObjectId>,
+    tasks: Vec<Option<Box<task::Task>>>,
+    free_tasks: Vec<usize>,
+    live_tasks: usize,
     modules: HashMap<String, ModuleRecord>,
     dynamic_imports: DynamicImports,
     promise_prototype: ObjectId,
@@ -419,6 +422,9 @@ impl Realm {
             symbol_prototype: None,
             intrinsics: HashMap::new(),
             global_object: None,
+            tasks: Vec::new(),
+            free_tasks: Vec::new(),
+            live_tasks: 0,
             modules: HashMap::new(),
             dynamic_imports: DynamicImports::default(),
             promise_prototype,
@@ -674,6 +680,15 @@ impl Object {
 
 enum ObjectKind {
     Ordinary,
+    Generator {
+        task: Option<usize>,
+        status: task::GeneratorStatus,
+    },
+    AsyncGenerator {
+        task: Option<usize>,
+        status: task::GeneratorStatus,
+        queue: VecDeque<(task::Resume, ObjectId)>,
+    },
     Arguments {
         env: EnvironmentId,
         mapped: HashMap<String, String>,
@@ -1056,6 +1071,9 @@ struct Evaluator<'a> {
     construct_info: Option<(Value, Value)>,
     /// Whether the running code is strict mode code.
     strict: bool,
+    /// The suspendable task whose body this evaluator runs on a coroutine stack.
+    task: Option<*mut task::Task>,
+    async_generator: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -1094,6 +1112,8 @@ impl<'a> Evaluator<'a> {
             stack_floor: stack_floor(),
             construct_info: None,
             strict: false,
+            task: None,
+            async_generator: false,
         }
     }
 
@@ -1296,28 +1316,18 @@ impl<'a> Evaluator<'a> {
             Stmt::Block(statements) => return self.execute_block(statements, frame),
             Stmt::Throw(expr) => {
                 let value = self.expression(expr, frame)?;
-                let message = if matches!(value, Value::Object(_)) {
-                    let name = self.get_property(&value, "name")?;
-                    let message = self.get_property(&value, "message")?;
-                    match (name, message) {
-                        (Value::String(name), Value::String(message)) => {
-                            format!("{name}: {message}")
-                        }
-                        (_, Value::String(message)) => message,
-                        _ => value.to_js_string(),
-                    }
-                } else {
-                    value.to_js_string()
-                };
-                return Err(Error::thrown(value, message));
+                return Err(self.thrown_error(value)?);
             }
             Stmt::Try(body, handler, finalizer) => {
                 let mut result = self.execute_block(body, frame);
                 if let Err(error) = result {
                     if !error.catchable() {
-                        return Err(error);
-                    }
-                    result = if let Some((binding, body)) = handler {
+                        if !matches!(error.kind, Failure::Return(_)) {
+                            return Err(error);
+                        }
+                        result = Err(error);
+                    } else {
+                        result = if let Some((binding, body)) = handler {
                         let value = self.exception_value(error)?;
                         let env = self.realm.environment(frame.env, false)?;
                         let nested = Frame {
@@ -1331,13 +1341,12 @@ impl<'a> Evaluator<'a> {
                     } else {
                         Err(error)
                     };
+                    }
                 }
                 if let Some(finalizer) = finalizer {
-                    if result
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| !error.catchable())
-                    {
+                    if result.as_ref().err().is_some_and(|error| {
+                        !error.catchable() && !matches!(error.kind, Failure::Return(_))
+                    }) {
                         return result;
                     }
                     match self.execute_block(finalizer, frame) {
@@ -1370,12 +1379,20 @@ impl<'a> Evaluator<'a> {
             Stmt::Switch(discriminant, cases) => {
                 return self.switch_statement(discriminant, cases, frame);
             }
-            Stmt::Return(expr) => Completion::Return(
-                expr.as_ref()
-                    .map(|expr| self.expression(expr, frame))
-                    .transpose()?
-                    .unwrap_or(Value::Undefined),
-            ),
+            Stmt::Return(expr) => {
+                let value = match expr {
+                    Some(expr) => {
+                        let value = self.expression(expr, frame)?;
+                        if self.async_generator {
+                            self.await_value(value)?
+                        } else {
+                            value
+                        }
+                    }
+                    None => Value::Undefined,
+                };
+                Completion::Return(value)
+            }
             Stmt::Break(label) => Completion::Break(label.clone(), None),
             Stmt::Continue(label) => Completion::Continue(label.clone(), None),
             Stmt::Label(_, _) => return self.labelled_statement(statement, frame),
@@ -1652,7 +1669,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         let iterable = self.expression(&spec.iterable, &frame)?;
-        let array = if !spec.enumerate {
+        let array = if !spec.enumerate && !spec.is_await {
             if let Value::Object(id) = &iterable {
                 let index = self.realm.check_object(*id)?;
                 matches!(self.realm.objects[index].kind, ObjectKind::Array { .. }).then_some(index)
@@ -1662,7 +1679,7 @@ impl<'a> Evaluator<'a> {
         } else {
             None
         };
-        let set = if !spec.enumerate {
+        let set = if !spec.enumerate && !spec.is_await {
             if let Value::Object(id) = &iterable {
                 let index = self.realm.check_object(*id)?;
                 matches!(self.realm.objects[index].kind, ObjectKind::Set { .. }).then_some(index)
@@ -1672,7 +1689,7 @@ impl<'a> Evaluator<'a> {
         } else {
             None
         };
-        let map = if !spec.enumerate {
+        let map = if !spec.enumerate && !spec.is_await {
             if let Value::Object(id) = &iterable {
                 let index = self.realm.check_object(*id)?;
                 matches!(
@@ -1697,6 +1714,9 @@ impl<'a> Evaluator<'a> {
                     .collect()
             }
         } else if array.is_some() || set.is_some() || map.is_some() {
+            Vec::new()
+        } else if spec.is_await {
+            record = Some(self.get_async_iterator(&iterable)?);
             Vec::new()
         } else if self.is_generic_iterable(&iterable)? {
             record = Some(self.get_iterator(&iterable)?);
@@ -1950,7 +1970,21 @@ impl<'a> Evaluator<'a> {
             ExprKind::Object(members) => self.object_literal(members, frame),
             ExprKind::Function(function) => self.make_function(function, frame, true),
             ExprKind::Unary(op, operand) => self.unary(*op, operand, frame),
-            ExprKind::Await(_) => unreachable!("await must be evaluated by an async continuation"),
+            ExprKind::Await(operand) => {
+                let value = self.expression(operand, frame)?;
+                self.await_value(value)
+            }
+            ExprKind::Yield(argument, delegate) => {
+                let value = match argument {
+                    Some(argument) => self.expression(argument, frame)?,
+                    None => Value::Undefined,
+                };
+                if *delegate {
+                    self.yield_delegate(value)
+                } else {
+                    self.yield_value(value)
+                }
+            }
             ExprKind::Binary(op, left, right) => {
                 let left = self.expression(left, frame)?;
                 if short_circuits(*op, &left) {
@@ -2376,7 +2410,7 @@ impl<'a> Evaluator<'a> {
                     FunctionKind::Ordinary
                         | FunctionKind::Constructor
                         | FunctionKind::DerivedConstructor
-                ) && !closure.function.asynchronous =>
+                ) && !closure.function.asynchronous && !closure.function.generator =>
             {
                 closure.function.kind
             }
@@ -3229,7 +3263,34 @@ impl<'a> Evaluator<'a> {
             class: None,
         };
         let value = self.realm.new_object(ObjectKind::Function(closure))?;
-        if function.kind == FunctionKind::Ordinary && !function.asynchronous {
+        if function.generator {
+            let parent = self.realm.intrinsics[if function.asynchronous {
+                "%AsyncGeneratorPrototype%"
+            } else {
+                "%GeneratorPrototype%"
+            }];
+            let prototype = self.realm.new_object(ObjectKind::Ordinary)?;
+            let Value::Object(proto_id) = prototype else {
+                unreachable!()
+            };
+            self.realm.objects[proto_id.index].prototype = Some(parent);
+            let Value::Object(function_id) = value else {
+                unreachable!()
+            };
+            let function_prototype = self.realm.intrinsics[if function.asynchronous {
+                "%AsyncGeneratorFunction.prototype%"
+            } else {
+                "%GeneratorFunction.prototype%"
+            }];
+            let object = &mut self.realm.objects[function_id.index];
+            object.prototype = Some(function_prototype);
+            object
+                .properties
+                .insert("prototype".into(), Value::Object(proto_id));
+            object.property_order.push("prototype".into());
+            object.non_enumerable.insert("prototype".into());
+            object.non_configurable.insert("prototype".into());
+        } else if function.kind == FunctionKind::Ordinary && !function.asynchronous {
             let prototype = self.realm.new_object(ObjectKind::Ordinary)?;
             self.set_property(&prototype, "constructor", value.clone())?;
             let Value::Object(proto_id) = prototype else {
@@ -3323,7 +3384,9 @@ impl<'a> Evaluator<'a> {
         // continuation behind cannot be observed again and are released.
         let environments = self.realm.environments.len();
         let epoch = self.realm.capture_epoch;
-        let result = if closure.function.asynchronous {
+        let result = if closure.function.generator {
+            self.call_generator(&function, closure, receiver, args)
+        } else if closure.function.asynchronous {
             self.call_async(closure, receiver, args)
         } else {
             self.call_function(closure, receiver, args)

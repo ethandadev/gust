@@ -5,6 +5,7 @@
 //! context switches, so no thread is involved and execution stays strictly sequential.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
@@ -87,6 +88,12 @@ pub(super) const STACK_SIZE: usize = 4 * 1024 * 1024;
 #[cfg(not(debug_assertions))]
 pub(super) const STACK_SIZE: usize = 1024 * 1024;
 
+thread_local! {
+    static STACK_POOL: RefCell<Vec<Box<[u8]>>> = const { RefCell::new(Vec::new()) };
+}
+
+const MAX_POOLED_STACKS: usize = 32;
+
 pub(super) struct Coroutine {
     stack: Box<[u8]>,
     /// Saved stack pointer of the suspended side that is not currently running.
@@ -114,10 +121,26 @@ extern "C" fn coroutine_main(coroutine: *mut c_void) {
     unreachable!("a finished coroutine was resumed");
 }
 
+impl Drop for Coroutine {
+    fn drop(&mut self) {
+        let stack = std::mem::take(&mut self.stack);
+        if stack.len() == STACK_SIZE {
+            STACK_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_STACKS {
+                    pool.push(stack);
+                }
+            });
+        }
+    }
+}
+
 impl Coroutine {
     pub(super) fn new(entry: Box<dyn FnOnce()>) -> Box<Self> {
         Box::new(Self {
-            stack: vec![0u8; STACK_SIZE].into_boxed_slice(),
+            stack: STACK_POOL
+                .with(|pool| pool.borrow_mut().pop())
+                .unwrap_or_else(|| vec![0u8; STACK_SIZE].into_boxed_slice()),
             coroutine_sp: std::ptr::null_mut(),
             caller_sp: std::ptr::null_mut(),
             entry: Some(entry),

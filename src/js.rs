@@ -205,6 +205,8 @@ enum Failure {
     Runtime(&'static str),
     Limit,
     Thrown(Value),
+    /// A generator `return()` unwinding the suspended body through its `finally` blocks.
+    Return(Value),
 }
 
 impl Error {
@@ -264,6 +266,13 @@ impl Error {
         }
     }
 
+    fn returned(value: Value) -> Self {
+        Self {
+            kind: Failure::Return(value),
+            message: "generator return".into(),
+        }
+    }
+
     fn catchable(&self) -> bool {
         matches!(&self.kind, Failure::Runtime(_) | Failure::Thrown(_))
     }
@@ -277,6 +286,7 @@ impl Display for Error {
             Failure::Runtime(name) => write!(f, "{name}: {}", self.message),
             Failure::Limit => write!(f, "JavaScript resource limit exceeded: {}", self.message),
             Failure::Thrown(_) => write!(f, "Uncaught {}", self.message),
+            Failure::Return(_) => write!(f, "{}", self.message),
         }
     }
 }

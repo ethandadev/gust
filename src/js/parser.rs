@@ -44,6 +44,7 @@ pub(super) struct ForLoop {
 
 pub(super) struct ForOfLoop {
     pub enumerate: bool,
+    pub is_await: bool,
     pub target: ForOfTarget,
     pub iterable: Expr,
     pub body: Box<Stmt>,
@@ -136,6 +137,7 @@ pub(super) struct Function {
     pub body: Vec<Stmt>,
     pub kind: FunctionKind,
     pub asynchronous: bool,
+    pub generator: bool,
     /// The body (or a nested arrow) uses `super` or `new.target`.
     pub uses_super: bool,
 }
@@ -215,6 +217,7 @@ pub(super) enum ExprKind {
     Function(Rc<Function>),
     Unary(Unary, Box<Expr>),
     Await(Box<Expr>),
+    Yield(Option<Box<Expr>>, bool),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Assign(Option<Binary>, Box<Expr>, Box<Expr>),
     AssignPattern(Box<Pattern>, Box<Expr>),
@@ -351,6 +354,8 @@ struct Parser<'a> {
     depth: usize,
     function_depth: usize,
     await_count: Option<usize>,
+    in_generator: bool,
+    in_parameters: bool,
     loop_depth: usize,
     switch_depth: usize,
     labels: Vec<(String, bool)>,
@@ -395,6 +400,8 @@ impl<'a> Parser<'a> {
             depth: 0,
             function_depth: 0,
             await_count: None,
+            in_generator: false,
+            in_parameters: false,
             loop_depth: 0,
             switch_depth: 0,
             labels: Vec::new(),
@@ -484,12 +491,13 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             let (local, statement) = if self.eat(Tag::Function) {
+                let generator = self.eat(Tag::Star);
                 let name = if self.peek() == Tag::Identifier {
                     self.identifier()?
                 } else {
                     synthetic
                 };
-                let function = self.function(Some(name.clone()), asynchronous)?;
+                let function = self.function(Some(name.clone()), asynchronous, generator)?;
                 (name, Stmt::Function(function))
             } else {
                 let value = self.assignment()?;
@@ -637,8 +645,9 @@ impl<'a> Parser<'a> {
         if self.async_function_start() {
             self.advance();
             self.advance();
+            let generator = self.eat(Tag::Star);
             let name = self.identifier()?;
-            return Ok(Stmt::Function(self.function(Some(name), true)?));
+            return Ok(Stmt::Function(self.function(Some(name), true, generator)?));
         }
         if self.peek() == Tag::Identifier && self.peek_offset(1) == Tag::Colon {
             let name = self.identifier()?;
@@ -672,8 +681,9 @@ impl<'a> Parser<'a> {
             }
             Tag::Function => {
                 self.advance();
+                let generator = self.eat(Tag::Star);
                 let name = self.identifier()?;
-                Stmt::Function(self.function(Some(name), false)?)
+                Stmt::Function(self.function(Some(name), false, generator)?)
             }
             Tag::If => {
                 self.advance();
@@ -924,6 +934,13 @@ impl<'a> Parser<'a> {
 
     fn for_loop(&mut self) -> Result<Stmt, Error> {
         self.expect(Tag::For)?;
+        let is_await = self.await_count.is_some() && self.word_at(0, "await");
+        if is_await {
+            self.advance();
+            if let Some(count) = self.await_count.as_mut() {
+                *count += 1;
+            }
+        }
         self.expect(Tag::LeftParen)?;
         if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Var)
             && matches!(self.peek_offset(1), Tag::LeftBracket | Tag::LeftBrace)
@@ -948,6 +965,7 @@ impl<'a> Parser<'a> {
                 let body = self.loop_body()?;
                 return Ok(Stmt::ForOf(ForOfLoop {
                     enumerate,
+                    is_await,
                     target: ForOfTarget::Pattern(mode, target),
                     iterable,
                     body,
@@ -986,6 +1004,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::ForOf(ForOfLoop {
                 enumerate,
+                is_await,
                 target: ForOfTarget::Declare(mode, name),
                 iterable,
                 body,
@@ -1025,6 +1044,7 @@ impl<'a> Parser<'a> {
             let body = self.loop_body()?;
             return Ok(Stmt::ForOf(ForOfLoop {
                 enumerate,
+                is_await,
                 target: for_target,
                 iterable,
                 body,
@@ -1087,16 +1107,25 @@ impl<'a> Parser<'a> {
         &mut self,
         name: Option<String>,
         asynchronous: bool,
+        generator: bool,
     ) -> Result<Rc<Function>, Error> {
-        let params = self.function_parameters(asynchronous)?;
-        self.function_body(name, params, FunctionKind::Ordinary, asynchronous)
+        let params = self.function_parameters(asynchronous, generator)?;
+        self.function_body(name, params, FunctionKind::Ordinary, asynchronous, generator)
     }
 
-    fn function_parameters(&mut self, reserve_await: bool) -> Result<Bindings, Error> {
+    fn function_parameters(
+        &mut self,
+        reserve_await: bool,
+        generator: bool,
+    ) -> Result<Bindings, Error> {
         self.expect(Tag::LeftParen)?;
         let old_await_count = std::mem::replace(&mut self.await_count, reserve_await.then_some(0));
         let old_allow_in = std::mem::replace(&mut self.allow_in, true);
+        let old_generator = std::mem::replace(&mut self.in_generator, generator);
+        let old_parameters = std::mem::replace(&mut self.in_parameters, true);
         let params = self.parameters();
+        self.in_generator = old_generator;
+        self.in_parameters = old_parameters;
         self.allow_in = old_allow_in;
         let await_count = std::mem::replace(&mut self.await_count, old_await_count);
         let params = params?;
@@ -1113,6 +1142,7 @@ impl<'a> Parser<'a> {
         params: Bindings,
         kind: FunctionKind,
         asynchronous: bool,
+        generator: bool,
     ) -> Result<Rc<Function>, Error> {
         if asynchronous
             && (name.as_deref() == Some("await") || params.iter().any(|(name, _)| name == "await"))
@@ -1154,6 +1184,8 @@ impl<'a> Parser<'a> {
         let old_saw_super = std::mem::replace(&mut self.saw_super, false);
         let old_await_count = std::mem::replace(&mut self.await_count, asynchronous.then_some(0));
         let old_strict = std::mem::replace(&mut self.strict, body_strict);
+        let old_generator = std::mem::replace(&mut self.in_generator, generator);
+        let old_in_parameters = std::mem::replace(&mut self.in_parameters, false);
         let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let old_switch_depth = std::mem::replace(&mut self.switch_depth, 0);
         let old_labels = std::mem::take(&mut self.labels);
@@ -1165,6 +1197,8 @@ impl<'a> Parser<'a> {
         };
         let await_count = std::mem::replace(&mut self.await_count, old_await_count);
         self.strict = old_strict;
+        self.in_generator = old_generator;
+        self.in_parameters = old_in_parameters;
         self.this_in_derived = old_this_in_derived;
         let used_super = self.saw_super;
         self.saw_super = old_saw_super || (kind == FunctionKind::Arrow && used_super);
@@ -1199,29 +1233,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        // A continuation stores only a statement position and a declaration cursor.
-        // Reject any await whose surrounding expression or statement would need extra state.
-        if let Some(count) = await_count {
-            let supported = body
-                .iter()
-                .map(|statement| {
-                    let at_root =
-                        |expr: &Expr| usize::from(matches!(expr.kind, ExprKind::Await(_)));
-                    match statement {
-                        Stmt::Expr(expr) | Stmt::Return(Some(expr)) => at_root(expr),
-                        Stmt::Declare(_, bindings) => bindings
-                            .iter()
-                            .filter_map(|(_, value)| value.as_ref())
-                            .map(at_root)
-                            .sum(),
-                        _ => 0,
-                    }
-                })
-                .sum::<usize>();
-            if count != supported {
-                return Err(self.syntax("await is supported only at the root of an async function expression statement, declaration initializer, or return"));
-            }
-        }
+        let _ = await_count;
         if body_strict {
             for (name, _) in &params {
                 if is_strict_binding_name(name) {
@@ -1242,6 +1254,7 @@ impl<'a> Parser<'a> {
             body,
             kind,
             asynchronous,
+            generator,
             uses_super: used_super,
         }))
     }
@@ -1360,7 +1373,39 @@ impl<'a> Parser<'a> {
         self.nested(Self::assignment_inner)
     }
 
+    fn yield_expression(&mut self) -> Result<Expr, Error> {
+        if self.in_parameters {
+            return Err(self.syntax("yield is not allowed in parameters"));
+        }
+        self.advance();
+        let next = self.current();
+        let bare = next.line_break_before
+            || matches!(
+                next.tag,
+                Tag::RightParen
+                    | Tag::RightBracket
+                    | Tag::RightBrace
+                    | Tag::Comma
+                    | Tag::Semicolon
+                    | Tag::Colon
+                    | Tag::End
+                    | Tag::TemplateTail
+            )
+            || (!self.allow_in && self.peek() == Tag::In);
+        let delegate = !bare && self.eat(Tag::Star);
+        let argument = if bare {
+            None
+        } else {
+            Some(Box::new(self.assignment()?))
+        };
+        let height = argument.as_ref().map_or(0, |value| value.height);
+        Expr::enclosing(ExprKind::Yield(argument, delegate), height)
+    }
+
     fn assignment_inner(&mut self) -> Result<Expr, Error> {
+        if self.in_generator && self.word_at(0, "yield") {
+            return self.yield_expression();
+        }
         let asynchronous = self.word_at(0, "async")
             && self
                 .tokens
@@ -1371,7 +1416,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         if let Some(params) = self.arrow_parameters(asynchronous)? {
-            let function = self.function_body(None, params, FunctionKind::Arrow, asynchronous)?;
+            let function = self.function_body(None, params, FunctionKind::Arrow, asynchronous, false)?;
             return Ok(Expr::leaf(ExprKind::Function(function)));
         }
 
@@ -1452,7 +1497,10 @@ impl<'a> Parser<'a> {
             self.expect_arrow()?;
             return Ok(Some(vec![(name, None)]));
         }
-        let params = self.function_parameters(asynchronous || self.await_count.is_some())?;
+        let params = self.function_parameters(
+            asynchronous || self.await_count.is_some(),
+            self.in_generator,
+        )?;
         self.expect_arrow()?;
         Ok(Some(params))
     }
@@ -1726,12 +1774,17 @@ impl<'a> Parser<'a> {
         if self.async_function_start() {
             self.advance();
             self.advance();
+            let generator = self.eat(Tag::Star);
+            let old_generator = std::mem::replace(&mut self.in_generator, generator);
             let name = if self.peek() == Tag::Identifier {
-                Some(self.identifier()?)
+                self.identifier().map(Some)
             } else {
-                None
+                Ok(None)
             };
-            return Ok(Expr::leaf(ExprKind::Function(self.function(name, true)?)));
+            self.in_generator = old_generator;
+            return Ok(Expr::leaf(ExprKind::Function(
+                self.function(name?, true, generator)?,
+            )));
         }
         let kind = match self.peek() {
             Tag::Identifier => {
@@ -1742,6 +1795,9 @@ impl<'a> Parser<'a> {
                     && is_strict_binding_name(&name)
                 {
                     return Err(self.syntax(format_args!("invalid module identifier {name}")));
+                }
+                if self.in_generator && name == "yield" {
+                    return Err(self.syntax("yield is reserved in a generator"));
                 }
                 ExprKind::Variable(name)
             }
@@ -1844,14 +1900,17 @@ impl<'a> Parser<'a> {
             }
             Tag::Function => {
                 self.advance();
+                let generator = self.eat(Tag::Star);
                 let old_await_count = self.await_count.take();
+                let old_generator = std::mem::replace(&mut self.in_generator, generator);
                 let name = if self.peek() == Tag::Identifier {
                     self.identifier().map(Some)
                 } else {
                     Ok(None)
                 };
                 self.await_count = old_await_count;
-                ExprKind::Function(self.function(name?, false)?)
+                self.in_generator = old_generator;
+                ExprKind::Function(self.function(name?, false, generator)?)
             }
             Tag::LeftParen => return self.parenthesized(),
             Tag::LeftBracket => return self.array(),
@@ -2138,6 +2197,7 @@ strict: true,
             body: vec![Stmt::Return(Some(value?))],
             kind: FunctionKind::Method,
             asynchronous: false,
+                            generator: false,
             uses_super,
         })))
     }
@@ -2195,6 +2255,7 @@ strict: true,
                             body: body?,
                             kind: FunctionKind::Method,
                             asynchronous: false,
+                            generator: false,
                             uses_super,
                         })),
                     });
@@ -2206,7 +2267,6 @@ strict: true,
             if self.word_at(0, "async")
                 && !self.tokens[self.cursor + 1].line_break_before
                 && self.key_start(1)
-                && self.peek_offset(1) != Tag::Star
             {
                 self.advance();
                 asynchronous = true;
@@ -2214,13 +2274,12 @@ strict: true,
                 accessor = Some(self.word_at(0, "get"));
                 self.advance();
             }
-            if self.peek() == Tag::Star {
-                return Err(self.syntax("generator methods are not supported"));
-            }
+            let generator = accessor.is_none() && self.eat(Tag::Star);
             let key = self.class_member_key()?;
             let is_constructor = !is_static
                 && accessor.is_none()
                 && !asynchronous
+                && !generator
                 && matches!(&key, PropKey::Name(name) if name == "constructor")
                 && self.peek() == Tag::LeftParen;
             if self.peek() == Tag::LeftParen {
@@ -2233,11 +2292,12 @@ strict: true,
                     } else {
                         FunctionKind::Constructor
                     };
-                    let params = self.function_parameters(false)?;
-                    constructor = Some(self.function_body(name.clone(), params, kind, false)?);
+                    let params = self.function_parameters(false, false)?;
+                    constructor =
+                        Some(self.function_body(name.clone(), params, kind, false, false)?);
                     continue;
                 }
-                let function = self.method_function(&key, asynchronous)?;
+                let function = self.method_function(&key, asynchronous, generator)?;
                 members.push(ClassMember {
                     is_static,
                     key,
@@ -2247,7 +2307,7 @@ strict: true,
                         None => MemberKind::Method(function),
                     },
                 });
-            } else if accessor.is_some() || asynchronous {
+            } else if accessor.is_some() || asynchronous || generator {
                 return Err(self.syntax("expected a method"));
             } else {
                 let init = self.field_initializer()?;
@@ -2275,6 +2335,7 @@ strict: true,
                     ])))],
                     kind: FunctionKind::DerivedConstructor,
                     asynchronous: false,
+                            generator: false,
                     uses_super: true,
                 }
             } else {
@@ -2286,6 +2347,7 @@ strict: true,
                     body: Vec::new(),
                     kind: FunctionKind::Constructor,
                     asynchronous: false,
+                            generator: false,
                     uses_super: false,
                 }
             }),
@@ -2348,13 +2410,14 @@ strict: true,
         &mut self,
         key: &PropKey,
         asynchronous: bool,
+        generator: bool,
     ) -> Result<Rc<Function>, Error> {
         let name = match key {
             PropKey::Name(name) => Some(name.clone()),
             PropKey::Computed(_) => None,
         };
-        let params = self.function_parameters(asynchronous)?;
-        self.function_body(name, params, FunctionKind::Method, asynchronous)
+        let params = self.function_parameters(asynchronous, generator)?;
+        self.function_body(name, params, FunctionKind::Method, asynchronous, generator)
     }
 
     fn object(&mut self) -> Result<Expr, Error> {
@@ -2382,22 +2445,23 @@ strict: true,
                     accessor = Some(self.word_at(0, "get"));
                     self.advance();
                 }
+                let generator = accessor.is_none() && self.eat(Tag::Star);
                 let short = self.peek() == Tag::Identifier;
                 let key = self.property_key()?;
                 if let Some(is_getter) = accessor {
-                    let function = self.method_function(&key, false)?;
+                    let function = self.method_function(&key, false, false)?;
                     members.push(if is_getter {
                         ObjectMember::Getter(key, function)
                     } else {
                         ObjectMember::Setter(key, function)
                     });
                 } else if self.peek() == Tag::LeftParen {
-                    let function = self.method_function(&key, asynchronous)?;
+                    let function = self.method_function(&key, asynchronous, generator)?;
                     members.push(ObjectMember::Value(
                         key,
                         Expr::leaf(ExprKind::Function(function)),
                     ));
-                } else if asynchronous {
+                } else if asynchronous || generator {
                     return Err(self.syntax("expected a method"));
                 } else if self.eat(Tag::Colon) {
                     let value = self.assignment()?;
@@ -2457,6 +2521,7 @@ strict: true,
         let name = self.take_text();
         if (self.strict && is_strict_binding_name(&name))
             || (self.await_count.is_some() && name == "await")
+            || (self.in_generator && name == "yield")
         {
             return Err(self.syntax(format_args!("invalid module binding name {name}")));
         }

@@ -78,6 +78,13 @@ natives! {
     StringIterate("String.prototype.@@iterator", 0),
     StringIteratorNext("%StringIteratorPrototype%.next", 0),
     IteratorSelf("%IteratorPrototype%.@@iterator", 0),
+    AsyncIteratorSelf("%AsyncIteratorPrototype%.@@asyncIterator", 0),
+    GeneratorNext("%GeneratorPrototype%.next", 1),
+    GeneratorReturn("%GeneratorPrototype%.return", 1),
+    GeneratorThrow("%GeneratorPrototype%.throw", 1),
+    AsyncGeneratorNext("%AsyncGeneratorPrototype%.next", 1),
+    AsyncGeneratorReturn("%AsyncGeneratorPrototype%.return", 1),
+    AsyncGeneratorThrow("%AsyncGeneratorPrototype%.throw", 1),
     // String
     StringCharAt("String.prototype.charAt", 1),
     StringCharCodeAt("String.prototype.charCodeAt", 1),
@@ -288,6 +295,45 @@ impl Realm {
                 ),
             );
         }
+        let async_iterator_prototype = self.push_plain_object(Some(object_prototype));
+        roots.insert("%AsyncIteratorPrototype%", async_iterator_prototype);
+        let generator_prototype = self.push_plain_object(Some(iterator_prototype));
+        roots.insert("%GeneratorPrototype%", generator_prototype);
+        let async_generator_prototype = self.push_plain_object(Some(async_iterator_prototype));
+        roots.insert("%AsyncGeneratorPrototype%", async_generator_prototype);
+        let generator_function_prototype = self.push_plain_object(Some(function_prototype));
+        roots.insert("%GeneratorFunction.prototype%", generator_function_prototype);
+        let async_generator_function_prototype = self.push_plain_object(Some(function_prototype));
+        roots.insert("%AsyncGeneratorFunction.prototype%", async_generator_function_prototype);
+        for (prototype, tag, function_prototype_object) in [
+            (generator_prototype, "Generator", generator_function_prototype),
+            (async_generator_prototype, "AsyncGenerator", async_generator_function_prototype),
+        ] {
+            for (object, text) in [
+                (prototype, tag),
+                (function_prototype_object, if tag == "Generator" { "GeneratorFunction" } else { "AsyncGeneratorFunction" }),
+            ] {
+                let object = &mut self.objects[object.index];
+                object.symbol_order.push(11);
+                object.symbols.insert(
+                    11,
+                    (
+                        Value::Symbol(11, Some("Symbol.toStringTag".into())),
+                        Value::String(text.into()),
+                    ),
+                );
+            }
+            for (owner, key, target) in [
+                (function_prototype_object, "prototype", prototype),
+                (prototype, "constructor", function_prototype_object),
+            ] {
+                let object = &mut self.objects[owner.index];
+                object.properties.insert(key.into(), Value::Object(target));
+                object.property_order.push(key.into());
+                object.non_enumerable.insert(key.into());
+                object.non_writable.insert(key.into());
+            }
+        }
         // Namespace objects.
         let reflect = self.push_plain_object(Some(object_prototype));
         self.global_binding("Reflect", Value::Object(reflect));
@@ -325,7 +371,8 @@ impl Realm {
                 Some(split) => split,
             };
             let symbol_id = match property {
-                "@@iterator" => Some(3),
+                "@@iterator" => Some((3, "Symbol.iterator")),
+                "@@asyncIterator" => Some((0, "Symbol.asyncIterator")),
                 _ => None,
             };
             // Resolve "A.prototype" style owners through the registered roots.
@@ -343,12 +390,12 @@ impl Realm {
                     None => continue,
                 }
             };
-            if let Some(symbol) = symbol_id {
+            if let Some((symbol, symbol_name)) = symbol_id {
                 let function = &mut self.objects[object.index];
                 function
                     .properties
-                    .insert("name".into(), Value::String("[Symbol.iterator]".into()));
-                let key = Value::Symbol(symbol, Some("Symbol.iterator".into()));
+                    .insert("name".into(), Value::String(format!("[{symbol_name}]")));
+                let key = Value::Symbol(symbol, Some(symbol_name.into()));
                 let target = &mut self.objects[target.index];
                 target.symbol_order.push(symbol);
                 target.symbols.insert(symbol, (key, Value::Object(object)));
@@ -435,7 +482,16 @@ impl Realm {
                 intrinsics.insert(key, *prototype);
             }
         }
-        for name in ["%IteratorPrototype%", "%ArrayIteratorPrototype%", "%StringIteratorPrototype%"] {
+        for name in [
+            "%IteratorPrototype%",
+            "%ArrayIteratorPrototype%",
+            "%StringIteratorPrototype%",
+            "%AsyncIteratorPrototype%",
+            "%GeneratorPrototype%",
+            "%AsyncGeneratorPrototype%",
+            "%GeneratorFunction.prototype%",
+            "%AsyncGeneratorFunction.prototype%",
+        ] {
             intrinsics.insert(name, roots[name]);
         }
         self.intrinsics = intrinsics;

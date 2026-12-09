@@ -3,8 +3,12 @@
 use super::*;
 
 pub(super) struct IteratorRecord {
-    iterator: Value,
-    next: Value,
+    pub(super) iterator: Value,
+    pub(super) next: Value,
+    /// Results are awaited (async iteration).
+    asynchronous: bool,
+    /// The values of a synchronous iterator used asynchronously are awaited too.
+    sync_fallback: bool,
 }
 
 impl Evaluator<'_> {
@@ -29,20 +33,57 @@ impl Evaluator<'_> {
             return Err(Error::type_error("iterator must be an object"));
         }
         let next = self.get_property(&iterator, "next")?;
-        Ok(IteratorRecord { iterator, next })
+        Ok(IteratorRecord {
+            iterator,
+            next,
+            asynchronous: false,
+            sync_fallback: false,
+        })
+    }
+
+    /// GetIterator(iterable, async): falls back to wrapping a synchronous iterator.
+    pub(super) fn get_async_iterator(&mut self, iterable: &Value) -> Result<IteratorRecord, Error> {
+        let method = self.get_key(iterable, &Value::Symbol(0, None))?;
+        if matches!(method, Value::Undefined | Value::Null) {
+            let mut record = self.get_iterator(iterable)?;
+            record.asynchronous = true;
+            record.sync_fallback = true;
+            return Ok(record);
+        }
+        if !self.is_callable(&method) {
+            return Err(Error::type_error("value is not async iterable"));
+        }
+        let iterator = self.invoke(method, iterable.clone(), &[])?;
+        if !matches!(iterator, Value::Object(_) | Value::HostObject(_)) {
+            return Err(Error::type_error("iterator must be an object"));
+        }
+        let next = self.get_property(&iterator, "next")?;
+        Ok(IteratorRecord {
+            iterator,
+            next,
+            asynchronous: true,
+            sync_fallback: false,
+        })
     }
 
     /// Advances an iterator, returning `None` when it is exhausted.
     pub(super) fn iterator_step(&mut self, record: &IteratorRecord) -> Result<Option<Value>, Error> {
         self.step()?;
-        let result = self.invoke(record.next.clone(), record.iterator.clone(), &[])?;
+        let mut result = self.invoke(record.next.clone(), record.iterator.clone(), &[])?;
+        if record.asynchronous {
+            result = self.await_value(result)?;
+        }
         if !matches!(result, Value::Object(_) | Value::HostObject(_)) {
             return Err(Error::type_error("iterator result is not an object"));
         }
         if self.get_property(&result, "done")?.is_truthy() {
             return Ok(None);
         }
-        self.get_property(&result, "value").map(Some)
+        let value = self.get_property(&result, "value")?;
+        if record.sync_fallback {
+            return self.await_value(value).map(Some);
+        }
+        Ok(Some(value))
     }
 
     /// Calls `return` on an iterator that is abandoned before it finishes.
@@ -51,7 +92,10 @@ impl Evaluator<'_> {
         if matches!(method, Value::Undefined | Value::Null) {
             return Ok(());
         }
-        let result = self.invoke(method, record.iterator.clone(), &[])?;
+        let mut result = self.invoke(method, record.iterator.clone(), &[])?;
+        if record.asynchronous {
+            result = self.await_value(result)?;
+        }
         if !matches!(result, Value::Object(_) | Value::HostObject(_)) {
             return Err(Error::type_error("iterator return result is not an object"));
         }
@@ -81,10 +125,23 @@ impl Evaluator<'_> {
         &mut self,
         native: Native,
         this: Value,
-        _args: &[Value],
+        args: &[Value],
     ) -> Result<Value, Error> {
+        let argument = args.first().cloned().unwrap_or(Value::Undefined);
         match native {
-            Native::IteratorSelf => Ok(this),
+            Native::IteratorSelf | Native::AsyncIteratorSelf => Ok(this),
+            Native::GeneratorNext => self.generator_resume(&this, task::Resume::Next(argument)),
+            Native::GeneratorReturn => self.generator_resume(&this, task::Resume::Return(argument)),
+            Native::GeneratorThrow => self.generator_resume(&this, task::Resume::Throw(argument)),
+            Native::AsyncGeneratorNext => {
+                self.async_generator_enqueue(this, task::Resume::Next(argument))
+            }
+            Native::AsyncGeneratorReturn => {
+                self.async_generator_enqueue(this, task::Resume::Return(argument))
+            }
+            Native::AsyncGeneratorThrow => {
+                self.async_generator_enqueue(this, task::Resume::Throw(argument))
+            }
             Native::ArrayValues | Native::ArrayKeys | Native::ArrayEntries => {
                 if matches!(this, Value::Null | Value::Undefined) {
                     return Err(Error::type_error("Array iterator requires an object"));
