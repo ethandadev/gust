@@ -1,164 +1,8 @@
-use super::*;
-
-pub(super) struct AsyncContinuation {
-    execution: AsyncExecution,
-    destination: AwaitDestination,
-}
-
-struct AsyncExecution {
-    function: Rc<Function>,
-    frame: Frame,
-    promise: ObjectId,
-    statement: usize,
-    binding: usize,
-}
-
-enum AwaitDestination {
-    Discard,
-    Initialize(EnvironmentId, String),
-    Return,
-}
-
-impl<H: Host + ?Sized> Evaluator<'_, H> {
-    pub(super) fn call_async(
-        &mut self,
-        closure: Closure,
-        receiver: Value,
-        args: &[Value],
-    ) -> Result<Value, Error> {
-        let promise = self.new_promise()?;
-        let result = self
-            .function_frame(&closure, receiver, args)
-            .and_then(|frame| {
-                self.advance_async(AsyncExecution {
-                    function: closure.function,
-                    frame,
-                    promise,
-                    statement: 0,
-                    binding: 0,
-                })
-            });
-        self.reject_async_on_error(promise, result)?;
-        Ok(Value::Object(promise))
-    }
-
-    pub(super) fn resume_async(
-        &mut self,
-        continuation: AsyncContinuation,
-        rejected: bool,
-        value: Value,
-    ) -> Result<(), Error> {
-        let AsyncContinuation {
-            execution,
-            destination,
-        } = continuation;
-        let promise = execution.promise;
-        if rejected {
-            return self.settle_promise(promise, true, value);
-        }
-        let result = (|| {
-            match destination {
-                AwaitDestination::Discard => {}
-                AwaitDestination::Initialize(env, name) => self.initialize(env, &name, value)?,
-                AwaitDestination::Return => return self.resolve_promise(promise, value),
-            }
-            self.advance_async(execution)
-        })();
-        self.reject_async_on_error(promise, result)
-    }
-
-    fn reject_async_on_error(
-        &mut self,
-        promise: ObjectId,
-        result: Result<(), Error>,
-    ) -> Result<(), Error> {
-        if let Err(error) = result {
-            let reason = self.exception_value(error)?;
-            self.settle_promise(promise, true, reason)?;
-        }
-        Ok(())
-    }
-
-    fn advance_async(&mut self, mut execution: AsyncExecution) -> Result<(), Error> {
-        let function = Rc::clone(&execution.function);
-        while let Some(statement) = function.body.get(execution.statement) {
-            match statement {
-                Stmt::Expr(Expr {
-                    kind: ExprKind::Await(operand),
-                    ..
-                }) => {
-                    self.step()?;
-                    execution.statement += 1;
-                    return self.suspend_async(execution, operand, AwaitDestination::Discard);
-                }
-                Stmt::Return(Some(Expr {
-                    kind: ExprKind::Await(operand),
-                    ..
-                })) => {
-                    self.step()?;
-                    return self.suspend_async(execution, operand, AwaitDestination::Return);
-                }
-                Stmt::Declare(mode, bindings) => {
-                    if execution.binding == 0 {
-                        self.step()?;
-                    }
-                    let env = if *mode == Declaration::Var {
-                        self.realm.environments[execution.frame.env].variables
-                    } else {
-                        execution.frame.env
-                    };
-                    while let Some((name, initializer)) = bindings.get(execution.binding) {
-                        execution.binding += 1;
-                        let value = match initializer {
-                            Some(Expr {
-                                kind: ExprKind::Await(operand),
-                                ..
-                            }) => {
-                                let destination = AwaitDestination::Initialize(env, name.clone());
-                                return self.suspend_async(execution, operand, destination);
-                            }
-                            Some(expr) => self.expression(expr, &execution.frame)?,
-                            None if *mode == Declaration::Var => continue,
-                            None => Value::Undefined,
-                        };
-                        self.initialize(env, name, value)?;
-                    }
-                    execution.binding = 0;
-                }
-                statement => {
-                    if let Completion::Return(value) =
-                        self.statement(statement, &execution.frame)?
-                    {
-                        return self.resolve_promise(execution.promise, value);
-                    }
-                }
-            }
-            execution.statement += 1;
-        }
-        self.resolve_promise(execution.promise, Value::Undefined)
-    }
-
-    fn suspend_async(
-        &mut self,
-        execution: AsyncExecution,
-        operand: &Expr,
-        destination: AwaitDestination,
-    ) -> Result<(), Error> {
-        self.step()?;
-        let value = self.expression(operand, &execution.frame)?;
-        self.await_promise(
-            value,
-            AsyncContinuation {
-                execution,
-                destination,
-            },
-        )
-    }
-}
+//! Async function behavior; the bodies run as tasks (see `task.rs`).
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::js::*;
 
     fn eval(realm: &mut Realm, source: &str) -> Value {
         realm.eval(source, &mut ()).expect("evaluate script")
@@ -300,16 +144,26 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_await_positions_are_syntax_errors() {
+    fn await_works_in_any_expression_position() {
         let mut realm = Realm::new();
-        for source in [
-            "async function test() { return 1 + await 2; }",
-            "async function test() { try { await 2; } finally {} }",
-            "async function test() { return await await 2; }",
-        ] {
-            let error = realm.eval(source, &mut ()).unwrap_err();
-            assert!(matches!(error.kind, Failure::Syntax), "{error}");
-        }
+        eval(
+            &mut realm,
+            r#"
+            var trace = [];
+            async function test() {
+                var a = 1 + await 2;
+                try { await Promise.reject('x'); } catch (e) { trace.push('caught' + e); } finally { trace.push('fin'); }
+                for (var i = 0; i < 2; i++) { trace.push(await i); }
+                return (await await 3) + a;
+            }
+            test().then(v => trace.push(v));
+            "#,
+        );
+        drain(&mut realm);
+        assert_eq!(
+            eval(&mut realm, "trace.join()"),
+            Value::String("caughtx,fin,0,1,6".into())
+        );
         assert_eq!(
             eval(&mut realm, "let async = x => x; async(3)"),
             Value::Number(3.0)

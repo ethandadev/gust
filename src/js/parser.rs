@@ -8,8 +8,9 @@ pub(super) enum Stmt {
     Empty,
     Expr(Expr),
     Declare(Declaration, Bindings),
-    Destructure(Declaration, Vec<Option<String>>, Expr),
+    Destructure(Declaration, Vec<Declarator>),
     Function(Rc<Function>),
+    Class(Rc<Class>),
     Block(Vec<Stmt>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
@@ -29,6 +30,15 @@ pub(super) enum Stmt {
     Label(String, Box<Stmt>),
 }
 
+/// The constant strings of one tagged template, shared by every evaluation of it.
+pub(super) struct TemplateSite {
+    pub id: u64,
+    pub cooked: Vec<Option<String>>,
+    pub raw: Vec<String>,
+}
+
+static NEXT_TEMPLATE_SITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) struct SwitchCase {
     pub test: Option<Expr>,
     pub body: Vec<Stmt>,
@@ -43,6 +53,7 @@ pub(super) struct ForLoop {
 
 pub(super) struct ForOfLoop {
     pub enumerate: bool,
+    pub is_await: bool,
     pub target: ForOfTarget,
     pub iterable: Expr,
     pub body: Box<Stmt>,
@@ -50,15 +61,77 @@ pub(super) struct ForOfLoop {
 
 pub(super) enum ForOfTarget {
     Declare(Declaration, String),
+    Pattern(Declaration, Pattern),
+    AssignPattern(Pattern),
     Expression(Expr),
 }
 
 pub(super) enum ForInitializer {
     Declare(Declaration, Bindings),
+    /// A declaration with destructuring patterns, plus the names it binds.
+    Destructure(Declaration, Vec<Declarator>, Bindings),
     Expression(Expr),
 }
 
 pub(super) type Bindings = Vec<(String, Option<Expr>)>;
+
+pub(super) enum Pattern {
+    Name(String),
+    /// An assignment target (identifier or member expression) outside declarations.
+    Target(Box<Expr>),
+    Array(Vec<Option<PatternElement>>, Option<Box<Pattern>>),
+    Object(Vec<PatternProperty>, Option<Box<Pattern>>),
+}
+
+pub(super) struct PatternElement {
+    pub target: Pattern,
+    pub default: Option<Expr>,
+}
+
+pub(super) struct PatternProperty {
+    pub key: PropKey,
+    pub target: Pattern,
+    pub default: Option<Expr>,
+}
+
+pub(super) struct Declarator {
+    pub target: Pattern,
+    pub init: Option<Expr>,
+}
+
+impl Pattern {
+    /// Collects the names a declaration pattern binds.
+    pub(super) fn names<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Pattern::Name(name) => out.push(name),
+            Pattern::Target(_) => {}
+            Pattern::Array(elements, rest) => {
+                for element in elements.iter().flatten() {
+                    element.target.names(out);
+                }
+                if let Some(rest) = rest {
+                    rest.names(out);
+                }
+            }
+            Pattern::Object(properties, rest) => {
+                for property in properties {
+                    property.target.names(out);
+                }
+                if let Some(rest) = rest {
+                    rest.names(out);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn declarator_names(declarators: &[Declarator]) -> Vec<&str> {
+    let mut names = Vec::new();
+    for declarator in declarators {
+        declarator.target.names(&mut names);
+    }
+    names
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Declaration {
@@ -68,11 +141,16 @@ pub(super) enum Declaration {
 }
 
 pub(super) struct Function {
+    pub strict: bool,
     pub name: Option<String>,
     pub params: Bindings,
+    pub rest: Option<String>,
     pub body: Vec<Stmt>,
     pub kind: FunctionKind,
     pub asynchronous: bool,
+    pub generator: bool,
+    /// The body (or a nested arrow) uses `super` or `new.target`.
+    pub uses_super: bool,
 }
 
 impl Function {
@@ -89,6 +167,8 @@ pub(super) enum FunctionKind {
     Ordinary,
     Arrow,
     Method,
+    Constructor,
+    DerivedConstructor,
 }
 
 pub(super) struct Expr {
@@ -99,6 +179,10 @@ pub(super) struct Expr {
 }
 
 impl Expr {
+    pub(super) fn leaf_variable(name: String) -> Self {
+        Self::leaf(ExprKind::Variable(name))
+    }
+
     fn leaf(kind: ExprKind) -> Self {
         Self {
             kind,
@@ -129,17 +213,28 @@ pub(super) enum ExprKind {
     Literal(Value),
     Regex(String, String),
     Template(Vec<(String, Expr)>, String),
+    /// tag`...`: the tag expression, its template site, and the substitutions.
+    TaggedTemplate(Box<Expr>, Rc<TemplateSite>, Vec<Expr>),
     Variable(String),
     This,
+    /// `this` inside a derived constructor: bound by `super()`.
+    DerivedThis,
+    SuperCall(Vec<Expr>),
+    SuperMember(Box<Expr>, bool),
+    NewTarget,
+    Class(Rc<Class>),
     ImportMeta,
     DynamicImport(Box<Expr>, Rc<str>),
     Array(Vec<ArrayItem>),
-    Object(Vec<(String, Expr)>),
+    Object(Vec<ObjectMember>),
     Function(Rc<Function>),
     Unary(Unary, Box<Expr>),
     Await(Box<Expr>),
+    Yield(Option<Box<Expr>>, bool),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Assign(Option<Binary>, Box<Expr>, Box<Expr>),
+    AssignPattern(Box<Pattern>, Box<Expr>),
+    Spread(Box<Expr>),
     Update(i8, bool, Box<Expr>),
     Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
     Sequence(Vec<Expr>),
@@ -149,6 +244,42 @@ pub(super) enum ExprKind {
     OptionalCall(Box<Expr>, Vec<Expr>),
     Chain(Box<Expr>),
     New(Box<Expr>, Vec<Expr>),
+}
+
+pub(super) struct Class {
+    pub name: Option<String>,
+    pub superclass: Option<Expr>,
+    pub constructor: Rc<Function>,
+    pub members: Vec<ClassMember>,
+}
+
+pub(super) struct ClassMember {
+    pub is_static: bool,
+    pub key: PropKey,
+    pub kind: MemberKind,
+}
+
+pub(super) enum MemberKind {
+    Method(Rc<Function>),
+    Getter(Rc<Function>),
+    Setter(Rc<Function>),
+    Field(Option<Rc<Function>>),
+    StaticBlock(Rc<Function>),
+}
+
+pub(super) enum PropKey {
+    Name(String),
+    Computed(Box<Expr>),
+}
+
+pub(super) enum ObjectMember {
+    Value(PropKey, Expr),
+    Getter(PropKey, Rc<Function>),
+    Setter(PropKey, Rc<Function>),
+    Spread(Expr),
+    Proto(Expr),
+    /// `{ a = 1 }` is only valid when the literal is reinterpreted as a pattern.
+    CoverInit(String, Expr),
 }
 
 pub(super) enum ArrayItem {
@@ -175,6 +306,7 @@ pub(super) enum Binary {
     Multiply,
     Divide,
     Remainder,
+    Exponent,
     StrictEqual,
     StrictNotEqual,
     Equal,
@@ -197,7 +329,11 @@ pub(super) enum Binary {
 }
 
 pub(super) fn parse(source: &str, url: &str) -> Result<Vec<Stmt>, Error> {
-    Parser::new(source, url)?.statements(Tag::End)
+    let mut parser = Parser::new(source, url)?;
+    parser.strict = parser.directive_prologue_is_strict(0);
+    let body = parser.statements(Tag::End)?;
+    parser.check_scope(&[&body], true, None)?;
+    Ok(body)
 }
 
 pub(super) struct Module {
@@ -233,12 +369,34 @@ struct Parser<'a> {
     depth: usize,
     function_depth: usize,
     await_count: Option<usize>,
+    in_generator: bool,
+    in_parameters: bool,
     loop_depth: usize,
     switch_depth: usize,
     labels: Vec<(String, bool)>,
     allow_in: bool,
     module_scope: bool,
+    strict: bool,
     uses_import_meta: bool,
+    params_extra: ParamExtras,
+    this_in_derived: bool,
+    saw_super: bool,
+    private_scopes: Vec<PrivateScope>,
+}
+
+/// Private names declared by one class body and the references made inside it.
+#[derive(Default)]
+struct PrivateScope {
+    /// name -> (is_static, kind bits: 1 getter, 2 setter, 4 anything else)
+    declared: Vec<(String, bool, u8)>,
+    references: Vec<String>,
+}
+
+#[derive(Default)]
+struct ParamExtras {
+    rest: Option<String>,
+    prologue: Vec<Stmt>,
+    non_simple: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -266,17 +424,81 @@ impl<'a> Parser<'a> {
             depth: 0,
             function_depth: 0,
             await_count: None,
+            in_generator: false,
+            in_parameters: false,
             loop_depth: 0,
             switch_depth: 0,
             labels: Vec::new(),
             allow_in: true,
             module_scope: false,
+            strict: false,
             uses_import_meta: false,
+            params_extra: ParamExtras::default(),
+            this_in_derived: false,
+            saw_super: false,
+            private_scopes: Vec::new(),
         })
+    }
+
+    /// Records a `#name` reference to be resolved when its enclosing class closes.
+    fn private_reference(&mut self, name: &str) -> Result<(), Error> {
+        match self.private_scopes.last_mut() {
+            Some(scope) => {
+                scope.references.push(name.to_owned());
+                Ok(())
+            }
+            None => Err(self.syntax(format_args!("private name {name} is not defined"))),
+        }
+    }
+
+    fn declare_private(&mut self, name: &str, is_static: bool, kind: u8) -> Result<(), Error> {
+        if name == "\0#constructor" {
+            return Err(self.syntax("a class may not declare #constructor"));
+        }
+        let scope = self.private_scopes.last_mut().expect("class scope");
+        let clash = scope.declared.iter().any(|(existing, existing_static, bits)| {
+            existing == name
+                && !(*existing_static == is_static
+                    && matches!((*bits, kind), (1, 2) | (2, 1)))
+        });
+        if clash {
+            return Err(self.syntax(format_args!("duplicate private name {}", &name[1..])));
+        }
+        scope.declared.push((name.to_owned(), is_static, kind));
+        Ok(())
+    }
+
+    /// Closes a class's private scope; names it does not declare belong to an outer class.
+    fn close_private_scope(&mut self) -> Result<(), Error> {
+        let scope = self.private_scopes.pop().expect("class scope");
+        for name in scope.references {
+            if scope.declared.iter().any(|(declared, _, _)| *declared == name) {
+                continue;
+            }
+            match self.private_scopes.last_mut() {
+                Some(outer) => outer.references.push(name),
+                None => {
+                    return Err(self.syntax(format_args!("private name {} is not defined", &name[1..])));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ends_in_private_member(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Chain(inner) => Self::ends_in_private_member(inner),
+            ExprKind::Member(_, key) | ExprKind::OptionalMember(_, key) => matches!(
+                &key.kind,
+                ExprKind::Literal(Value::String(name)) if name.starts_with('\0')
+            ),
+            _ => false,
+        }
     }
 
     fn module(&mut self) -> Result<Module, Error> {
         self.module_scope = true;
+        self.strict = true;
         let mut module = Module {
             body: Vec::new(),
             requests: Vec::new(),
@@ -350,12 +572,13 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             let (local, statement) = if self.eat(Tag::Function) {
+                let generator = self.eat(Tag::Star);
                 let name = if self.peek() == Tag::Identifier {
                     self.identifier()?
                 } else {
                     synthetic
                 };
-                let function = self.function(Some(name.clone()), asynchronous)?;
+                let function = self.function(Some(name.clone()), asynchronous, generator)?;
                 (name, Stmt::Function(function))
             } else {
                 let value = self.assignment()?;
@@ -418,18 +641,23 @@ impl<'a> Parser<'a> {
 
         let statement = match self.peek() {
             Tag::Let | Tag::Const | Tag::Var | Tag::Function => self.statement()?,
+            _ if self.word_is_reserved("class") => self.statement()?,
             _ if self.async_function_start() => self.statement()?,
             _ => return Err(self.syntax("expected an export declaration")),
         };
-        let names: Vec<_> = match &statement {
-            Stmt::Declare(_, bindings) => bindings.iter().map(|(name, _)| name).collect(),
-            Stmt::Destructure(_, names, _) => names.iter().flatten().collect(),
-            Stmt::Function(function) => function.name.iter().collect(),
+        let names: Vec<String> = match &statement {
+            Stmt::Declare(_, bindings) => bindings.iter().map(|(name, _)| name.clone()).collect(),
+            Stmt::Destructure(_, declarators) => declarator_names(declarators)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            Stmt::Function(function) => function.name.iter().cloned().collect(),
+            Stmt::Class(class) => class.name.iter().cloned().collect(),
             _ => unreachable!(),
         };
         module
             .exports
-            .extend(names.into_iter().map(|name| (name.clone(), name.clone())));
+            .extend(names.into_iter().map(|name| (name.clone(), name)));
         module.body.push(statement);
         Ok(())
     }
@@ -498,8 +726,9 @@ impl<'a> Parser<'a> {
         if self.async_function_start() {
             self.advance();
             self.advance();
+            let generator = self.eat(Tag::Star);
             let name = self.identifier()?;
-            return Ok(Stmt::Function(self.function(Some(name), true)?));
+            return Ok(Stmt::Function(self.function(Some(name), true, generator)?));
         }
         if self.peek() == Tag::Identifier && self.peek_offset(1) == Tag::Colon {
             let name = self.identifier()?;
@@ -526,10 +755,16 @@ impl<'a> Parser<'a> {
             }
             Tag::LeftBrace => Stmt::Block(self.block()?),
             Tag::Let | Tag::Const | Tag::Var => self.declaration()?,
-            Tag::Function => {
+            Tag::Reserved if self.word_is_reserved("class") => {
                 self.advance();
                 let name = self.identifier()?;
-                Stmt::Function(self.function(Some(name), false)?)
+                Stmt::Class(self.class_tail(Some(name))?)
+            }
+            Tag::Function => {
+                self.advance();
+                let generator = self.eat(Tag::Star);
+                let name = self.identifier()?;
+                Stmt::Function(self.function(Some(name), false, generator)?)
             }
             Tag::If => {
                 self.advance();
@@ -570,14 +805,42 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let body = self.block()?;
                 let handler = if self.eat(Tag::Catch) {
+                    let mut pattern = None;
                     let binding = if self.eat(Tag::LeftParen) {
-                        let name = self.identifier()?;
+                        let name = if matches!(self.peek(), Tag::LeftBracket | Tag::LeftBrace) {
+                            pattern = Some(self.binding_target()?);
+                            "%catch".to_owned()
+                        } else {
+                            self.identifier()?
+                        };
                         self.expect(Tag::RightParen)?;
                         Some(name)
                     } else {
                         None
                     };
-                    Some((binding, self.block()?))
+                    let mut body = self.block()?;
+                    if let Some(name) = &binding {
+                        let mut lexical = Vec::new();
+                        lexical_names(&body, &mut lexical);
+                        if lexical.contains(&name.as_str()) && pattern.is_none() {
+                            return Err(self.syntax(format_args!(
+                                "identifier {name} has already been declared"
+                            )));
+                        }
+                    }
+                    if let Some(target) = pattern {
+                        body.insert(
+                            0,
+                            Stmt::Destructure(
+                                Declaration::Let,
+                                vec![Declarator {
+                                    target,
+                                    init: Some(Expr::leaf(ExprKind::Variable("%catch".into()))),
+                                }],
+                            ),
+                        );
+                    }
+                    Some((binding, body))
                 } else {
                     None
                 };
@@ -674,11 +937,14 @@ impl<'a> Parser<'a> {
             cases.push(SwitchCase { test, body });
         }
         self.expect(Tag::RightBrace)?;
+        let lists: Vec<&[Stmt]> = cases.iter().map(|case| case.body.as_slice()).collect();
+        self.check_scope(&lists, false, None)?;
         Ok(cases)
     }
 
     fn single_statement(&mut self) -> Result<Stmt, Error> {
         if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Function)
+            || self.word_is_reserved("class")
             || self.async_function_start()
         {
             return Err(self.syntax("declaration requires a block here"));
@@ -687,65 +953,119 @@ impl<'a> Parser<'a> {
     }
 
     fn declaration(&mut self) -> Result<Stmt, Error> {
-        if self.peek_offset(1) == Tag::LeftBracket {
-            let mode = match self.advance().tag {
-                Tag::Let => Declaration::Let,
-                Tag::Const => Declaration::Const,
-                _ => Declaration::Var,
-            };
-            self.expect(Tag::LeftBracket)?;
-            let mut names = Vec::new();
-            while self.peek() != Tag::RightBracket {
-                if names.len() >= 4096 {
-                    return Err(Error::limit("binding count"));
-                }
-                if self.eat(Tag::Comma) {
-                    names.push(None);
-                    continue;
-                }
-                names.push(Some(self.identifier()?));
-                if !self.eat(Tag::Comma) {
-                    break;
-                }
-            }
-            self.expect(Tag::RightBracket)?;
-            self.expect(Tag::Assign)?;
-            let initializer = self.assignment()?;
-            self.terminate()?;
-            return Ok(Stmt::Destructure(mode, names, initializer));
-        }
-        let (mode, bindings) = self.declaration_head()?;
+        let (mode, declarators) = self.declarators()?;
         self.terminate()?;
-        Ok(Stmt::Declare(mode, bindings))
+        Ok(Self::declaration_statement(mode, declarators))
     }
 
-    fn declaration_head(&mut self) -> Result<(Declaration, Bindings), Error> {
+    fn declaration_statement(mode: Declaration, declarators: Vec<Declarator>) -> Stmt {
+        if declarators
+            .iter()
+            .all(|declarator| matches!(declarator.target, Pattern::Name(_)))
+        {
+            let bindings = declarators
+                .into_iter()
+                .map(|declarator| {
+                    let Pattern::Name(name) = declarator.target else {
+                        unreachable!()
+                    };
+                    (name, declarator.init)
+                })
+                .collect();
+            Stmt::Declare(mode, bindings)
+        } else {
+            Stmt::Destructure(mode, declarators)
+        }
+    }
+
+    fn declarators(&mut self) -> Result<(Declaration, Vec<Declarator>), Error> {
         let mode = match self.advance().tag {
             Tag::Let => Declaration::Let,
             Tag::Const => Declaration::Const,
             _ => Declaration::Var,
         };
-        let mut bindings = Vec::new();
+        let mut declarators = Vec::new();
         loop {
-            let name = self.identifier()?;
-            let value = if self.eat(Tag::Assign) {
+            let target = self.binding_target()?;
+            let init = if self.eat(Tag::Assign) {
                 Some(self.assignment()?)
-            } else if mode == Declaration::Const {
-                return Err(self.syntax("const declaration requires an initializer"));
+            } else if mode == Declaration::Const
+                || !matches!(target, Pattern::Name(_))
+            {
+                if !self.in_for_head_of_in() {
+                    return Err(self.syntax("declaration requires an initializer"));
+                }
+                None
             } else {
                 None
             };
-            bindings.push((name, value));
+            declarators.push(Declarator { target, init });
             if !self.eat(Tag::Comma) {
                 break;
             }
+        }
+        Ok((mode, declarators))
+    }
+
+    /// True when a missing initializer is acceptable because `of`/`in` follows.
+    fn in_for_head_of_in(&self) -> bool {
+        !self.allow_in && (self.token_is_of(0) || self.peek() == Tag::In)
+    }
+
+    fn declaration_head(&mut self) -> Result<(Declaration, Bindings), Error> {
+        let (mode, declarators) = self.declarators()?;
+        let mut bindings = Vec::new();
+        for declarator in declarators {
+            let Pattern::Name(name) = declarator.target else {
+                return Err(self.syntax("destructuring is not supported here"));
+            };
+            bindings.push((name, declarator.init));
         }
         Ok((mode, bindings))
     }
 
     fn for_loop(&mut self) -> Result<Stmt, Error> {
         self.expect(Tag::For)?;
+        let is_await = self.await_count.is_some() && self.word_at(0, "await");
+        if is_await {
+            self.advance();
+            if let Some(count) = self.await_count.as_mut() {
+                *count += 1;
+            }
+        }
         self.expect(Tag::LeftParen)?;
+        if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Var)
+            && matches!(self.peek_offset(1), Tag::LeftBracket | Tag::LeftBrace)
+        {
+            let start = self.cursor;
+            let old_allow_in = std::mem::replace(&mut self.allow_in, false);
+            let head = self.declarators();
+            self.allow_in = old_allow_in;
+            let (mode, mut declarators) = head?;
+            if declarators.len() == 1
+                && declarators[0].init.is_none()
+                && (self.token_is_of(0) || self.peek() == Tag::In)
+            {
+                let target = declarators.remove(0).target;
+                let enumerate = self.advance().tag == Tag::In;
+                let iterable = if enumerate {
+                    self.sequence()?
+                } else {
+                    self.assignment()?
+                };
+                self.expect(Tag::RightParen)?;
+                let body = self.loop_body()?;
+                return Ok(Stmt::ForOf(ForOfLoop {
+                    enumerate,
+                    is_await,
+                    target: ForOfTarget::Pattern(mode, target),
+                    iterable,
+                    body,
+                }));
+            }
+            // A classic loop with a destructuring initializer: reparse generically below.
+            self.cursor = start;
+        }
         if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Var)
             && self.peek_offset(1) == Tag::Identifier
             && (self.token_is_of(2) || self.peek_offset(2) == Tag::In)
@@ -775,6 +1095,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::ForOf(ForOfLoop {
                 enumerate,
+                is_await,
                 target: ForOfTarget::Declare(mode, name),
                 iterable,
                 body,
@@ -785,8 +1106,28 @@ impl<'a> Parser<'a> {
             Ok(match self.peek() {
                 Tag::Semicolon => None,
                 Tag::Let | Tag::Const | Tag::Var => {
-                    let (mode, bindings) = self.declaration_head()?;
-                    Some(ForInitializer::Declare(mode, bindings))
+                    let (mode, declarators) = self.declarators()?;
+                    if declarators
+                        .iter()
+                        .all(|declarator| matches!(declarator.target, Pattern::Name(_)))
+                    {
+                        let bindings = declarators
+                            .into_iter()
+                            .map(|declarator| {
+                                let Pattern::Name(name) = declarator.target else {
+                                    unreachable!()
+                                };
+                                (name, declarator.init)
+                            })
+                            .collect();
+                        Some(ForInitializer::Declare(mode, bindings))
+                    } else {
+                        let names = declarator_names(&declarators)
+                            .into_iter()
+                            .map(|name| (name.to_owned(), None))
+                            .collect();
+                        Some(ForInitializer::Destructure(mode, declarators, names))
+                    }
                 }
                 _ => Some(ForInitializer::Expression(self.sequence()?)),
             })
@@ -797,9 +1138,13 @@ impl<'a> Parser<'a> {
             let Some(ForInitializer::Expression(target)) = initializer else {
                 return Err(self.syntax("invalid for-of target"));
             };
-            if !target.is_target() {
+            let for_target = if matches!(target.kind, ExprKind::Array(_) | ExprKind::Object(_)) {
+                ForOfTarget::AssignPattern(self.expression_pattern(target)?)
+            } else if target.is_target() {
+                ForOfTarget::Expression(target)
+            } else {
                 return Err(self.syntax("invalid for-of target"));
-            }
+            };
             let enumerate = self.advance().tag == Tag::In;
             let iterable = if enumerate {
                 self.sequence()?
@@ -810,7 +1155,8 @@ impl<'a> Parser<'a> {
             let body = self.loop_body()?;
             return Ok(Stmt::ForOf(ForOfLoop {
                 enumerate,
-                target: ForOfTarget::Expression(target),
+                is_await,
+                target: for_target,
                 iterable,
                 body,
             }));
@@ -829,8 +1175,10 @@ impl<'a> Parser<'a> {
         };
         self.expect(Tag::RightParen)?;
         let body = self.loop_body()?;
-        if let Some(ForInitializer::Declare(Declaration::Let | Declaration::Const, bindings)) =
-            &initializer
+        if let Some(
+            ForInitializer::Declare(Declaration::Let | Declaration::Const, bindings)
+            | ForInitializer::Destructure(Declaration::Let | Declaration::Const, _, bindings),
+        ) = &initializer
         {
             let mut names = HashSet::new();
             collect_variables(std::slice::from_ref(body.as_ref()), &mut names);
@@ -864,24 +1212,51 @@ impl<'a> Parser<'a> {
     }
 
     fn block(&mut self) -> Result<Vec<Stmt>, Error> {
+        let body = self.block_unchecked()?;
+        self.check_scope(&[&body], false, None)?;
+        Ok(body)
+    }
+
+    fn block_unchecked(&mut self) -> Result<Vec<Stmt>, Error> {
         self.expect(Tag::LeftBrace)?;
         self.statements(Tag::RightBrace)
+    }
+
+    /// Early errors for one declaration scope: duplicate lexical names and
+    /// lexical names that collide with `var` names or parameters.
+    fn check_scope(
+        &self,
+        lists: &[&[Stmt]],
+        function_level: bool,
+        parameters: Option<&HashSet<String>>,
+    ) -> Result<(), Error> {
+        check_lexical_scope(lists, function_level, self.strict, parameters)
+            .map_err(|name| self.syntax(format_args!("identifier {name} has already been declared")))
     }
 
     fn function(
         &mut self,
         name: Option<String>,
         asynchronous: bool,
+        generator: bool,
     ) -> Result<Rc<Function>, Error> {
-        let params = self.function_parameters(asynchronous)?;
-        self.function_body(name, params, FunctionKind::Ordinary, asynchronous)
+        let params = self.function_parameters(asynchronous, generator)?;
+        self.function_body(name, params, FunctionKind::Ordinary, asynchronous, generator)
     }
 
-    fn function_parameters(&mut self, reserve_await: bool) -> Result<Bindings, Error> {
+    fn function_parameters(
+        &mut self,
+        reserve_await: bool,
+        generator: bool,
+    ) -> Result<Bindings, Error> {
         self.expect(Tag::LeftParen)?;
         let old_await_count = std::mem::replace(&mut self.await_count, reserve_await.then_some(0));
         let old_allow_in = std::mem::replace(&mut self.allow_in, true);
+        let old_generator = std::mem::replace(&mut self.in_generator, generator);
+        let old_parameters = std::mem::replace(&mut self.in_parameters, true);
         let params = self.parameters();
+        self.in_generator = old_generator;
+        self.in_parameters = old_parameters;
         self.allow_in = old_allow_in;
         let await_count = std::mem::replace(&mut self.await_count, old_await_count);
         let params = params?;
@@ -898,23 +1273,58 @@ impl<'a> Parser<'a> {
         params: Bindings,
         kind: FunctionKind,
         asynchronous: bool,
+        generator: bool,
     ) -> Result<Rc<Function>, Error> {
         if asynchronous
             && (name.as_deref() == Some("await") || params.iter().any(|(name, _)| name == "await"))
         {
             return Err(self.syntax("await cannot be an async function binding"));
         }
-        let has_defaults = params.iter().any(|(_, init)| init.is_some());
-        let mut parameter_names = HashSet::new();
-        if (self.module_scope || kind != FunctionKind::Ordinary || has_defaults)
+        let extras = std::mem::take(&mut self.params_extra);
+        let has_defaults = extras.non_simple || params.iter().any(|(_, init)| init.is_some());
+        let mut every_parameter: HashSet<String> =
+            params.iter().map(|(name, _)| name.clone()).collect();
+        every_parameter.extend(extras.rest.iter().cloned());
+        for statement in &extras.prologue {
+            if let Stmt::Destructure(_, declarators) = statement {
+                every_parameter.extend(declarator_names(declarators).into_iter().map(str::to_owned));
+            }
+        }
+        let mut parameter_names: HashSet<String> = HashSet::new();
+        let body_strict = self.strict || self.body_has_use_strict();
+        if (body_strict || kind != FunctionKind::Ordinary || has_defaults)
             && params
                 .iter()
-                .any(|(name, _)| !parameter_names.insert(name.as_str()))
+                .any(|(name, _)| !parameter_names.insert(name.clone()))
         {
             return Err(self.syntax("duplicate function parameter"));
         }
+        for statement in &extras.prologue {
+            if let Stmt::Destructure(_, declarators) = statement {
+                for name in declarator_names(declarators) {
+                    if !parameter_names.insert(name.to_owned()) {
+                        return Err(self.syntax("duplicate function parameter"));
+                    }
+                }
+            }
+        }
+        if let Some(rest) = &extras.rest {
+            if !parameter_names.insert(rest.clone()) {
+                return Err(self.syntax("duplicate function parameter"));
+            }
+        }
         self.function_depth += 1;
+        let derived_this = match kind {
+            FunctionKind::Arrow => self.this_in_derived,
+            FunctionKind::DerivedConstructor => true,
+            _ => false,
+        };
+        let old_this_in_derived = std::mem::replace(&mut self.this_in_derived, derived_this);
+        let old_saw_super = std::mem::replace(&mut self.saw_super, false);
         let old_await_count = std::mem::replace(&mut self.await_count, asynchronous.then_some(0));
+        let old_strict = std::mem::replace(&mut self.strict, body_strict);
+        let old_generator = std::mem::replace(&mut self.in_generator, generator);
+        let old_in_parameters = std::mem::replace(&mut self.in_parameters, false);
         let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let old_switch_depth = std::mem::replace(&mut self.switch_depth, 0);
         let old_labels = std::mem::take(&mut self.labels);
@@ -922,14 +1332,31 @@ impl<'a> Parser<'a> {
             self.assignment()
                 .map(|value| vec![Stmt::Return(Some(value))])
         } else {
-            self.block()
+            self.block_unchecked()
+        };
+        let body = match body {
+            Ok(body) => self
+                .check_scope(&[&body], true, Some(&every_parameter))
+                .map(|()| body),
+            Err(error) => Err(error),
         };
         let await_count = std::mem::replace(&mut self.await_count, old_await_count);
+        self.strict = old_strict;
+        self.in_generator = old_generator;
+        self.in_parameters = old_in_parameters;
+        self.this_in_derived = old_this_in_derived;
+        let used_super = self.saw_super;
+        self.saw_super = old_saw_super || (kind == FunctionKind::Arrow && used_super);
         self.loop_depth = old_loop_depth;
         self.switch_depth = old_switch_depth;
         self.labels = old_labels;
         self.function_depth -= 1;
-        let body = body?;
+        let mut body = body?;
+        if !extras.prologue.is_empty() {
+            let mut full = extras.prologue;
+            full.append(&mut body);
+            body = full;
+        }
         if has_defaults {
             if has_use_strict_directive(&body) {
                 return Err(self.syntax("use strict directive with non-simple parameters"));
@@ -939,10 +1366,11 @@ impl<'a> Parser<'a> {
                     Stmt::Declare(mode, bindings) if *mode != Declaration::Var => bindings
                         .iter()
                         .any(|(name, _)| parameter_names.contains(name.as_str())),
-                    Stmt::Destructure(mode, names, _) if *mode != Declaration::Var => names
-                        .iter()
-                        .flatten()
-                        .any(|name| parameter_names.contains(name.as_str())),
+                    Stmt::Destructure(mode, declarators) if *mode != Declaration::Var => {
+                        declarator_names(declarators)
+                            .iter()
+                            .any(|name| parameter_names.contains(*name))
+                    }
                     _ => false,
                 };
                 if redeclared {
@@ -950,52 +1378,111 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        // A continuation stores only a statement position and a declaration cursor.
-        // Reject any await whose surrounding expression or statement would need extra state.
-        if let Some(count) = await_count {
-            let supported = body
-                .iter()
-                .map(|statement| {
-                    let at_root =
-                        |expr: &Expr| usize::from(matches!(expr.kind, ExprKind::Await(_)));
-                    match statement {
-                        Stmt::Expr(expr) | Stmt::Return(Some(expr)) => at_root(expr),
-                        Stmt::Declare(_, bindings) => bindings
-                            .iter()
-                            .filter_map(|(_, value)| value.as_ref())
-                            .map(at_root)
-                            .sum(),
-                        _ => 0,
-                    }
-                })
-                .sum::<usize>();
-            if count != supported {
-                return Err(self.syntax("await is supported only at the root of an async function expression statement, declaration initializer, or return"));
+        let _ = await_count;
+        if body_strict {
+            for (name, _) in &params {
+                if is_strict_binding_name(name) {
+                    return Err(self.syntax(format_args!("invalid strict mode binding {name}")));
+                }
+            }
+            if let Some(name) = &name {
+                if kind == FunctionKind::Ordinary && is_strict_binding_name(name) {
+                    return Err(self.syntax(format_args!("invalid strict mode binding {name}")));
+                }
             }
         }
         Ok(Rc::new(Function {
+            strict: body_strict,
             name,
             params,
+            rest: extras.rest,
             body,
             kind,
             asynchronous,
+            generator,
+            uses_super: used_super,
         }))
     }
 
-    fn parameters(&mut self) -> Result<Bindings, Error> {
-        let mut params = Vec::new();
-        while self.peek() != Tag::RightParen {
-            let name = self.identifier()?;
-            let initializer = if self.eat(Tag::Assign) {
-                Some(self.assignment()?)
+    /// Reports whether the string literals starting at `index` include `"use strict"`.
+    fn directive_prologue_is_strict(&self, mut index: usize) -> bool {
+        while self
+            .tokens
+            .get(index)
+            .is_some_and(|token| token.tag == Tag::String)
+        {
+            let token = &self.tokens[index];
+            let next = self.tokens.get(index + 1);
+            let terminated = next.is_none_or(|next| {
+                matches!(next.tag, Tag::Semicolon | Tag::RightBrace | Tag::End)
+                    || next.line_break_before
+            });
+            if !terminated {
+                return false;
+            }
+            if &self.source[token.start + 1..token.end - 1] == "use strict" {
+                return true;
+            }
+            index += if next.is_some_and(|next| next.tag == Tag::Semicolon) {
+                2
             } else {
-                None
+                1
             };
-            params.push((name, initializer));
+        }
+        false
+    }
+
+    /// Looks ahead at a function body's directive prologue.
+    fn body_has_use_strict(&self) -> bool {
+        self.peek() == Tag::LeftBrace && self.directive_prologue_is_strict(self.cursor + 1)
+    }
+
+    fn parameters(&mut self) -> Result<Bindings, Error> {
+        let mut params: Bindings = Vec::new();
+        let mut extras = ParamExtras::default();
+        while self.peek() != Tag::RightParen {
+            if params.len() >= 4096 {
+                return Err(Error::limit("binding count"));
+            }
+            if self.eat(Tag::Spread) {
+                extras.non_simple = true;
+                let target = self.binding_target()?;
+                match target {
+                    Pattern::Name(name) => extras.rest = Some(name),
+                    pattern => {
+                        extras.rest = Some("%rest".into());
+                        extras.prologue.push(Stmt::Destructure(
+                            Declaration::Var,
+                            vec![Declarator {
+                                target: pattern,
+                                init: Some(Expr::leaf(ExprKind::Variable("%rest".into()))),
+                            }],
+                        ));
+                    }
+                }
+                break;
+            }
+            let element = self.binding_element()?;
+            match element.target {
+                Pattern::Name(name) => params.push((name, element.default)),
+                pattern => {
+                    extras.non_simple = true;
+                    let name = format!("%p{}", params.len());
+                    extras.prologue.push(Stmt::Destructure(
+                        Declaration::Var,
+                        vec![Declarator {
+                            target: pattern,
+                            init: Some(Expr::leaf(ExprKind::Variable(name.clone()))),
+                        }],
+                    ));
+                    params.push((name, element.default));
+                }
+            }
             if !self.eat(Tag::Comma) {
                 break;
             }
         }
+        self.params_extra = extras;
         Ok(params)
     }
 
@@ -1031,7 +1518,39 @@ impl<'a> Parser<'a> {
         self.nested(Self::assignment_inner)
     }
 
+    fn yield_expression(&mut self) -> Result<Expr, Error> {
+        if self.in_parameters {
+            return Err(self.syntax("yield is not allowed in parameters"));
+        }
+        self.advance();
+        let next = self.current();
+        let bare = next.line_break_before
+            || matches!(
+                next.tag,
+                Tag::RightParen
+                    | Tag::RightBracket
+                    | Tag::RightBrace
+                    | Tag::Comma
+                    | Tag::Semicolon
+                    | Tag::Colon
+                    | Tag::End
+                    | Tag::TemplateTail
+            )
+            || (!self.allow_in && self.peek() == Tag::In);
+        let delegate = !bare && self.eat(Tag::Star);
+        let argument = if bare {
+            None
+        } else {
+            Some(Box::new(self.assignment()?))
+        };
+        let height = argument.as_ref().map_or(0, |value| value.height);
+        Expr::enclosing(ExprKind::Yield(argument, delegate), height)
+    }
+
     fn assignment_inner(&mut self) -> Result<Expr, Error> {
+        if self.in_generator && self.word_at(0, "yield") {
+            return self.yield_expression();
+        }
         let asynchronous = self.word_at(0, "async")
             && self
                 .tokens
@@ -1042,7 +1561,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         if let Some(params) = self.arrow_parameters(asynchronous)? {
-            let function = self.function_body(None, params, FunctionKind::Arrow, asynchronous)?;
+            let function = self.function_body(None, params, FunctionKind::Arrow, asynchronous, false)?;
             return Ok(Expr::leaf(ExprKind::Function(function)));
         }
 
@@ -1057,11 +1576,25 @@ impl<'a> Parser<'a> {
                 height,
             )?;
         }
+        if self.peek() == Tag::Assign
+            && !left.grouped
+            && matches!(left.kind, ExprKind::Array(_) | ExprKind::Object(_))
+        {
+            let pattern = self.expression_pattern(left)?;
+            self.advance();
+            let right = self.assignment()?;
+            let height = right.height;
+            return Expr::enclosing(
+                ExprKind::AssignPattern(Box::new(pattern), Box::new(right)),
+                height,
+            );
+        }
         let op = match self.peek() {
             Tag::Assign => None,
             Tag::PlusAssign => Some(Binary::Add),
             Tag::MinusAssign => Some(Binary::Subtract),
             Tag::StarAssign => Some(Binary::Multiply),
+            Tag::StarStarAssign => Some(Binary::Exponent),
             Tag::SlashAssign => Some(Binary::Divide),
             Tag::PercentAssign => Some(Binary::Remainder),
             Tag::BitAndAssign => Some(Binary::BitAnd),
@@ -1109,7 +1642,10 @@ impl<'a> Parser<'a> {
             self.expect_arrow()?;
             return Ok(Some(vec![(name, None)]));
         }
-        let params = self.function_parameters(asynchronous || self.await_count.is_some())?;
+        let params = self.function_parameters(
+            asynchronous || self.await_count.is_some(),
+            self.in_generator,
+        )?;
         self.expect_arrow()?;
         Ok(Some(params))
     }
@@ -1131,7 +1667,13 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.advance();
-            let right = self.binary(precedence + 1)?;
+            if matches!(op, Binary::Exponent)
+                && matches!(left.kind, ExprKind::Unary(..) | ExprKind::Await(..))
+                && !left.grouped
+            {
+                return Err(self.syntax("unary operator before ** needs parentheses"));
+            }
+            let right = self.binary(if matches!(op, Binary::Exponent) { precedence } else { precedence + 1 })?;
             let conflicts = |expr: &Expr| {
                 !expr.grouped
                     && matches!(
@@ -1165,7 +1707,7 @@ impl<'a> Parser<'a> {
             let height = value.height;
             return Expr::enclosing(ExprKind::Await(Box::new(value)), height);
         }
-        if self.eat(Tag::New) {
+        if !self.at_new_target() && self.eat(Tag::New) {
             let token = self.current();
             if self.peek_offset(1) == Tag::LeftParen
                 && &self.source[token.start..token.end] == "import"
@@ -1200,14 +1742,54 @@ impl<'a> Parser<'a> {
         };
         self.advance();
         let operand = self.nested(Self::unary)?;
-        if self.module_scope
+        if self.strict
             && matches!(op, Unary::Delete)
             && matches!(operand.kind, ExprKind::Variable(_))
         {
             return Err(self.syntax("cannot delete an unqualified module identifier"));
         }
+        if matches!(op, Unary::Delete) && Self::ends_in_private_member(&operand) {
+            return Err(self.syntax("private fields cannot be deleted"));
+        }
         let height = operand.height;
         Expr::enclosing(ExprKind::Unary(op, Box::new(operand)), height)
+    }
+
+    /// Parses call arguments after the opening parenthesis, through the closing one.
+    fn call_arguments(&mut self) -> Result<Vec<Expr>, Error> {
+        let mut args = Vec::new();
+        while self.peek() != Tag::RightParen {
+            if args.len() >= 4096 {
+                return Err(Error::limit("call arguments"));
+            }
+            if self.eat(Tag::Spread) {
+                let value = self.assignment()?;
+                let height = value.height;
+                args.push(Expr::enclosing(ExprKind::Spread(Box::new(value)), height)?);
+            } else {
+                args.push(self.assignment()?);
+            }
+            if !self.eat(Tag::Comma) {
+                break;
+            }
+        }
+        self.expect(Tag::RightParen)?;
+        Ok(args)
+    }
+
+    /// A template token that opens a literal (starts with a backtick) rather than
+    /// continuing a substitution (starts with a closing brace).
+    fn at_template_start(&self) -> bool {
+        let token = self.current();
+        self.source.as_bytes().get(token.start) == Some(&b'`')
+    }
+
+    fn at_new_target(&self) -> bool {
+        self.peek() == Tag::New
+            && self.peek_offset(1) == Tag::Dot
+            && self.tokens.get(self.cursor + 2).is_some_and(|token| {
+                &self.source[token.start..token.end] == "target"
+            })
     }
 
     fn postfix(&mut self) -> Result<Expr, Error> {
@@ -1219,14 +1801,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                     optional = true;
                     if self.eat(Tag::LeftParen) {
-                        let mut args = Vec::new();
-                        while self.peek() != Tag::RightParen {
-                            args.push(self.assignment()?);
-                            if !self.eat(Tag::Comma) {
-                                break;
-                            }
-                        }
-                        self.expect(Tag::RightParen)?;
+                        let args = self.call_arguments()?;
                         let height = args
                             .iter()
                             .map(|arg| arg.height)
@@ -1237,6 +1812,10 @@ impl<'a> Parser<'a> {
                             let key = self.sequence()?;
                             self.expect(Tag::RightBracket)?;
                             key
+                        } else if self.peek() == Tag::PrivateName {
+                            let name = self.take_text();
+                            self.private_reference(&format!("\0{name}"))?;
+                            Expr::leaf(ExprKind::Literal(Value::String(format!("\0{name}"))))
                         } else {
                             Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
                         };
@@ -1247,16 +1826,15 @@ impl<'a> Parser<'a> {
                         )?
                     }
                 }
+                Tag::TemplateHead | Tag::TemplateTail if self.at_template_start() => {
+                    if optional {
+                        return Err(self.syntax("tagged template in an optional chain"));
+                    }
+                    self.nested(|parser| parser.tagged_template(value))?
+                }
                 Tag::LeftParen => {
                     self.advance();
-                    let mut args = Vec::new();
-                    while self.peek() != Tag::RightParen {
-                        args.push(self.assignment()?);
-                        if !self.eat(Tag::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(Tag::RightParen)?;
+                    let args = self.call_arguments()?;
                     let height = args
                         .iter()
                         .map(|arg| arg.height)
@@ -1265,7 +1843,13 @@ impl<'a> Parser<'a> {
                 }
                 Tag::Dot | Tag::LeftBracket => {
                     let key = if self.eat(Tag::Dot) {
-                        Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                        if self.peek() == Tag::PrivateName {
+                            let name = self.take_text();
+                            self.private_reference(&format!("\0{name}"))?;
+                            Expr::leaf(ExprKind::Literal(Value::String(format!("\0{name}"))))
+                        } else {
+                            Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                        }
                     } else {
                         self.advance();
                         let key = self.sequence()?;
@@ -1306,7 +1890,13 @@ impl<'a> Parser<'a> {
     fn mark_new(mut value: Expr) -> Result<Expr, Error> {
         match value.kind {
             ExprKind::Call(callee, args) => {
-                value.kind = ExprKind::New(callee, args);
+                // `new a.b(x).c(y)`: only the first argument list belongs to `new`.
+                if Self::contains_call(&callee) {
+                    let callee = Self::mark_new(*callee)?;
+                    value.kind = ExprKind::Call(Box::new(callee), args);
+                } else {
+                    value.kind = ExprKind::New(callee, args);
+                }
                 Ok(value)
             }
             ExprKind::Member(base, key) => {
@@ -1331,7 +1921,7 @@ impl<'a> Parser<'a> {
         if !target.is_target() {
             return Err(self.syntax("invalid assignment target"));
         }
-        if self.module_scope
+        if self.strict
             && matches!(&target.kind, ExprKind::Variable(name) if name == "eval" || name == "arguments")
         {
             return Err(self.syntax("invalid module assignment target"));
@@ -1343,28 +1933,85 @@ impl<'a> Parser<'a> {
         if self.async_function_start() {
             self.advance();
             self.advance();
+            let generator = self.eat(Tag::Star);
+            let old_generator = std::mem::replace(&mut self.in_generator, generator);
             let name = if self.peek() == Tag::Identifier {
-                Some(self.identifier()?)
+                self.identifier().map(Some)
             } else {
-                None
+                Ok(None)
             };
-            return Ok(Expr::leaf(ExprKind::Function(self.function(name, true)?)));
+            self.in_generator = old_generator;
+            return Ok(Expr::leaf(ExprKind::Function(
+                self.function(name?, true, generator)?,
+            )));
         }
         let kind = match self.peek() {
             Tag::Identifier => {
+                self.check_escaped_reserved(self.cursor)?;
                 let name = self.take_text();
-                if self.module_scope
+                if self.strict
                     && name != "arguments"
                     && name != "eval"
                     && is_strict_binding_name(&name)
                 {
                     return Err(self.syntax(format_args!("invalid module identifier {name}")));
                 }
+                if self.in_generator && name == "yield" {
+                    return Err(self.syntax("yield is reserved in a generator"));
+                }
                 ExprKind::Variable(name)
+            }
+            Tag::New if self.at_new_target() => {
+                self.advance();
+                self.advance();
+                self.advance();
+                self.saw_super = true;
+                ExprKind::NewTarget
             }
             Tag::This => {
                 self.advance();
-                ExprKind::This
+                if self.this_in_derived {
+                    ExprKind::DerivedThis
+                } else {
+                    ExprKind::This
+                }
+            }
+            Tag::PrivateName if self.peek_offset(1) == Tag::In => {
+                let name = self.take_text();
+                self.private_reference(&format!("\0{name}"))?;
+                ExprKind::Literal(Value::String(format!("\0{name}")))
+            }
+            Tag::Reserved if self.word_is_reserved("class") => {
+                self.advance();
+                let name = if self.peek() == Tag::Identifier && !self.word_at(0, "extends") {
+                    Some(self.identifier()?)
+                } else {
+                    None
+                };
+                return Ok(Expr::leaf(ExprKind::Class(self.class_tail(name)?)));
+            }
+            Tag::Reserved if self.word_is_reserved("super") => {
+                self.advance();
+                self.saw_super = true;
+                if self.eat(Tag::LeftParen) {
+                    let args = self.call_arguments()?;
+                    let height = args.iter().map(|arg| arg.height).max().unwrap_or(0);
+                    return Expr::enclosing(ExprKind::SuperCall(args), height);
+                }
+                let key = if self.eat(Tag::Dot) {
+                    Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                } else if self.eat(Tag::LeftBracket) {
+                    let key = self.sequence()?;
+                    self.expect(Tag::RightBracket)?;
+                    key
+                } else {
+                    return Err(self.syntax("unexpected super"));
+                };
+                let height = key.height;
+                return Expr::enclosing(
+                    ExprKind::SuperMember(Box::new(key), self.this_in_derived),
+                    height,
+                );
             }
             Tag::Reserved if self.eat_word("import") => {
                 if self.eat(Tag::LeftParen) {
@@ -1421,14 +2068,17 @@ impl<'a> Parser<'a> {
             }
             Tag::Function => {
                 self.advance();
+                let generator = self.eat(Tag::Star);
                 let old_await_count = self.await_count.take();
+                let old_generator = std::mem::replace(&mut self.in_generator, generator);
                 let name = if self.peek() == Tag::Identifier {
                     self.identifier().map(Some)
                 } else {
                     Ok(None)
                 };
                 self.await_count = old_await_count;
-                ExprKind::Function(self.function(name?, false)?)
+                self.in_generator = old_generator;
+                ExprKind::Function(self.function(name?, false, generator)?)
             }
             Tag::LeftParen => return self.parenthesized(),
             Tag::LeftBracket => return self.array(),
@@ -1443,8 +2093,12 @@ impl<'a> Parser<'a> {
         let mut height = 0;
         loop {
             let token = self.advance();
+            let bad_escape = token.bad_escape;
             let text = token.cooked.as_ref().expect("template token value").clone();
-            if token.tag == Tag::TemplateTail {
+            if bad_escape {
+                return Err(self.syntax("invalid escape sequence in template"));
+            }
+            if self.tokens[self.cursor - 1].tag == Tag::TemplateTail {
                 return Expr::enclosing(ExprKind::Template(parts, text), height);
             }
             let expr = self.sequence()?;
@@ -1454,6 +2108,45 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax("expected end of template substitution"));
             }
         }
+    }
+
+    fn tagged_template(&mut self, tag: Expr) -> Result<Expr, Error> {
+        let mut cooked = Vec::new();
+        let mut raw = Vec::new();
+        let mut substitutions = Vec::new();
+        let mut height = tag.height;
+        loop {
+            let index = self.cursor;
+            self.advance();
+            let token = &self.tokens[index];
+            let tail = token.tag == Tag::TemplateTail;
+            let delimiter = if tail { 1 } else { 2 };
+            let segment = &self.source[token.start + 1..token.end - delimiter];
+            raw.push(segment.replace("\r\n", "\n").replace('\r', "\n"));
+            cooked.push(if token.bad_escape {
+                None
+            } else {
+                token.cooked.clone()
+            });
+            if tail {
+                break;
+            }
+            let expr = self.sequence()?;
+            height = height.max(expr.height);
+            substitutions.push(expr);
+            if !matches!(self.peek(), Tag::TemplateHead | Tag::TemplateTail) {
+                return Err(self.syntax("expected end of template substitution"));
+            }
+        }
+        let site = Rc::new(TemplateSite {
+            id: NEXT_TEMPLATE_SITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            cooked,
+            raw,
+        });
+        Expr::enclosing(
+            ExprKind::TaggedTemplate(Box::new(tag), site, substitutions),
+            height,
+        )
     }
 
     fn array(&mut self) -> Result<Expr, Error> {
@@ -1481,52 +2174,586 @@ impl<'a> Parser<'a> {
         Expr::enclosing(ExprKind::Array(items), height)
     }
 
-    fn object(&mut self) -> Result<Expr, Error> {
+    fn binding_target(&mut self) -> Result<Pattern, Error> {
+        match self.peek() {
+            Tag::LeftBracket => self.nested(Self::array_binding_pattern),
+            Tag::LeftBrace => self.nested(Self::object_binding_pattern),
+            _ => Ok(Pattern::Name(self.identifier()?)),
+        }
+    }
+
+    fn binding_element(&mut self) -> Result<PatternElement, Error> {
+        let target = self.binding_target()?;
+        let default = if self.eat(Tag::Assign) {
+            let old_allow_in = std::mem::replace(&mut self.allow_in, true);
+            let value = self.assignment();
+            self.allow_in = old_allow_in;
+            Some(value?)
+        } else {
+            None
+        };
+        Ok(PatternElement { target, default })
+    }
+
+    fn array_binding_pattern(&mut self) -> Result<Pattern, Error> {
+        self.expect(Tag::LeftBracket)?;
+        let mut elements = Vec::new();
+        let mut rest = None;
+        loop {
+            if elements.len() >= 4096 {
+                return Err(Error::limit("binding count"));
+            }
+            match self.peek() {
+                Tag::RightBracket => break,
+                Tag::Comma => {
+                    self.advance();
+                    elements.push(None);
+                    continue;
+                }
+                Tag::Spread => {
+                    self.advance();
+                    rest = Some(Box::new(self.binding_target()?));
+                    break;
+                }
+                _ => elements.push(Some(self.binding_element()?)),
+            }
+            if self.peek() == Tag::RightBracket {
+                break;
+            }
+            self.expect(Tag::Comma)?;
+        }
+        self.expect(Tag::RightBracket)?;
+        Ok(Pattern::Array(elements, rest))
+    }
+
+    fn object_binding_pattern(&mut self) -> Result<Pattern, Error> {
         self.expect(Tag::LeftBrace)?;
-        let mut fields = Vec::new();
-        let mut height = 0;
+        let mut properties = Vec::new();
+        let mut rest = None;
         while self.peek() != Tag::RightBrace {
+            if properties.len() >= 4096 {
+                return Err(Error::limit("binding count"));
+            }
+            if self.eat(Tag::Spread) {
+                rest = Some(Box::new(Pattern::Name(self.identifier()?)));
+                break;
+            }
             let short = self.peek() == Tag::Identifier;
-            let name = match self.peek() {
-                Tag::String => {
-                    let index = self.cursor;
-                    self.advance();
-                    self.tokens[index]
-                        .cooked
-                        .take()
-                        .expect("string token value")
-                }
-                Tag::Number => {
-                    let index = self.cursor;
-                    self.advance();
-                    super::number_string(self.number(&self.tokens[index])?)
-                }
-                _ => self.property_name()?,
-            };
-            let value = if self.eat(Tag::Colon) {
-                self.assignment()?
-            } else if self.peek() == Tag::LeftParen {
-                let params = self.function_parameters(false)?;
-                let function =
-                    self.function_body(Some(name.clone()), params, FunctionKind::Method, false)?;
-                Expr::leaf(ExprKind::Function(function))
+            let key = self.property_key()?;
+            if self.eat(Tag::Colon) {
+                let element = self.binding_element()?;
+                properties.push(PatternProperty {
+                    key,
+                    target: element.target,
+                    default: element.default,
+                });
             } else if short {
-                Expr::leaf(ExprKind::Variable(name.clone()))
+                let PropKey::Name(name) = &key else {
+                    unreachable!()
+                };
+                let name = name.clone();
+                if self.strict && is_strict_binding_name(&name) {
+                    return Err(self.syntax(format_args!("invalid module binding name {name}")));
+                }
+                let default = if self.eat(Tag::Assign) {
+                    let old_allow_in = std::mem::replace(&mut self.allow_in, true);
+                    let value = self.assignment();
+                    self.allow_in = old_allow_in;
+                    Some(value?)
+                } else {
+                    None
+                };
+                properties.push(PatternProperty {
+                    key,
+                    target: Pattern::Name(name),
+                    default,
+                });
             } else {
-                return Err(self.syntax("expected a property value"));
-            };
-            height = height.max(value.height);
-            fields.push((name, value));
+                return Err(self.syntax("expected a binding property"));
+            }
             if !self.eat(Tag::Comma) {
                 break;
             }
         }
         self.expect(Tag::RightBrace)?;
-        Expr::enclosing(ExprKind::Object(fields), height)
+        Ok(Pattern::Object(properties, rest))
+    }
+
+    /// Reinterprets an expression parsed as an array/object literal as an assignment pattern.
+    fn expression_pattern(&self, expr: Expr) -> Result<Pattern, Error> {
+        if expr.grouped && !matches!(expr.kind, ExprKind::Variable(_) | ExprKind::Member(..)) {
+            return Err(self.syntax("invalid destructuring target"));
+        }
+        match expr.kind {
+            ExprKind::Variable(_) | ExprKind::Member(..) => Ok(Pattern::Target(Box::new(expr))),
+            ExprKind::Array(items) => {
+                let mut elements = Vec::new();
+                let mut rest = None;
+                let count = items.len();
+                for (position, item) in items.into_iter().enumerate() {
+                    match item {
+                        ArrayItem::Hole => elements.push(None),
+                        ArrayItem::Value(value) => {
+                            elements.push(Some(self.pattern_element(value)?));
+                        }
+                        ArrayItem::Spread(value) => {
+                            if position + 1 != count {
+                                return Err(self.syntax("rest element must be last"));
+                            }
+                            rest = Some(Box::new(self.expression_pattern(value)?));
+                        }
+                    }
+                }
+                Ok(Pattern::Array(elements, rest))
+            }
+            ExprKind::Object(members) => {
+                let mut properties = Vec::new();
+                let mut rest = None;
+                let count = members.len();
+                for (position, member) in members.into_iter().enumerate() {
+                    match member {
+                        ObjectMember::Value(key, value) => {
+                            let element = self.pattern_element(value)?;
+                            properties.push(PatternProperty {
+                                key,
+                                target: element.target,
+                                default: element.default,
+                            });
+                        }
+                        ObjectMember::Proto(value) => {
+                            let element = self.pattern_element(value)?;
+                            properties.push(PatternProperty {
+                                key: PropKey::Name("__proto__".into()),
+                                target: element.target,
+                                default: element.default,
+                            });
+                        }
+                        ObjectMember::CoverInit(name, default) => {
+                            properties.push(PatternProperty {
+                                key: PropKey::Name(name.clone()),
+                                target: Pattern::Target(Box::new(Expr::leaf(ExprKind::Variable(
+                                    name,
+                                )))),
+                                default: Some(default),
+                            });
+                        }
+                        ObjectMember::Spread(value) => {
+                            if position + 1 != count {
+                                return Err(self.syntax("rest element must be last"));
+                            }
+                            rest = Some(Box::new(self.expression_pattern(value)?));
+                        }
+                        ObjectMember::Getter(..) | ObjectMember::Setter(..) => {
+                            return Err(self.syntax("invalid destructuring target"));
+                        }
+                    }
+                }
+                Ok(Pattern::Object(properties, rest))
+            }
+            _ => Err(self.syntax("invalid destructuring target")),
+        }
+    }
+
+    fn pattern_element(&self, expr: Expr) -> Result<PatternElement, Error> {
+        if let ExprKind::Assign(None, target, default) = expr.kind {
+            if !expr.grouped {
+                return Ok(PatternElement {
+                    target: self.expression_pattern(*target)?,
+                    default: Some(*default),
+                });
+            }
+            return Err(self.syntax("invalid destructuring target"));
+        }
+        Ok(PatternElement {
+            target: self.expression_pattern(expr)?,
+            default: None,
+        })
+    }
+
+    fn word_is_reserved(&self, word: &str) -> bool {
+        self.tokens.get(self.cursor).is_some_and(|token| {
+            token.tag == Tag::Reserved && &self.source[token.start..token.end] == word
+        })
+    }
+
+    fn class_member_key(&mut self) -> Result<PropKey, Error> {
+        if self.peek() == Tag::PrivateName {
+            let name = self.take_text();
+            return Ok(PropKey::Name(format!("\0{name}")));
+        }
+        self.property_key()
+    }
+
+    /// Parses an optional initializer as a method-like function returning its value.
+    fn field_initializer(&mut self) -> Result<Option<Rc<Function>>, Error> {
+        if !self.eat(Tag::Assign) {
+            return Ok(None);
+        }
+        self.function_depth += 1;
+        let old_this = std::mem::replace(&mut self.this_in_derived, false);
+        let old_super = std::mem::replace(&mut self.saw_super, false);
+        let old_await = self.await_count.take();
+        let old_in = std::mem::replace(&mut self.allow_in, true);
+        let value = self.assignment();
+        self.allow_in = old_in;
+        self.await_count = old_await;
+        self.this_in_derived = old_this;
+        let uses_super = std::mem::replace(&mut self.saw_super, old_super);
+        self.function_depth -= 1;
+        Ok(Some(Rc::new(Function {
+strict: true,
+            name: None,
+            params: Vec::new(),
+            rest: None,
+            body: vec![Stmt::Return(Some(value?))],
+            kind: FunctionKind::Method,
+            asynchronous: false,
+                            generator: false,
+            uses_super,
+        })))
+    }
+
+    fn class_tail(&mut self, name: Option<String>) -> Result<Rc<Class>, Error> {
+        let old_strict = std::mem::replace(&mut self.strict, true);
+        let result = self.class_tail_inner(name);
+        self.strict = old_strict;
+        result
+    }
+
+    fn class_tail_inner(&mut self, name: Option<String>) -> Result<Rc<Class>, Error> {
+        let superclass = if self.word_is_reserved("extends") {
+            self.advance();
+            Some(self.nested(Self::postfix)?)
+        } else {
+            None
+        };
+        let derived = superclass.is_some();
+        self.expect(Tag::LeftBrace)?;
+        self.private_scopes.push(PrivateScope::default());
+        let result = self.class_body(name, superclass, derived);
+        if result.is_ok() {
+            self.close_private_scope()?;
+        } else {
+            self.private_scopes.pop();
+        }
+        result
+    }
+
+    fn class_body(
+        &mut self,
+        name: Option<String>,
+        superclass: Option<Expr>,
+        derived: bool,
+    ) -> Result<Rc<Class>, Error> {
+        let mut constructor = None;
+        let mut members = Vec::new();
+        while self.peek() != Tag::RightBrace {
+            if self.eat(Tag::Semicolon) {
+                continue;
+            }
+            if members.len() >= 4096 {
+                return Err(Error::limit("class member count"));
+            }
+            let mut is_static = false;
+            if self.word_at(0, "static")
+                && !matches!(
+                    self.peek_offset(1),
+                    Tag::LeftParen | Tag::Assign | Tag::Semicolon | Tag::RightBrace
+                )
+            {
+                self.advance();
+                is_static = true;
+                if self.peek() == Tag::LeftBrace {
+                    self.function_depth += 1;
+                    let old_this = std::mem::replace(&mut self.this_in_derived, false);
+                    let old_super = std::mem::replace(&mut self.saw_super, false);
+                    let body = self.block();
+                    self.this_in_derived = old_this;
+                    let uses_super = std::mem::replace(&mut self.saw_super, old_super);
+                    self.function_depth -= 1;
+                    members.push(ClassMember {
+                        is_static: true,
+                        key: PropKey::Name(String::new()),
+                        kind: MemberKind::StaticBlock(Rc::new(Function {
+strict: true,
+                            name: None,
+                            params: Vec::new(),
+                            rest: None,
+                            body: body?,
+                            kind: FunctionKind::Method,
+                            asynchronous: false,
+                            generator: false,
+                            uses_super,
+                        })),
+                    });
+                    continue;
+                }
+            }
+            let mut asynchronous = false;
+            let mut accessor = None;
+            if self.word_at(0, "async")
+                && !self.tokens[self.cursor + 1].line_break_before
+                && self.key_start(1)
+            {
+                self.advance();
+                asynchronous = true;
+            } else if (self.word_at(0, "get") || self.word_at(0, "set")) && self.key_start(1) {
+                accessor = Some(self.word_at(0, "get"));
+                self.advance();
+            }
+            let generator = accessor.is_none() && self.eat(Tag::Star);
+            let key = self.class_member_key()?;
+            if let PropKey::Name(private) = &key {
+                if private.starts_with('\0') {
+                    let kind = match accessor {
+                        Some(true) => 1,
+                        Some(false) => 2,
+                        None => 4,
+                    };
+                    self.declare_private(private, is_static, kind)?;
+                }
+            }
+            let is_constructor = !is_static
+                && accessor.is_none()
+                && !asynchronous
+                && !generator
+                && matches!(&key, PropKey::Name(name) if name == "constructor")
+                && self.peek() == Tag::LeftParen;
+            if self.peek() == Tag::LeftParen {
+                if is_constructor {
+                    if constructor.is_some() {
+                        return Err(self.syntax("duplicate constructor"));
+                    }
+                    let kind = if derived {
+                        FunctionKind::DerivedConstructor
+                    } else {
+                        FunctionKind::Constructor
+                    };
+                    let params = self.function_parameters(false, false)?;
+                    constructor =
+                        Some(self.function_body(name.clone(), params, kind, false, false)?);
+                    continue;
+                }
+                let function = self.method_function(&key, asynchronous, generator)?;
+                members.push(ClassMember {
+                    is_static,
+                    key,
+                    kind: match accessor {
+                        Some(true) => MemberKind::Getter(function),
+                        Some(false) => MemberKind::Setter(function),
+                        None => MemberKind::Method(function),
+                    },
+                });
+            } else if accessor.is_some() || asynchronous || generator {
+                return Err(self.syntax("expected a method"));
+            } else {
+                let init = self.field_initializer()?;
+                self.terminate()?;
+                members.push(ClassMember {
+                    is_static,
+                    key,
+                    kind: MemberKind::Field(init),
+                });
+            }
+        }
+        self.expect(Tag::RightBrace)?;
+        let constructor = match constructor {
+            Some(constructor) => constructor,
+            None => Rc::new(if derived {
+                Function {
+strict: true,
+                    name: name.clone(),
+                    params: Vec::new(),
+                    rest: Some("args".into()),
+                    body: vec![Stmt::Expr(Expr::leaf(ExprKind::SuperCall(vec![
+                        Expr::leaf(ExprKind::Spread(Box::new(Expr::leaf(ExprKind::Variable(
+                            "args".into(),
+                        ))))),
+                    ])))],
+                    kind: FunctionKind::DerivedConstructor,
+                    asynchronous: false,
+                            generator: false,
+                    uses_super: true,
+                }
+            } else {
+                Function {
+strict: true,
+                    name: name.clone(),
+                    params: Vec::new(),
+                    rest: None,
+                    body: Vec::new(),
+                    kind: FunctionKind::Constructor,
+                    asynchronous: false,
+                            generator: false,
+                    uses_super: false,
+                }
+            }),
+        };
+        Ok(Rc::new(Class {
+            name,
+            superclass,
+            constructor,
+            members,
+        }))
+    }
+
+    fn property_key(&mut self) -> Result<PropKey, Error> {
+        match self.peek() {
+            Tag::LeftBracket => {
+                self.advance();
+                let old_allow_in = std::mem::replace(&mut self.allow_in, true);
+                let key = self.assignment();
+                self.allow_in = old_allow_in;
+                let key = key?;
+                self.expect(Tag::RightBracket)?;
+                Ok(PropKey::Computed(Box::new(key)))
+            }
+            Tag::String => {
+                let index = self.cursor;
+                self.advance();
+                Ok(PropKey::Name(
+                    self.tokens[index]
+                        .cooked
+                        .take()
+                        .expect("string token value"),
+                ))
+            }
+            Tag::Number => {
+                let index = self.cursor;
+                self.advance();
+                Ok(PropKey::Name(super::number_string(
+                    self.number(&self.tokens[index])?,
+                )))
+            }
+            _ => Ok(PropKey::Name(self.property_name()?)),
+        }
+    }
+
+    /// True when the token at `offset` can begin a property key.
+    fn key_start(&self, offset: usize) -> bool {
+        !matches!(
+            self.peek_offset(offset),
+            Tag::Comma
+                | Tag::Colon
+                | Tag::LeftParen
+                | Tag::RightBrace
+                | Tag::Assign
+                | Tag::Semicolon
+                | Tag::End
+        )
+    }
+
+    fn method_function(
+        &mut self,
+        key: &PropKey,
+        asynchronous: bool,
+        generator: bool,
+    ) -> Result<Rc<Function>, Error> {
+        let name = match key {
+            PropKey::Name(name) => Some(name.clone()),
+            PropKey::Computed(_) => None,
+        };
+        let params = self.function_parameters(asynchronous, generator)?;
+        self.function_body(name, params, FunctionKind::Method, asynchronous, generator)
+    }
+
+    fn object(&mut self) -> Result<Expr, Error> {
+        self.expect(Tag::LeftBrace)?;
+        let mut members = Vec::new();
+        let mut height = 0;
+        while self.peek() != Tag::RightBrace {
+            if members.len() >= 4096 {
+                return Err(Error::limit("object literal size"));
+            }
+            if self.eat(Tag::Spread) {
+                let value = self.assignment()?;
+                height = height.max(value.height);
+                members.push(ObjectMember::Spread(value));
+            } else {
+                let mut asynchronous = false;
+                let mut accessor = None;
+                if self.word_at(0, "async")
+                    && !self.tokens[self.cursor + 1].line_break_before
+                    && self.key_start(1)
+                {
+                    self.advance();
+                    asynchronous = true;
+                } else if (self.word_at(0, "get") || self.word_at(0, "set")) && self.key_start(1) {
+                    accessor = Some(self.word_at(0, "get"));
+                    self.advance();
+                }
+                let generator = accessor.is_none() && self.eat(Tag::Star);
+                let short = self.peek() == Tag::Identifier;
+                let key = self.property_key()?;
+                if let Some(is_getter) = accessor {
+                    let function = self.method_function(&key, false, false)?;
+                    members.push(if is_getter {
+                        ObjectMember::Getter(key, function)
+                    } else {
+                        ObjectMember::Setter(key, function)
+                    });
+                } else if self.peek() == Tag::LeftParen {
+                    let function = self.method_function(&key, asynchronous, generator)?;
+                    members.push(ObjectMember::Value(
+                        key,
+                        Expr::leaf(ExprKind::Function(function)),
+                    ));
+                } else if asynchronous || generator {
+                    return Err(self.syntax("expected a method"));
+                } else if self.eat(Tag::Colon) {
+                    let value = self.assignment()?;
+                    height = height.max(value.height);
+                    if matches!(&key, PropKey::Name(name) if name == "__proto__") {
+                        members.push(ObjectMember::Proto(value));
+                    } else {
+                        members.push(ObjectMember::Value(key, value));
+                    }
+                } else if short {
+                    let PropKey::Name(name) = key else {
+                        unreachable!()
+                    };
+                    if self.eat(Tag::Assign) {
+                        let value = self.assignment()?;
+                        height = height.max(value.height);
+                        members.push(ObjectMember::CoverInit(name, value));
+                    } else {
+                        members.push(ObjectMember::Value(
+                            PropKey::Name(name.clone()),
+                            Expr::leaf(ExprKind::Variable(name)),
+                        ));
+                    }
+                } else {
+                    return Err(self.syntax("expected a property value"));
+                }
+            }
+            if !self.eat(Tag::Comma) {
+                break;
+            }
+        }
+        self.expect(Tag::RightBrace)?;
+        Expr::enclosing(ExprKind::Object(members), height)
     }
 
     fn number(&self, token: &Token) -> Result<f64, Error> {
         let text = &self.source[token.start..token.end];
+        let cleaned;
+        let text = if text.contains('_') {
+            cleaned = text.replace('_', "");
+            cleaned.as_str()
+        } else {
+            text
+        };
+        let bytes = text.as_bytes();
+        if bytes.len() > 1 && bytes[0] == b'0' && bytes[1].is_ascii_digit() {
+            if self.strict {
+                return Err(Error::syntax(token.start, "legacy numeric literals are not allowed in strict mode"));
+            }
+            if bytes.iter().all(|b| *b < b'8') {
+                return Ok(text.chars().fold(0.0, |result, ch| {
+                    result * 8.0 + f64::from(ch.to_digit(8).expect("octal digit"))
+                }));
+            }
+        }
         let radix = match text.as_bytes().get(..2) {
             Some(b"0x" | b"0X") => Some(16),
             Some(b"0b" | b"0B") => Some(2),
@@ -1546,9 +2773,11 @@ impl<'a> Parser<'a> {
         if self.peek() != Tag::Identifier {
             return Err(self.syntax("expected an identifier"));
         }
+        self.check_escaped_reserved(self.cursor)?;
         let name = self.take_text();
-        if (self.module_scope && is_strict_binding_name(&name))
+        if (self.strict && is_strict_binding_name(&name))
             || (self.await_count.is_some() && name == "await")
+            || (self.in_generator && name == "yield")
         {
             return Err(self.syntax(format_args!("invalid module binding name {name}")));
         }
@@ -1560,7 +2789,7 @@ impl<'a> Parser<'a> {
         if !self.source[token.start..token.end]
             .chars()
             .next()
-            .is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphabetic())
+            .is_some_and(|ch| ch == '_' || ch == '$' || ch == '\\' || ch.is_alphabetic())
         {
             return Err(self.syntax("expected a property name"));
         }
@@ -1571,7 +2800,21 @@ impl<'a> Parser<'a> {
         let index = self.cursor;
         self.advance();
         let token = &self.tokens[index];
-        self.source[token.start..token.end].to_owned()
+        match (&token.tag, &token.cooked) {
+            (Tag::Identifier, Some(name)) => name.clone(),
+            _ => self.source[token.start..token.end].to_owned(),
+        }
+    }
+
+    /// An escaped identifier may not spell a reserved word where a name is bound or read.
+    fn check_escaped_reserved(&self, index: usize) -> Result<(), Error> {
+        let token = &self.tokens[index];
+        match (&token.tag, &token.cooked) {
+            (Tag::Identifier, Some(name)) if super::lexer::is_reserved_word(name) => {
+                Err(self.syntax(format_args!("keyword {name} must not contain escapes")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn end_of_statement(&self) -> bool {
@@ -1672,14 +2915,77 @@ pub(super) fn has_use_strict_directive(body: &[Stmt]) -> bool {
         .any(|strict| strict)
 }
 
+/// Names bound by `let`, `const` and `class` declarations directly in `statements`.
+fn lexical_names<'a>(statements: &'a [Stmt], names: &mut Vec<&'a str>) {
+    for statement in statements {
+        match statement {
+            Stmt::Declare(mode, bindings) if *mode != Declaration::Var => {
+                names.extend(bindings.iter().map(|(name, _)| name.as_str()));
+            }
+            Stmt::Destructure(mode, declarators) if *mode != Declaration::Var => {
+                names.extend(declarator_names(declarators));
+            }
+            Stmt::Class(class) => names.extend(class.name.as_deref()),
+            _ => {}
+        }
+    }
+}
+
+/// Checks one declaration scope (a block, a switch's case block, a function body
+/// or a script); returns the first offending name.
+fn check_lexical_scope(
+    lists: &[&[Stmt]],
+    function_level: bool,
+    strict: bool,
+    parameters: Option<&HashSet<String>>,
+) -> Result<(), String> {
+    let mut lexical: Vec<(&str, bool)> = Vec::new();
+    let mut vars: HashSet<&str> = HashSet::new();
+    for list in lists {
+        collect_variables(list, &mut vars);
+        let mut plain = Vec::new();
+        lexical_names(list, &mut plain);
+        for name in plain {
+            if lexical.iter().any(|(existing, _)| *existing == name) {
+                return Err(name.to_owned());
+            }
+            lexical.push((name, false));
+        }
+        for statement in list.iter() {
+            let Stmt::Function(function) = statement else {
+                continue;
+            };
+            let Some(name) = function.name.as_deref() else {
+                continue;
+            };
+            if function_level {
+                vars.insert(name);
+                continue;
+            }
+            let ordinary = !function.generator && !function.asynchronous;
+            match lexical.iter().find(|(existing, _)| *existing == name) {
+                Some((_, true)) if !strict && ordinary => {}
+                Some(_) => return Err(name.to_owned()),
+                None => lexical.push((name, ordinary)),
+            }
+        }
+    }
+    for (name, _) in &lexical {
+        if vars.contains(name) || parameters.is_some_and(|set| set.contains(*name)) {
+            return Err((*name).to_owned());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn collect_variables<'a>(statements: &'a [Stmt], names: &mut HashSet<&'a str>) {
     for statement in statements {
         match statement {
             Stmt::Declare(Declaration::Var, declarations) => {
                 names.extend(declarations.iter().map(|(name, _)| name.as_str()));
             }
-            Stmt::Destructure(Declaration::Var, bindings, _) => {
-                names.extend(bindings.iter().flatten().map(String::as_str))
+            Stmt::Destructure(Declaration::Var, declarators) => {
+                names.extend(declarator_names(declarators))
             }
             Stmt::Block(body) => collect_variables(body, names),
             Stmt::Try(body, handler, finalizer) => {
@@ -1703,14 +3009,28 @@ pub(super) fn collect_variables<'a>(statements: &'a [Stmt], names: &mut HashSet<
             Stmt::For(ForLoop {
                 initializer, body, ..
             }) => {
-                if let Some(ForInitializer::Declare(Declaration::Var, declarations)) = initializer {
-                    names.extend(declarations.iter().map(|(name, _)| name.as_str()));
+                match initializer {
+                    Some(ForInitializer::Declare(Declaration::Var, declarations)) => {
+                        names.extend(declarations.iter().map(|(name, _)| name.as_str()));
+                    }
+                    Some(ForInitializer::Destructure(Declaration::Var, declarators, _)) => {
+                        names.extend(declarator_names(declarators));
+                    }
+                    _ => {}
                 }
                 collect_variables(std::slice::from_ref(body.as_ref()), names);
             }
             Stmt::ForOf(ForOfLoop { target, body, .. }) => {
-                if let ForOfTarget::Declare(Declaration::Var, name) = target {
-                    names.insert(name);
+                match target {
+                    ForOfTarget::Declare(Declaration::Var, name) => {
+                        names.insert(name);
+                    }
+                    ForOfTarget::Pattern(Declaration::Var, pattern) => {
+                        let mut found = Vec::new();
+                        pattern.names(&mut found);
+                        names.extend(found);
+                    }
+                    _ => {}
                 }
                 collect_variables(std::slice::from_ref(body.as_ref()), names);
             }
@@ -1751,6 +3071,7 @@ fn binary_operator(tag: Tag) -> Option<(u8, Binary)> {
         Tag::Star => (10, Binary::Multiply),
         Tag::Slash => (10, Binary::Divide),
         Tag::Percent => (10, Binary::Remainder),
+        Tag::StarStar => (11, Binary::Exponent),
         _ => return None,
     })
 }

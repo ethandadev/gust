@@ -11,12 +11,15 @@ pub(super) enum PromiseState {
 }
 
 pub(super) enum Reaction {
+    /// Resumes a suspended async function or async generator body.
+    Task(task::TaskId),
+    /// Settles the return request of a completed async generator.
+    AsyncGeneratorReturn(ObjectId),
     Then {
         fulfilled: Option<Value>,
         rejected: Option<Value>,
         target: ObjectId,
     },
-    Await(AsyncContinuation),
 }
 
 pub(super) struct Outcome {
@@ -145,13 +148,13 @@ impl Realm {
     }
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn exception_value(&mut self, error: Error) -> Result<Value, Error> {
         match error.kind {
             Failure::Thrown(value) => Ok(value),
             Failure::Runtime(name) => {
                 let builtin = match name {
-                    "TypeError" => Builtin::TypeError,
+                    "TypeError" | "TypeErrorSilent" => Builtin::TypeError,
                     "ReferenceError" => Builtin::ReferenceError,
                     "RangeError" => Builtin::RangeError,
                     "SyntaxError" => Builtin::SyntaxError,
@@ -430,8 +433,15 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
 
     fn run_promise_job(&mut self, job: PromiseJob) -> Result<(), Error> {
         match job {
-            PromiseJob::React(Reaction::Await(continuation), outcome) => {
-                self.resume_async(continuation, outcome.rejected, outcome.value.clone())
+            PromiseJob::React(Reaction::Task(task), outcome) => {
+                self.task_settled(task, outcome.rejected, outcome.value.clone())
+            }
+            PromiseJob::React(Reaction::AsyncGeneratorReturn(generator), outcome) => {
+                self.async_generator_return_settled(
+                    generator,
+                    outcome.rejected,
+                    outcome.value.clone(),
+                )
             }
             PromiseJob::React(
                 Reaction::Then {
@@ -479,15 +489,12 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
         }
     }
 
-    pub(super) fn await_promise(
-        &mut self,
-        value: Value,
-        continuation: AsyncContinuation,
-    ) -> Result<(), Error> {
+    /// Subscribes `reaction` to the settlement of `Promise.resolve(value)`.
+    pub(super) fn await_promise(&mut self, value: Value, reaction: Reaction) -> Result<(), Error> {
         let constructor = self.realm.builtin(Builtin::Promise);
         let promise = self.call_promise_builtin(Builtin::PromiseResolve, constructor, &[value])?;
         let source = self.promise_id(&promise)?.expect("Promise.resolve result");
-        self.subscribe_promise(source, Reaction::Await(continuation))
+        self.subscribe_promise(source, reaction)
     }
 
     fn subscribe_promise(&mut self, source: ObjectId, reaction: Reaction) -> Result<(), Error> {

@@ -203,7 +203,7 @@ impl Realm {
     }
 }
 
-impl<H: Host + ?Sized> Evaluator<'_, H> {
+impl Evaluator<'_> {
     pub(super) fn string_conversion(&mut self, input: Value) -> Result<String, Error> {
         if matches!(input, Value::Symbol(..)) {
             return Err(Error::type_error("cannot convert a symbol to a string"));

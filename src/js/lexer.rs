@@ -4,6 +4,7 @@ use super::Error;
 pub(super) enum Tag {
     End,
     Identifier,
+    PrivateName,
     Reserved,
     Number,
     String,
@@ -70,6 +71,8 @@ pub(super) enum Tag {
     PlusAssign,
     MinusAssign,
     StarAssign,
+    StarStar,
+    StarStarAssign,
     SlashAssign,
     PercentAssign,
     BitAndAssign,
@@ -102,6 +105,8 @@ pub(super) struct Token {
     pub end: usize,
     pub line_break_before: bool,
     pub cooked: Option<String>,
+    /// A template segment containing an escape that is only legal in tagged templates.
+    pub bad_escape: bool,
 }
 
 // Large minified bundles have a high token-to-byte ratio. Keep token allocation
@@ -156,6 +161,7 @@ pub(super) fn tokenize(source: &str) -> Result<Vec<Token>, Error> {
         regex_allowed = match token.tag {
             Tag::RightParen => parens.pop().unwrap_or(false),
             Tag::Identifier
+            | Tag::PrivateName
             | Tag::Number
             | Tag::String
             | Tag::Regex
@@ -203,10 +209,27 @@ impl Lexer<'_> {
                 cooked = Some(self.string(quote, start)?);
                 Tag::String
             }
-            Some(ch) if identifier_start(ch) => {
+            Some(ch)
+                if identifier_start(ch)
+                    || (ch == '\\' && self.source[start + 1..].starts_with('u')) =>
+            {
+                let (name, escaped) = self.identifier_name(start)?;
+                if escaped {
+                    cooked = Some(name);
+                    Tag::Identifier
+                } else {
+                    keyword(&self.source[start..self.cursor])
+                }
+            }
+            Some('#')
+                if self.source[start + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(identifier_start) =>
+            {
                 self.advance();
                 self.consume_while(identifier_part);
-                keyword(&self.source[start..self.cursor])
+                Tag::PrivateName
             }
             Some(ch)
                 if ch.is_ascii_digit()
@@ -229,11 +252,13 @@ impl Lexer<'_> {
             end: self.cursor,
             line_break_before,
             cooked,
+            bad_escape: false,
         })
     }
 
     fn template(&mut self, start: usize) -> Result<Token, Error> {
         let mut output = String::new();
+        let mut bad_escape = false;
         loop {
             let tag = match self.advance() {
                 None => return Err(Error::syntax(start, "unterminated template literal")),
@@ -254,20 +279,21 @@ impl Lexer<'_> {
                         Some('0') if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) => {
                             output.push('\0')
                         }
-                        Some('x') => {
-                            let value = self.hex_digits(2, escape_start)?;
-                            output.push(char::from_u32(value).unwrap());
-                        }
-                        Some('u') => output.push(self.unicode_escape(escape_start)?),
+                        Some('x') => match self.hex_digits(2, escape_start) {
+                            Ok(value) => output.push(char::from_u32(value).unwrap()),
+                            Err(_) => bad_escape = true,
+                        },
+                        Some('u') => match self.unicode_escape(escape_start) {
+                            Ok(ch) => output.push(ch),
+                            Err(_) => bad_escape = true,
+                        },
                         Some('\r') => {
                             if self.peek() == Some('\n') {
                                 self.advance();
                             }
                         }
                         Some(ch) if line_break(ch) => {}
-                        Some(ch) if ch.is_ascii_digit() => {
-                            return Err(Error::syntax(escape_start, "invalid template escape"))
-                        }
+                        Some(ch) if ch.is_ascii_digit() => bad_escape = true,
                         Some(ch) => output.push(ch),
                         None => return Err(Error::syntax(start, "unterminated template escape")),
                     }
@@ -292,6 +318,7 @@ impl Lexer<'_> {
                     end: self.cursor,
                     line_break_before: false,
                     cooked: Some(output),
+                    bad_escape,
                 });
             }
         }
@@ -465,25 +492,46 @@ impl Lexer<'_> {
         };
         if let Some(radix) = radix {
             self.cursor += 2;
-            let digits = self.cursor;
-            self.consume_while(|ch| ch.is_digit(radix));
-            if self.cursor == digits {
+            if self.digits(start, radix)? == 0 {
                 return Err(Error::syntax(start, "expected digits after numeric prefix"));
             }
         } else {
-            self.consume_while(|ch| ch.is_ascii_digit());
+            let bytes = self.source.as_bytes();
+            let legacy = bytes.get(start) == Some(&b'0')
+                && bytes.get(start + 1).is_some_and(u8::is_ascii_digit);
+            if legacy {
+                // Legacy octal (`017`) and non-octal decimal (`089`) literals: no separators.
+                self.consume_while(|ch| ch.is_ascii_digit());
+                if self.peek() == Some('_') {
+                    return Err(Error::syntax(start, "numeric separator in a legacy literal"));
+                }
+                if self.source[start..self.cursor].bytes().all(|b| b < b'8') {
+                    if matches!(self.peek(), Some('.' | 'e' | 'E')) {
+                        return Err(Error::syntax(start, "invalid legacy octal literal"));
+                    }
+                    if self.peek().is_some_and(identifier_part) {
+                        return Err(Error::syntax(start, "invalid numeric literal"));
+                    }
+                    return Ok(());
+                }
+            } else if bytes.get(start) == Some(&b'0') && bytes.get(start + 1) == Some(&b'_') {
+                return Err(Error::syntax(start, "invalid numeric separator"));
+            } else {
+                self.digits(start, 10)?;
+            }
             if self.peek() == Some('.') {
                 self.advance();
-                self.consume_while(|ch| ch.is_ascii_digit());
+                if self.peek() == Some('_') {
+                    return Err(Error::syntax(start, "invalid numeric separator"));
+                }
+                self.digits(start, 10)?;
             }
             if matches!(self.peek(), Some('e' | 'E')) {
                 self.advance();
                 if matches!(self.peek(), Some('+' | '-')) {
                     self.advance();
                 }
-                let digits = self.cursor;
-                self.consume_while(|ch| ch.is_ascii_digit());
-                if self.cursor == digits {
+                if self.digits(start, 10)? == 0 {
                     return Err(Error::syntax(start, "expected exponent digits"));
                 }
             }
@@ -495,11 +543,34 @@ impl Lexer<'_> {
         Ok(())
     }
 
+    /// Consumes digits with `_` separators allowed only between two digits;
+    /// returns how many digits were read.
+    fn digits(&mut self, start: usize, radix: u32) -> Result<usize, Error> {
+        let mut count = 0;
+        loop {
+            match self.peek() {
+                Some(ch) if ch.is_digit(radix) => {
+                    self.advance();
+                    count += 1;
+                }
+                Some('_') => {
+                    let after = self.source[self.cursor + 1..].chars().next();
+                    if count == 0 || !after.is_some_and(|ch| ch.is_digit(radix)) {
+                        return Err(Error::syntax(start, "invalid numeric separator"));
+                    }
+                    self.advance();
+                }
+                _ => return Ok(count),
+            }
+        }
+    }
+
     fn punctuation(&mut self, start: usize) -> Result<Tag, Error> {
         const MULTI: &[(&str, Tag)] = &[
             (">>>=", Tag::UnsignedRightShiftAssign),
             ("<<=", Tag::LeftShiftAssign),
             (">>=", Tag::RightShiftAssign),
+            ("**=", Tag::StarStarAssign),
             ("&&=", Tag::AndAssign),
             ("||=", Tag::OrAssign),
             ("??=", Tag::NullishAssign),
@@ -525,6 +596,7 @@ impl Lexer<'_> {
             ("--", Tag::Decrement),
             ("+=", Tag::PlusAssign),
             ("-=", Tag::MinusAssign),
+            ("**", Tag::StarStar),
             ("*=", Tag::StarAssign),
             ("/=", Tag::SlashAssign),
             ("%=", Tag::PercentAssign),
@@ -564,6 +636,70 @@ impl Lexer<'_> {
         Ok(tag)
     }
 
+    /// Scans an identifier name that may contain `\\u` escapes; returns the decoded
+    /// name and whether any escape was present.
+    fn identifier_name(&mut self, start: usize) -> Result<(String, bool), Error> {
+        let mut name = String::new();
+        let mut escaped = false;
+        loop {
+            let Some(ch) = self.peek() else { break };
+            if ch == '\\' {
+                if !self.source[self.cursor + 1..].starts_with('u') {
+                    return Err(Error::syntax(start, "invalid escape in identifier"));
+                }
+                self.cursor += 2;
+                let code = self.identifier_escape(start)?;
+                let Some(decoded) = char::from_u32(code) else {
+                    return Err(Error::syntax(start, "invalid Unicode escape in identifier"));
+                };
+                let valid = if name.is_empty() {
+                    identifier_start(decoded)
+                } else {
+                    identifier_part(decoded)
+                };
+                if !valid {
+                    return Err(Error::syntax(start, "invalid identifier escape"));
+                }
+                name.push(decoded);
+                escaped = true;
+            } else if (name.is_empty() && identifier_start(ch)) || (!name.is_empty() && identifier_part(ch)) {
+                self.advance();
+                name.push(ch);
+            } else {
+                break;
+            }
+        }
+        Ok((name, escaped))
+    }
+
+    /// After `\\u`: four hex digits or a braced code point.
+    fn identifier_escape(&mut self, start: usize) -> Result<u32, Error> {
+        if self.peek() == Some('{') {
+            self.advance();
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            while let Some(digit) = self.peek().and_then(|ch| ch.to_digit(16)) {
+                self.advance();
+                value = value.saturating_mul(16).saturating_add(digit);
+                digits += 1;
+            }
+            if digits == 0 || self.peek() != Some('}') || value > 0x10FFFF {
+                return Err(Error::syntax(start, "invalid Unicode escape in identifier"));
+            }
+            self.advance();
+            return Ok(value);
+        }
+        let mut value = 0;
+        for _ in 0..4 {
+            let Some(digit) = self.peek().and_then(|ch| ch.to_digit(16)) else {
+                return Err(Error::syntax(start, "invalid Unicode escape in identifier"));
+            };
+            self.advance();
+            value = value * 16 + digit;
+        }
+        Ok(value)
+    }
+
     fn consume_while(&mut self, predicate: impl Fn(char) -> bool) {
         while self.peek().is_some_and(&predicate) {
             self.advance();
@@ -595,6 +731,18 @@ fn identifier_part(ch: char) -> bool {
 
 fn line_break(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Words that can never be identifiers, even when written with escapes.
+pub(super) fn is_reserved_word(word: &str) -> bool {
+    matches!(
+        word,
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
+            | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
+            | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null"
+            | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
+            | "var" | "void" | "while" | "with"
+    )
 }
 
 fn keyword(word: &str) -> Tag {

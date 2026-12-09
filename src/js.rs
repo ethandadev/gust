@@ -2,6 +2,7 @@
 
 mod lexer;
 mod parser;
+mod regex;
 mod runtime;
 
 use std::cell::RefCell;
@@ -19,9 +20,9 @@ pub fn module_dependencies(source: &str) -> Result<Vec<String>, Error> {
         .collect())
 }
 
-const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NESTING: usize = 64;
-const MAX_STEPS: usize = 100_000;
+const MAX_STEPS: usize = 3_000_000;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -205,6 +206,8 @@ enum Failure {
     Runtime(&'static str),
     Limit,
     Thrown(Value),
+    /// A generator `return()` unwinding the suspended body through its `finally` blocks.
+    Return(Value),
 }
 
 impl Error {
@@ -224,6 +227,11 @@ impl Error {
 
     fn type_error(detail: impl Display) -> Self {
         Self::runtime("TypeError", detail)
+    }
+
+    /// A failed property write: silent in sloppy code, a TypeError in strict code.
+    fn readonly(detail: impl Display) -> Self {
+        Self::runtime("TypeErrorSilent", detail)
     }
 
     fn reference(detail: impl Display) -> Self {
@@ -259,6 +267,13 @@ impl Error {
         }
     }
 
+    fn returned(value: Value) -> Self {
+        Self {
+            kind: Failure::Return(value),
+            message: "generator return".into(),
+        }
+    }
+
     fn catchable(&self) -> bool {
         matches!(&self.kind, Failure::Runtime(_) | Failure::Thrown(_))
     }
@@ -268,9 +283,11 @@ impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Failure::Syntax => write!(f, "SyntaxError{}", self.message),
+            Failure::Runtime("TypeErrorSilent") => write!(f, "TypeError: {}", self.message),
             Failure::Runtime(name) => write!(f, "{name}: {}", self.message),
             Failure::Limit => write!(f, "JavaScript resource limit exceeded: {}", self.message),
             Failure::Thrown(_) => write!(f, "Uncaught {}", self.message),
+            Failure::Return(_) => write!(f, "{}", self.message),
         }
     }
 }

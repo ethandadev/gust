@@ -531,7 +531,7 @@ fn reports_errors_and_bounds_work() {
         ("[].length = -1", "RangeError"),
         ("while (true);", "execution steps"),
         ("for (;;);", "execution steps"),
-        ("function recur() { return recur(); } recur()", "call depth"),
+        ("function recur() { return recur(); } recur()", "RangeError: Maximum call stack"),
     ] {
         let error = realm.eval(source, &mut ()).unwrap_err();
         assert!(error.to_string().contains(message), "{source}: {error}");
@@ -563,7 +563,7 @@ fn reports_errors_and_bounds_work() {
         .eval(&blocks, &mut ())
         .unwrap_err()
         .to_string()
-        .contains("execution nesting"));
+        .contains("Maximum call stack"));
 }
 
 #[test]
@@ -767,7 +767,7 @@ fn object_define_property_descriptors() {
 
 #[test]
 fn own_property_names_include_nonenumerable_and_order_indices() {
-    assert_eq!(evaluate("let o={b:1,'3':2,'1':3}; Object.defineProperty(o,'hidden',{value:4}); let names=Object.getOwnPropertyNames(o); names.length===4 && names[0]==='1' && names[1]==='3' && names[2]==='b' && names[3]==='hidden' && Object.keys(o).length===3 && Object.getOwnPropertyNames([1]).join===undefined"), Value::Bool(true));
+    assert_eq!(evaluate("let o={b:1,'3':2,'1':3}; Object.defineProperty(o,'hidden',{value:4}); let names=Object.getOwnPropertyNames(o); names.length===4 && names[0]==='1' && names[1]==='3' && names[2]==='b' && names[3]==='hidden' && Object.keys(o).length===3 && typeof Object.getOwnPropertyNames([1]).join===\"function\""), Value::Bool(true));
     assert_eq!(evaluate("let a=Object.getOwnPropertyNames([1,2]); a.length===3 && a[0]==='0' && a[1]==='1' && a[2]==='length'"), Value::Bool(true));
 }
 
@@ -843,7 +843,7 @@ fn regexp_constructor_tests_and_state() {
         ),
         Value::Bool(true)
     );
-    for source in ["RegExp('(')", "RegExp('(a+)+')", "RegExp('x', 'gg')"] {
+    for source in ["RegExp('(')", "RegExp('x', 'gg')"] {
         assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
     }
 }
@@ -856,23 +856,17 @@ fn map_identity_order_and_live_iteration() {
 }
 
 #[test]
-fn regexp_allows_only_deterministic_multiple_repetitions() {
+fn regexp_backtracks_and_stops_catastrophic_patterns_at_the_step_budget() {
     assert_eq!(
         evaluate(
-            r#"let r = RegExp('^[\\r\\n]*a[0-9]*b[ ]*:', 'i'); r.test('\nA123b :') && !r.test('\na123b x')"#
+            r#"let r = RegExp('^[\\r\\n]*a[0-9]*b[ ]*:', 'i'); r.test('\nA123b :') && !r.test('\na123b x') && RegExp('^[a]*a[b]*b$').test('aaabb') && RegExp('^(a+)+$').test('aaaa') && RegExp('^a*a*$').test('aaa')"#
         ),
         Value::Bool(true)
     );
-    for source in [
-        r#"RegExp('^[a]*a[b]*b$')"#,
-        r#"RegExp('^[a]*A[b]*c$', 'i')"#,
-        r#"RegExp('^[a]*b[a]*b$', 'm')"#,
-        r#"RegExp('^(a+)+$')"#,
-        r#"RegExp('^a*a*$')"#,
-        r#"RegExp('^[^a]*b[c]*d$')"#,
-    ] {
-        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
-    }
+    let hostile = r#"RegExp('^(a+)+$').test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!')"#;
+    assert!(Realm::new().eval(hostile, &mut ()).is_err());
+    let nested = format!("RegExp('{}')", "(".repeat(5000));
+    assert!(Realm::new().eval(&nested, &mut ()).is_err());
 }
 
 #[test]
@@ -1144,5 +1138,939 @@ fn object_method_shorthand_keeps_its_receiver_and_is_not_constructible() {
             "#,
         ),
         Value::Bool(true)
+    );
+}
+
+#[test]
+fn exponent_operator_is_right_associative_and_follows_javascript_special_cases() {
+    assert_eq!(
+        evaluate("let x = 3; x **= 2; let n = 1 ** Infinity; let m = (-1) ** Infinity; (2 ** 3 ** 2) === 512 && (-2) ** 2 === 4 && 2 ** -1 === 0.5 && NaN ** 0 === 1 && x === 9 && n !== n && m !== m"),
+        Value::Bool(true)
+    );
+    for source in ["-2 ** 2", "typeof 2 ** 2"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn recursion_has_practical_depth_and_overflow_is_a_catchable_range_error() {
+    assert_eq!(
+        evaluate("function f(n) { return n ? 1 + f(n - 1) : 0; } f(20)"),
+        Value::Number(20.0)
+    );
+    assert_eq!(
+        evaluate("function g() { return g(); } let name = ''; try { g(); } catch (e) { name = e.name; } name"),
+        Value::String("RangeError".into())
+    );
+}
+
+#[test]
+fn released_call_environments_do_not_break_closures_or_arguments() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function plain(a) { let b = a + 1; return b * 2; }
+            function counter() { let n = 0; return () => ++n; }
+            function args() { return arguments; }
+            let total = 0;
+            for (let i = 0; i < 2000; i++) total += plain(i);
+            let c = counter(); c(); c();
+            let a = args(1, 2, 3);
+            let d = counter();
+            plain(1); plain(2);
+            total === 4002000 && c() === 3 && d() === 1 && a.length === 3 && a[2] === 3
+            "#
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn object_literals_support_accessors_computed_keys_spread_and_proto() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let key = 'dyn', sym = Symbol('s'), calls = 0;
+            let base = { a: 1, b: 2 };
+            let o = {
+                get x() { calls++; return this.v; },
+                set x(value) { this.v = value * 2; },
+                [key + '1']: 5,
+                [sym]: 6,
+                ...base,
+                a: 10,
+                'quoted-key': 7,
+                8: 'eight',
+                async am() {},
+                if: 1,
+                __proto__: { inherited: 'yes' },
+                f: function () {},
+                g: () => 1,
+                [key]() { return 4; }
+            };
+            o.x = 4;
+            o.x === 8 && calls === 1 && o.dyn1 === 5 && o[sym] === 6 && o.b === 2 && o.a === 10 &&
+                o['quoted-key'] === 7 && o[8] === 'eight' && o.if === 1 && o.inherited === 'yes' &&
+                o.f.name === 'f' && o.g.name === 'g' && o.dyn() === 4 && o.dyn.name === 'dyn' &&
+                Object.keys(o)[0] === '8' && Object.keys(o)[1] === 'x' && Object.keys(o).length === 12
+            "#
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn destructuring_patterns_defaults_rest_and_spread_calls() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var [a, , b = 5, ...r] = [1, 2, undefined, 4, 5];
+            let { x, y: { z = 9 } = {}, ...others } = { x: 1, p: 2, q: 3 };
+            function f({ a, b } = { a: 1, b: 2 }, [c, d] = [3, 4], ...rest) { return a + b + c + d + rest.length; }
+            function sum() { var s = 0; for (var i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
+            var arrow = ({ k }, [m]) => k + m;
+            var seen = 0;
+            for (const [k, v] of [[1, 2], [3, 4]]) seen += k * v;
+            for (var { n } of [{ n: 7 }]) seen += n;
+            var q1, q2; [q1, q2] = [q2, q1] = [1, 2];
+            var o = {}; [o.a, o['b']] = [10, 20];
+            ({ q1, q2 = 8 } = { q1: 3 });
+            var caught = '';
+            try { throw { message: 'boom' }; } catch ({ message }) { caught = message; }
+            try { null.x; } catch ({ name }) { caught += name; }
+            const { length } = 'hello';
+            a === 1 && b === 5 && r.length === 2 && r[0] === 4 && x === 1 && z === 9 &&
+                others.p === 2 && others.q === 3 && !('x' in others) &&
+                f() === 10 && f({ a: 10, b: 20 }, [30, 40], 1, 2, 3) === 103 &&
+                arrow({ k: 1 }, [2]) === 3 && sum(...[1, 2, 3], 4, ...[5]) === 15 &&
+                seen === 21 && q1 === 3 && q2 === 8 && o.a === 10 && o.b === 20 &&
+                caught === 'boomTypeError' && length === 5
+            "#
+        ),
+        Value::Bool(true)
+    );
+    for source in ["let [a] = null;", "let {a} = undefined;", "let [a];", "const {a};", "({a: 1} = {});"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn classes_support_inheritance_fields_private_names_and_super() {
+    assert_eq!(
+        evaluate(
+            r#"
+            class A {
+                static count = 0;
+                #secret = 42;
+                x = 1;
+                constructor(y) { this.y = y; A.count++; }
+                get secret() { return this.#secret; }
+                set secret(v) { this.#secret = v; }
+                hello() { return 'A.hello ' + this.y; }
+                static make(y) { return new this(y); }
+                #priv() { return 'p' + this.x; }
+                callPriv() { return this.#priv(); }
+                static #sp = 7;
+                static getSp() { return A.#sp; }
+                static { A.init = 'block'; }
+                has(o) { return #secret in o; }
+            }
+            class B extends A {
+                z = this.x + 10;
+                constructor(y) { super(y); this.w = 2; }
+                hello() { return 'B>' + super.hello(); }
+                static make2() { return super.make(5); }
+            }
+            class C extends B {}
+            class E extends Error { constructor(m) { super(m); this.name = 'E'; } }
+            class M extends Map { constructor() { super(); this.q = 1; } }
+            var b = new B(3), c = new C(8), e = new E('oops'), m = new M();
+            m.set(1, 2);
+            b.secret = 9;
+            var threw = '';
+            try { A(); } catch (err) { threw = err.name; }
+            function F() { return new.target === F; }
+            b.hello() === 'B>A.hello 3' && b.x === 1 && b.y === 3 && b.z === 11 && b.w === 2 &&
+                b.secret === 9 && A.count === 2 && b instanceof A && b instanceof B &&
+                b.callPriv() === 'p1' && A.getSp() === 7 && A.init === 'block' &&
+                b.has(b) && !b.has({}) && Object.keys(b).length === 4 &&
+                B.make2() instanceof B && c.hello() === 'B>A.hello 8' && c.z === 11 &&
+                e.message === 'oops' && e.name === 'E' && e instanceof Error && e instanceof E &&
+                threw === 'TypeError' && new F() instanceof F && m.get(1) === 2 && m.q === 1 &&
+                typeof class {} === 'function'
+            "#
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn new_expressions_bind_only_their_own_argument_list() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function F(v) { this.v = v; }
+            F.prototype.m = function () { return this.v; };
+            var o = { G: F };
+            new F(1).m() === 1 && new F(2).v === 2 && new o.G(3).v === 3 && new F instanceof F
+            "#
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn standard_array_methods_work_generically() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var a = [3, 1, 2];
+            var parts = [
+                a.join('-'), a.slice(1).join(), [1, 2, 3, 4].splice(1, 2).join(),
+                a.indexOf(2), a.lastIndexOf(3), [1, 2, 3].reverse().join(''),
+                [3, 1, 10, 2].sort().join(), [3, 1, 10, 2].sort(function (x, y) { return x - y; }).join(),
+                [1, [2, [3]]].flat(Infinity).join(), [1, 2].flatMap(function (x) { return [x, x]; }).join(),
+                [1, 2, 3].reduceRight(function (p, c) { return p + c; }, ''),
+                Array.from('abc').join(), Array.from({ length: 2, 0: 'x', 1: 'y' }).join(),
+                Array.of(7, 8).join(), [1, 2, 3].at(-1), [1, 2, 3].findLast(function (x) { return x < 3; }),
+                [NaN].includes(NaN), [1, 2, 3].fill(0, 1).join(), [1, 2, 3, 4, 5].copyWithin(0, 3).join(),
+                Array.prototype.map.call('ab', function (c) { return c + c; }).join(),
+                Array.prototype.push.call({ length: 1 }, 'z'), [1, 2].concat([3], 4).join()
+            ];
+            var b = [1, 2, 3]; b.shift(); b.unshift(9, 8); b.length = 4;
+            parts.push(b.join(), [].concat.length);
+            parts.join('|')
+            "#
+        ),
+        Value::String("3-1-2|1,2|2,3|2|0|321|1,10,2,3|1,2,3,10|1,2,3|1,1,2,2|321|a,b,c|x,y|7,8|3|2|true|1,0,0|4,5,3,4,5|aa,bb|2|1,2,3,4|9,8,2,3|1".into())
+    );
+}
+
+#[test]
+fn standard_string_number_and_math_functions_work() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var out = ['abc'.charAt(1), 'abc'.charCodeAt(2), 'abc'.substring(2, 0), 'abcdef'.substr(-3, 2),
+                'x'.padStart(3, 'ab'), 'x'.padEnd(3), 'ab'.repeat(2), ' a '.trimStart() + '|', 'abc'.startsWith('b', 1),
+                'abc'.endsWith('b', 2), 'abc'.includes('c'), 'abcabc'.lastIndexOf('b'), 'a-b-c'.replace('-', '+'),
+                'a-b-c'.replaceAll('-', '$&$&'), 'abc'.replace('b', function (m, i) { return i; }), 'abc'.at(-1),
+                String.fromCharCode(72, 105), String.fromCodePoint(128512).length, 'abc'.concat(1, 2),
+                (255).toString(16), (1.005).toFixed(2), (0).toFixed(1), (1234.5678).toExponential(2), (0.00001234).toPrecision(2),
+                (123456).toPrecision(2), parseInt('  42px'), parseInt('0x1f'), parseInt('z', 36), parseFloat('3.14abc'),
+                parseFloat('.5e1'), isNaN('x'), isFinite('12'), Number.isInteger(5), Number.isSafeInteger(2 ** 53),
+                Number('12') + Number(), Boolean(''), new Number(5) + 1, typeof new String('x'), new Boolean(false) ? 't' : 'f',
+                Math.max(1, 3, 2), Math.min(), Math.round(2.5), Math.round(-2.5), Math.sign(-3), Math.trunc(-4.7), Math.hypot(3, 4),
+                Math.atan2(1, 1).toFixed(3), Math.cbrt(27), Math.imul(65536, 65536), Math.fround(5.5), Math.PI > 3.14,
+                Number.MAX_SAFE_INTEGER, Number.EPSILON > 0, encodeURIComponent('a b&c/é'), decodeURIComponent('a%20b%C3%A9'),
+                encodeURI('a b/c?d'), escape('a b'), unescape('%u0041%42')];
+            out.join('|')
+            "#
+        ),
+        Value::String("b|99|ab|de|abx|x  |abab|a ||true|true|true|4|a+b-c|a--b--c|a1c|c|Hi|2|abc12|ff|1.00|0.0|1.23e+3|0.000012|1.2e+5|42|31|35|3.14|5|true|true|true|false|12|false|6|object|t|3|Infinity|3|-2|-1|-4|5|0.785|3|0|5.5|true|9007199254740991|true|a%20b%26c%2F%C3%A9|a bé|a%20b/c?d|a%20b|AB".into())
+    );
+}
+
+#[test]
+fn object_statics_reflect_and_json_stringify_work() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var o = { a: 1, b: [1, { c: 2 }], d: undefined, e: function () {}, f: null };
+            var frozen = Object.freeze({ x: 1 });
+            frozen.x = 2; frozen.y = 3;
+            var r = [
+                JSON.stringify(o), JSON.stringify([undefined, function () {}]), JSON.stringify('a"b\n'),
+                JSON.stringify({ a: 1, b: [1] }, null, 2), JSON.stringify({ a: 1, b: 2 }, ['b']),
+                JSON.stringify({ a: 1, b: 2 }, function (k, v) { return k === 'a' ? undefined : v; }),
+                JSON.stringify({ toJSON: function () { return 5; } }), JSON.stringify(undefined),
+                Object.values({ a: 1, b: 2 }).join(), Object.entries({ a: 1 }).join(), Object.fromEntries([['a', 1]]).a,
+                frozen.x, frozen.y, Object.isFrozen(frozen), Object.isExtensible(frozen), Object.is(NaN, NaN), Object.is(0, -0),
+                Object.hasOwn({ q: 1 }, 'q'), Reflect.has({ z: 1 }, 'z'), Reflect.ownKeys({ a: 1, [Symbol.iterator]: 2 }).length,
+                Reflect.apply(Math.max, null, [1, 5]), Reflect.construct(Array, [2]).length === 2,
+                Reflect.getPrototypeOf([]) === Array.prototype, Reflect.defineProperty({}, 'x', { value: 1 }),
+                Object.prototype.toString.call([]), Object.prototype.toString.call(null), Object.prototype.toString.call(function () {}),
+                (function () { return Object.prototype.toString.call(arguments); })(), typeof globalThis, globalThis === globalThis.globalThis,
+                Function.prototype.apply.call(Math.max, null, [4, 9]), Object.getPrototypeOf(function () {}) === Function.prototype
+            ];
+            r.join('|')
+            "#
+        ),
+        Value::String("{\"a\":1,\"b\":[1,{\"c\":2}],\"f\":null}|[null,null]|\"a\\\"b\\n\"|{\n  \"a\": 1,\n  \"b\": [\n    1\n  ]\n}|{\"b\":2}|{\"b\":2}|5||1,2|a,1|1|1||true|false|true|false|true|true|2|5|true|true|true|[object Array]|[object Null]|[object Function]|[object Arguments]|object|true|9|true".into())
+    );
+}
+
+#[test]
+fn iterator_protocol_drives_for_of_spread_and_destructuring() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var log = [];
+            function counter(limit) {
+                var i = 0;
+                var it = {
+                    next: function () { return i < limit ? { value: i++, done: false } : { value: undefined, done: true }; },
+                    return: function () { log.push('closed'); return {}; }
+                };
+                it[Symbol.iterator] = function () { return this; };
+                return it;
+            }
+            var seen = [];
+            for (var v of counter(10)) { if (v === 2) break; seen.push(v); }
+            var spread = [...counter(3)];
+            var [a, b] = counter(5);
+            var m = new Map([[1, 'a']]);
+            var s = new Set([5]);
+            var arr = ['x', 'y'];
+            var keys = [], entries = [];
+            for (var k of arr.keys()) keys.push(k);
+            for (var e of arr.entries()) entries.push(e.join(':'));
+            var chars = [];
+            for (var c of 'a\u{1F600}b') chars.push(c.length);
+            var it = arr[Symbol.iterator]();
+            var first = it.next();
+            [seen.join(), log.join(), spread.join(), a, b, m instanceof Map, s instanceof Set,
+                Map.prototype.get.call(m, 1), Set.prototype.has.call(s, 5), keys.join(), entries.join(),
+                chars.join(), first.value, first.done, it.next().value, it.next().done,
+                typeof arr[Symbol.iterator], arr[Symbol.iterator] === arr.values,
+                Array.from(counter(2)).join(), Math.max(...counter(4)),
+                Object.prototype.toString.call(arr.values()), String(Symbol.iterator)].join('|')
+            "#
+        ),
+        Value::String("0,1|closed,closed|0,1,2|0|1|true|true|a|true|0,1|0:x,1:y|1,2,1|x|false|y|true|function|true|0,1|3|[object Array Iterator]|Symbol(Symbol.iterator)".into())
+    );
+}
+
+#[test]
+fn function_constructor_and_global_eval() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var caught = '';
+            try { eval('('); } catch (e) { caught = e instanceof SyntaxError; }
+            var f = new Function('a', 'b', 'return a + b');
+            [f(1, 2), Function('return 7')(), eval('1 + 2'), eval(5), caught, f.name, (0, eval)('var globalViaEval = 3; globalViaEval')].join('|')
+            "#
+        ),
+        Value::String("3|7|3|5|true|anonymous|3".into())
+    );
+}
+
+#[test]
+fn strict_mode_changes_receivers_failed_writes_and_early_errors() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function sloppy() { return this; }
+            function strict() { 'use strict'; return this; }
+            var frozen = Object.freeze({ x: 1 });
+            function sloppyWrite() { frozen.x = 2; return frozen.x; }
+            function strictWrite() { 'use strict'; try { frozen.x = 2; } catch (e) { return e.name; } return 'no error'; }
+            function strictUndeclared() { 'use strict'; try { undeclaredStrictVariable = 1; } catch (e) { return e.name; } }
+            function sloppyUndeclared() { undeclaredSloppyVariable = 5; return undeclaredSloppyVariable; }
+            function strictDelete() { 'use strict'; try { delete Object.prototype; } catch (e) { return e.name; } }
+            class K { m() { return this; } }
+            var detached = new K().m;
+            [sloppy() === globalThis, strict(), sloppyWrite(), strictWrite(), strictUndeclared(), sloppyUndeclared(),
+                strictDelete(), detached(), typeof sloppy.call(5), typeof strict.call(5), this === globalThis].join('|')
+            "#
+        ),
+        Value::String("true||1|TypeError|ReferenceError|5|TypeError||object|number|true".into())
+    );
+    for source in [
+        "'use strict'; delete x;",
+        "function f() { 'use strict'; var eval; }",
+        "function f(eval) { 'use strict'; }",
+        "'use strict'; var let;",
+        "function f() { 'use strict'; arguments = 1; }",
+    ] {
+        let error = Realm::new().eval(source, &mut ()).unwrap_err();
+        assert!(error.to_string().starts_with("SyntaxError"), "{source}: {error}");
+    }
+}
+
+#[test]
+fn generators_yield_resume_delegate_and_unwind_through_finally() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function* count(n) { for (var i = 0; i < n; i++) { var x = yield i; if (x) { i += x; } } return 'end'; }
+            var g = count(5);
+            var log = [g.next().value, g.next(2).value, g.next().value, JSON.stringify(g.next())];
+            function* inner() { var a = yield 1; var b = yield 2; return a + b; }
+            function* outer() { var r = yield* inner(); yield r; yield* [10, 11]; }
+            var o = outer(); var parts = [o.next().value, o.next(5).value, o.next(6).value, o.next().value, o.next().value, o.next().done];
+            var trace = [];
+            function* guarded() { try { yield 1; yield 2; } finally { trace.push('cleanup'); } }
+            for (var v of guarded()) { trace.push(v); break; }
+            var it = guarded(); it.next();
+            var returned = JSON.stringify(it.return(9)) + JSON.stringify(it.next());
+            function* catcher() { try { yield 1; } catch (e) { yield 'caught ' + e; } }
+            var c = catcher(); c.next();
+            var thrown = c.throw('boom').value;
+            var objectGen = { *items() { yield 1; yield 2; } };
+            class K { static *s() { yield 's'; } *[Symbol.iterator]() { yield 'k1'; yield 'k2'; } }
+            var spread = [...objectGen.items(), ...K.s(), ...new K()];
+            var proto = Object.getPrototypeOf(count) === Object.getPrototypeOf(function*(){});
+            var tag = Object.prototype.toString.call(count(1));
+            var self = count(1)[Symbol.iterator]() !== undefined;
+            var errors = [];
+            try { new count(); } catch (e) { errors.push(e.name); }
+            var running; function* reenter() { try { running.next(); } catch (e) { yield e.name; } }
+            running = reenter();
+            errors.push(running.next().value);
+            [log.join('|'), parts.join(), trace.join(), returned, thrown, spread.join(), proto, tag, self, errors.join()].join('/')
+            "#
+        ),
+        Value::String(
+            "0|3|4|{\"value\":\"end\",\"done\":true}/1,2,11,10,11,true/1,cleanup,cleanup/{\"value\":9,\"done\":true}{\"done\":true}/caught boom/1,2,s,k1,k2/true/[object Generator]/true/TypeError,TypeError"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn async_generators_for_await_and_await_in_loops_and_try() {
+    let mut realm = Realm::new();
+    realm
+        .eval(
+            r#"
+            var trace = [];
+            async function* ticker(n) { for (var i = 0; i < n; i++) { yield await Promise.resolve(i); } return 'done'; }
+            async function consume() {
+                for await (var v of ticker(3)) { trace.push(v); }
+                for await (var w of [Promise.resolve('a'), 'b']) { trace.push(w); }
+                var g = ticker(1);
+                trace.push(JSON.stringify(await g.next()), JSON.stringify(await g.next()), JSON.stringify(await g.next()));
+                try { await Promise.reject(new Error('bad')); } catch (e) { trace.push(e.message); } finally { trace.push('fin'); }
+                var results = [];
+                for (var i = 0; i < 3; i++) { results.push(await i); }
+                trace.push(results.join('') + (await 1 + await 2));
+            }
+            consume().then(() => trace.push('end'));
+            "#,
+            &mut (),
+        )
+        .unwrap();
+    realm.drain_jobs(&mut ());
+    assert_eq!(
+        realm.eval("trace.join('|')", &mut ()).unwrap(),
+        Value::String(
+            "0|1|2|a|b|{\"value\":0,\"done\":false}|{\"value\":\"done\",\"done\":true}|{\"done\":true}|bad|fin|0123|end"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn classic_for_loops_accept_destructuring_declarations() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var out = [], fns = [];
+            for (let [a, b] = [1, 2]; a < 4; a++) { out.push(a + b); fns.push(() => a); }
+            for (const { x, y = 7 } = { x: 5 }; out.length < 5; out.push(x + y)) {}
+            for (var [p, q] = [8, 9]; p < 9; p++) {}
+            out.join() + '/' + fns.map(f => f()).join() + '/' + p + q
+            "#
+        ),
+        Value::String("3,4,5,12,12/1,2,3/99".into())
+    );
+}
+
+#[test]
+fn date_constructs_parses_formats_and_does_calendar_math() {
+    assert_eq!(
+        evaluate(
+            r#"
+var d = new Date(Date.UTC(2020, 1, 29, 13, 45, 30, 123));
+var out = [];
+out.push(d.toISOString(), d.getTime(), d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+out.push(d.toUTCString(), JSON.stringify({ d }), typeof Date.now(), Date.parse('2000-01-01T00:00:00Z'), Date.parse('2000-01-01T00:00:00.5+02:00'));
+out.push(Date.parse('Sat, 01 Jan 2000 00:00:00 GMT'), Date.parse('Jan 2, 2000 10:00:00 GMT'), Date.parse('garbage'), new Date(NaN).getTime(), String(new Date(NaN)));
+var e = new Date(0); e.setUTCFullYear(2001); e.setUTCMonth(13); e.setUTCDate(40); e.setUTCHours(25, 61, 61, 1001);
+out.push(e.toISOString(), new Date(8.64e15).toISOString(), new Date(8.64e15 + 1).getTime(), new Date(2019, 0).getMonth(), new Date(99, 0).getFullYear());
+out.push(new Date(-1).toISOString(), new Date(-62198755200000).toISOString(), d - new Date(Date.UTC(2020, 1, 29)), d + 1 === d.toString() + '1');
+out.push(Object.prototype.toString.call(d), d instanceof Date, Date.length, Date.prototype.constructor === Date, Date.prototype.toGMTString === Date.prototype.toUTCString);
+out.push(new Date(d).getTime() === d.getTime(), typeof Date(), new Date(2020, 5, 15, 12).getTimezoneOffset() === new Date(2020, 5, 15, 12).getTimezoneOffset());
+var local = new Date(2021, 11, 25, 10, 20, 30, 40);
+out.push(local.getFullYear(), local.getMonth(), local.getDate(), local.getHours(), local.getMinutes(), local.getSeconds(), local.getMilliseconds());
+out.push(d.toJSON(), new Date(NaN).toJSON());
+class D2 extends Date { hello() { return this.getUTCFullYear(); } }
+out.push(new D2(0).hello());
+try { Date.prototype.getTime.call({}); } catch (x) { out.push(x.name); }
+try { new Date(NaN).toISOString(); } catch (x) { out.push(x.name); }
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"2020-02-29T13:45:30.123Z|1582983930123|2020|1|29|6|13|45|30|123|Sat, 29 Feb 2020 13:45:30 GMT|{"d":"2020-02-29T13:45:30.123Z"}|number|946684800000|946677600500|946684800000|946807200000|NaN|NaN|Invalid Date|2002-03-13T02:02:02.001Z|+275760-09-13T00:00:00.000Z|NaN|0|1999|1969-12-31T23:59:59.999Z|-000001-01-01T00:00:00.000Z|49530123|true|[object Date]|true|7|true|true|true|string|true|2021|11|25|10|20|30|40|2020-02-29T13:45:30.123Z||1970|TypeError|RangeError"#.into()
+        )
+    );
+}
+
+#[test]
+fn regexp_captures_named_groups_lookaround_and_string_methods() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var m = /(\d+)-(?<word>[a-z]+)/.exec('xx 12-ab yy');
+out.push(m[0], m[1], m[2], m.index, m.groups.word, m.input, m.length);
+out.push(/a(b)?c/.exec('ac')[1], 'aaa'.replace(/a/g, 'b'), 'abc'.replace(/(b)/, '[$1$&$`$\']'));
+out.push('2020-01-02'.replace(/(\d+)-(\d+)-(\d+)/, '$3/$2/$1'), 'x'.replace(/(?<n>x)/, '<$<n>>'));
+out.push('a1b22c333'.match(/\d+/g).join(), 'abc'.match(/z/), 'abc'.search(/c/), 'abc'.search(/z/));
+out.push('a, b ,c'.split(/\s*,\s*/).join('|'), 'abc'.split(/(b)/).join('|'), 'abc'.split(/(?:)/).join('|'), ''.split(/x/).length, ''.split(/(?:)/).length);
+out.push([...'a1b2'.matchAll(/\d/g)].map(function (x) { return x[0] + x.index; }).join());
+var g = /a/g; out.push(g.test('aa'), g.lastIndex, g.test('aa'), g.lastIndex, g.test('aa'), g.lastIndex);
+out.push(/^b/m.test('a\nb'), /a.c/s.test('a\nc'), /a.c/.test('a\nc'), /A/i.test('a'), /\bfoo\b/.test('a foo b'));
+out.push(/(a+)+b/.test('aaaaaaaaaaaaaaac') , /(?<=\$)\d+/.exec('cost $42')[0], /(?<!\$)\b\d+/.exec('$42 17')[0]);
+out.push(/(\w)\1/.exec('abccd')[0], /\u{1F600}/u.test('\u{1F600}'), /^.$/u.test('\u{1F600}'), /^.$/.test('\u{1F600}'));
+out.push(String(/a\/b/g), new RegExp('a/b').source, new RegExp('').source, /x/gimsuy.flags, /x/dg.hasIndices, /x/g.global, /x/.sticky);
+out.push(/a(?=b)/.exec('ab')[0], /a(?!b)/.exec('abac').index, /[^]/.test('\n'), /[\d-x]/.test('-'), /\cJ/.test('\n'));
+var s = /x/y; s.lastIndex = 1; out.push(s.test('ax'), s.lastIndex, s.test('ax'), s.lastIndex);
+out.push('aBc'.replace(/b/i, function (m, o, str) { return '[' + m + o + str + ']'; }), 'abcabc'.replaceAll(/b/g, 'X'));
+try { 'a'.replaceAll(/a/, 'b'); } catch (e) { out.push(e.name); }
+try { new RegExp('('); } catch (e) { out.push(e.name); }
+try { new RegExp('a', 'gg'); } catch (e) { out.push(e.name); }
+out.push(Object.prototype.toString.call(/x/), /x/ instanceof RegExp, typeof /x/.exec, RegExp.prototype.toString.call(/a/g));
+out.push('x'.match({ [Symbol.match]: function (s) { return 'custom' + s; } }));
+var d = /(?<y>\d{4})/d.exec('in 2024'); out.push(d.indices[0].join(), d.indices.groups.y.join());
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"12-ab|12|ab|3|ab|xx 12-ab yy|3||bbb|a[bbac]c|02/01/2020|<x>|1,22,333||2|-1|a|b|c|a|b|c|a|b|c|1|0|11,23|true|1|true|2|false|0|true|true|false|true|true|false|42|17|cc|true|true|false|/a\/b/g|a\/b|(?:)|gimsuy|true|true|false|a|2|true|true|true|true|2|false|0|a[B1aBc]c|aXcaXc|TypeError|SyntaxError|SyntaxError|[object RegExp]|true|function|/a/g|customx|3,7|3,7"#.into()
+        )
+    );
+}
+
+#[test]
+fn symbol_keys_support_accessors_attributes_and_descriptors() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var s = Symbol('k'), t = Symbol();
+var o = { get [s]() { return 'g' + this.x; }, set [s](v) { this.x = v; }, x: 1, [t]: 5 };
+out.push(o[s], (o[s] = 7, o.x), o[t], Object.keys(o).join(), Object.getOwnPropertySymbols(o).length);
+var d = Object.getOwnPropertyDescriptor(o, s);
+out.push(typeof d.get, typeof d.set, d.enumerable, d.configurable);
+Object.defineProperty(o, t, { value: 9, writable: false, enumerable: false, configurable: false });
+var e = Object.getOwnPropertyDescriptor(o, t);
+out.push(e.value, e.writable, e.enumerable, e.configurable);
+'use strict';
+out.push(delete o[t], o[t], Reflect.ownKeys(o).length, t in o, o.hasOwnProperty(t), Object.prototype.propertyIsEnumerable.call(o, t));
+class C { static get [Symbol.species]() { return 4; } get [s]() { return 'cg'; } static [t]() { return 'sm'; } *[Symbol.iterator]() { yield 1; yield 2; } }
+out.push(C[Symbol.species], new C()[s], C[t](), [...new C()].join(), C.prototype[Symbol.iterator].name);
+var spread = { ...{ [s]: 1 }, ...{ [t]: 2 } };
+out.push(spread[s], spread[t], Object.assign({}, { [s]: 3 })[s]);
+out.push(Object.getOwnPropertyNames(o).join(), JSON.stringify(o), Object.prototype.toString.call({ [Symbol.toStringTag]: 'Z' }));
+var fz = Object.freeze({ [s]: 1 }); fz[s] = 2; out.push(fz[s], Object.isFrozen(fz));
+async function* ag() { yield 1; }
+out.push(typeof ag()[Symbol.asyncIterator], [][Symbol.iterator] === [].values, 'ab'[Symbol.iterator]().next().value);
+out.push(Symbol.prototype[Symbol.toStringTag], Object.getOwnPropertyDescriptor(Map.prototype, Symbol.toStringTag) === undefined);
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"g1|7|5|x|2|function|function|true|true|9|false|false|false|false|9|3|true|true|false|4|cg|sm|1,2|[Symbol.iterator]|1|2|3|x|{"x":7}|[object Z]|1|true|function|true|a|Symbol|false"#.into()
+        )
+    );
+}
+
+#[test]
+fn anonymous_functions_and_classes_are_named_by_their_binding_or_key() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var a = function () {}; out.push(a.name);
+let b = () => {}; out.push(b.name);
+const c = class {}; out.push(c.name);
+var d; d = function () {}; out.push(d.name);
+var o = { e: function () {}, f: () => {}, g: class {}, ['h' + 1]: function () {}, [Symbol('sy')]: function () {}, get i() { return 1; } };
+out.push(o.e.name, o.f.name, o.g.name, o.h1.name, Object.getOwnPropertyDescriptor(o, 'i').get.name);
+var [p = function () {}, q = () => {}, r = class {}] = [];
+out.push(p.name, q.name, r.name);
+var { s = function () {}, t: u = () => {} } = {};
+out.push(s.name, u.name);
+function fn(v = function () {}, w = class {}) { return v.name + w.name; }
+out.push(fn());
+var x1; [x1 = function () {}] = []; out.push(x1.name);
+var x2; ({ x2 = () => {} } = {}); out.push(x2.name);
+var l1 = null; l1 ??= function () {}; out.push(l1.name);
+var l2 = 0; l2 ||= () => {}; out.push(l2.name);
+class K { static sf = function () {}; if1 = () => {}; #pm = function () {}; static m() {} getPm() { return this.#pm.name; } }
+out.push(K.sf.name, new K().if1.name, new K().getPm(), K.m.name);
+var cls = class Named {}; out.push(cls.name);
+var cc = class { static name() {} }; out.push(typeof cc.name);
+out.push((function () {}).name === '', (() => {}).name === '', (class {}).name === '');
+out.push(Object.getOwnPropertyDescriptor(a, 'name').configurable, Object.getOwnPropertyDescriptor(a, 'name').writable);
+var bound = a.bind(null); out.push(bound.name);
+var sym = Symbol('desc'); var o2 = { [sym]() {} };
+out.push(o2[sym].name);
+let ng = function* () {}; out.push(ng.name);
+let na = async () => {}; out.push(na.name);
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"a|b|c|d|e|f|g|h1|get i|p|q|r|s|u|vw|x1|x2|l1|l2|sf|if1|#pm|m|Named|function|true|true|true|true|false|bound a|[desc]|ng|na"#.into()
+        )
+    );
+}
+
+#[test]
+fn identifiers_decode_unicode_escapes_but_never_become_keywords() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var \u0061bc = 5; out.push(abc, \u{61}bc);
+var o = { \u0069f: 1, br\u0065ak: 2, \u0061sync: 3, get: 4 };
+out.push(o.if, o.\u0062reak, o.async);
+var v\u0061r_ = 7; out.push(v\u0061r_);
+class \u0041 { m\u0031() { return 'm1'; } }
+out.push(new A().m1());
+try { eval('var v\\u0061r = 1;'); out.push('no'); } catch (e) { out.push(e.name); }
+try { eval('\\u0069f (1) {}'); out.push('no'); } catch (e) { out.push(e.name); }
+try { eval('var \\u0069f;'); out.push('no'); } catch (e) { out.push(e.name); }
+var \u0061sync = 9; out.push(async);
+function f(\u0061, b) { return a + b; } out.push(f(1, 2));
+var \u{1D49C} = 4; out.push(\u{1D49C});
+out.join('|')
+"#
+        ),
+        Value::String("5|5|1|2|3|7|m1|SyntaxError|SyntaxError|SyntaxError|9|3|4".into())
+    );
+}
+
+#[test]
+fn private_names_are_checked_for_duplicates_references_and_delete() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+function bad(src) { try { new Function(src); return 'ok'; } catch (e) { return e.name; } }
+out.push(bad('class C { #x; m() { delete this.#x; } }'));
+out.push(bad('class C { #x; m() { delete (this.#x); } }'));
+out.push(bad('class C { #x; m() { delete this.#x.y; } }'));
+out.push(bad('class C { #x; #x; }'));
+out.push(bad('class C { get #x() {} set #x(v) {} }'));
+out.push(bad('class C { get #x() {} static set #x(v) {} }'));
+out.push(bad('class C { #constructor; }'));
+out.push(bad('class C { m() { this.#y; } }'));
+out.push(bad('class C { #y; m() { class D { n(o) { return o.#y; } } } }'));
+out.push(bad('class C extends (o.#x) { #x }'));
+out.push(bad('function f() { return this.#x; }'));
+out.push(bad('class C { #x; static has(o) { return #x in o; } }'));
+out.join('|')
+"#
+        ),
+        Value::String("SyntaxError|SyntaxError|ok|SyntaxError|ok|SyntaxError|SyntaxError|SyntaxError|ok|SyntaxError|SyntaxError|ok".into())
+    );
+}
+
+#[test]
+fn lexical_redeclarations_are_early_errors_in_every_scope() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+function bad(src) { try { new Function(src); return 'ok'; } catch (e) { return e.name; } }
+out.push(bad('let a; let a;'));
+out.push(bad('let a; var a;'));
+out.push(bad('var a; let a;'));
+out.push(bad('{ let a; { var a; } }'));
+out.push(bad('{ let a; { let a; } }'));
+out.push(bad('{ function f() {} function f() {} }'));
+out.push(bad('"use strict"; { function f() {} function f() {} }'));
+out.push(bad('{ function* f() {} function f() {} }'));
+out.push(bad('function f() {} var f; function f() {}'));
+out.push(bad('let f; function f() {}'));
+out.push(bad('switch (0) { case 1: let a; default: let a; }'));
+out.push(bad('switch (0) { case 1: function f() {} default: var f }'));
+out.push(bad('try {} catch (e) { let e; }'));
+out.push(bad('try {} catch (e) { var e; }'));
+out.push(bad('(function (a) { let a; })'));
+out.push(bad('(function (a) { var a; })'));
+out.push(bad('class A {} class A {}'));
+out.push(bad('class A {} var A;'));
+out.push(bad('{ class A {} } var A;'));
+out.join('|')
+"#
+        ),
+        Value::String("SyntaxError|SyntaxError|SyntaxError|SyntaxError|ok|ok|SyntaxError|SyntaxError|ok|SyntaxError|SyntaxError|SyntaxError|SyntaxError|ok|SyntaxError|ok|SyntaxError|SyntaxError|ok".into())
+    );
+}
+
+#[test]
+fn numeric_literals_support_separators_and_legacy_octal() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+function t(src) { try { return String(new Function('return ' + src)()); } catch (e) { return e.name; } }
+out.push(1_000, 0xF_F, 0b1_0, 0o1_7, 1_0.5_5, 1e1_0, .5_5);
+['1_', '1__0', '0_1', '0x_1', '1._5', '1_.5', '1e_1', '1_e1', '0b1_', '017', '019', '08.5', '"use strict"; 017', '010 + 1', '09e1', '07.5', '0.5_1'].forEach(function (s) { out.push(t(s)); });
+out.join('|')
+"#
+        ),
+        Value::String("1000|255|2|15|10.55|10000000000|0.55|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|15|19|8.5|use strict|9|90|SyntaxError|0.51".into())
+    );
+}
+
+/// Runs `source` and returns whether it finished (value or error) without panicking.
+fn survives(source: &str) -> bool {
+    std::panic::catch_unwind(|| {
+        let _ = Realm::new().eval(source, &mut ());
+    })
+    .is_ok()
+}
+
+#[test]
+fn hostile_inputs_fail_cleanly_within_bounded_time() {
+    let started = std::time::Instant::now();
+    let deep_parens = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
+    let deep_array = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    let deep_blocks = format!("{}{}", "{".repeat(100_000), "}".repeat(100_000));
+    let deep_json = format!(
+        "JSON.parse('{}1{}')",
+        "[".repeat(200_000),
+        "]".repeat(200_000)
+    );
+    let many_alternations = format!("new RegExp('{}x', 'g').test('y'.repeat(10000))", "(a|".repeat(5_000) + &")".repeat(5_000));
+    let cases: Vec<String> = vec![
+        deep_parens,
+        deep_array,
+        deep_blocks,
+        deep_json,
+        many_alternations,
+        "var s = 'x'; for (var i = 0; i < 40; i++) s += s; s.length".into(),
+        "new Array(4294967295).join('x')".into(),
+        "'a'.repeat(2**31)".into(),
+        "'a'.padStart(2**30, 'bc')".into(),
+        "var a = []; a[4294967294] = 1; a.length".into(),
+        "var a = []; a.length = 4294967295; a.push(1)".into(),
+        "[].concat.apply([], new Array(100000).fill([1,2,3,4,5,6,7,8,9,10]))".into(),
+        "(function f() { return f(); })()".into(),
+        "(function* g() { yield* g(); })().next()".into(),
+        "async function f() { await f(); } f()".into(),
+        "var o = {}; o.o = o; JSON.stringify(o)".into(),
+        "var o = {}; for (var i = 0; i < 100000; i++) o['k' + i] = i; Object.keys(o).length".into(),
+        "/(a*)*b/.test('a'.repeat(100))".into(),
+        "/(?:a+)+$/.test('a'.repeat(60) + '!')".into(),
+        "'x'.replace(/x/g, '$'.repeat(100000))".into(),
+        "'abc'.split(/(?:)/u, 4294967295).length".into(),
+        "new Date(8.64e15 + 1).getTime()".into(),
+        "new Date(NaN).toISOString()".into(),
+        "String.fromCodePoint(1114112)".into(),
+        "new RegExp('[', 'u')".into(),
+        "new RegExp('(?<a>x)(?<a>y)')".into(),
+        "'\\u{110000}'".into(),
+        "var \\u{110000} = 1".into(),
+        "`${`${`${`".into(),
+        "class A extends A {}".into(),
+        "class A { static { return } }".into(),
+        "function f(a = b, b) {} f()".into(),
+        "for (const x of (function* () { while (true) yield 1; })()) ;".into(),
+        "Array.from({ length: 2 ** 32 })".into(),
+        "Array.prototype.fill.call({ length: 2 ** 53 - 1 }, 0)".into(),
+        "label: label: ;".into(),
+        "0b2 + 0xg + 1__0 + 08n".into(),
+        "'\\u00'".into(),
+        "/(?<=a)+/.test('a')".into(),
+        "/\\p{Lu}/u.test('A') + /\\p{Nope}/u".into(),
+    ];
+    for case in &cases {
+        let shown: String = case.chars().take(60).collect();
+        assert!(survives(case), "panicked on {shown}");
+    }
+    assert!(started.elapsed().as_secs() < 60, "hostile inputs took {:?}", started.elapsed());
+}
+
+#[test]
+fn mutated_programs_never_panic_the_parser_or_runtime() {
+    const SEEDS: &[&str] = &[
+        "class A { #p = 1; static s = 2; get g() { return this.#p; } set g(v) { this.#p = v; } *gen() { yield 1; } async am() { await 1; } }",
+        "const { a, b: [c, ...d], ...e } = { a: 1, b: [2, 3, 4], f: 5 }; let [x = 1, , y] = [undefined, 2, 3];",
+        "function* g() { const r = yield 1; try { yield r; } finally { yield 3; } } for (const v of g()) v;",
+        "async function f() { for await (const x of [1, Promise.resolve(2)]) await x; } f().then(() => 1, () => 2);",
+        "label: for (var i = 0; i < 3; i++) { switch (i) { case 1: continue label; default: break label; } }",
+        "const m = new Map([[1, 2]]); const s = new Set([1, 2]); [...m, ...s].map((q) => q).filter(Boolean).reduce((p, q) => p + q, 0);",
+        "'aXbxc'.replace(/(?<n>x)/gi, '[$<n>$1$&]').split(/(x)/i).join(',').match(/\\w+/g);",
+        "new Date(2020, 1, 29, 12).toISOString() + new Date('2020-02-30').getTime() + Date.UTC(2000, 0);",
+        "JSON.stringify({ a: [1, { b: 2 }], c: 'x' }, null, 2) + JSON.parse('{\"k\":[1,2,{\"z\":null}]}').k.length;",
+        "var o = { get a() { return 1; }, set a(v) {}, ['c' + 1]: 2, __proto__: null, async *ag() {} }; Object.entries(o);",
+        "`t${1 + 1}u${[1, 2].map((v) => `<${v}>`).join('')}`; String.raw`a\\n${1}`;",
+        "try { null.x; } catch ({ message }) { message; } finally { 1; } throw new TypeError('x', { cause: 1 });",
+        "var s = Symbol('d'); var o = { [s]: 1, [Symbol.iterator]: function* () { yield 1; } }; [...o]; Object.getOwnPropertySymbols(o);",
+        "0x1f + 0b101 + 0o17 + 1_000 + .5e-3 + 017 + 08.5; a?.b?.[c]?.(d) ?? e; x ||= 1; y &&= 2; z ??= 3; 2 ** 3 ** 2;",
+        "\\u0061bc = 1; var \\u{62}\\u0063 = 2; ({ \\u0069f: 1 }).if;",
+    ];
+    const SNIPPETS: &[&str] = &[
+        "(", ")", "{", "}", "[", "]", ";", ",", "=>", "...", "?.", "??", "`", "${", "'", "\"", "/", "/(",
+        "\\u", "\\", "#", "@", "yield", "await", "async", "function", "class", "super", "new.target",
+        "import(", "x => x", "let ", "var ", "const ", "delete ", "typeof ", "in ", "of ", "static ",
+        "get ", "set ", "*", "**", "<<", ">>>", "0x", "1e", "1_", ".5", "08", "\u{2028}", "\u{feff}",
+        "\0", "\u{1f600}", "é", "\u{d7ff}", "/*", "*/", "//", "<!--", "-->",
+    ];
+    // xorshift: deterministic so a failure reproduces.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let started = std::time::Instant::now();
+    for round in 0..600 {
+        let mut text: String = SEEDS[next(SEEDS.len())].to_owned();
+        for _ in 0..1 + next(4) {
+            let chars: Vec<char> = text.chars().collect();
+            let at = next(chars.len() + 1);
+            match next(4) {
+                0 => text = chars[..at].iter().collect(),
+                1 => {
+                    let end = (at + 1 + next(8)).min(chars.len());
+                    text = chars[..at].iter().chain(chars[end..].iter()).collect();
+                }
+                2 => {
+                    let snippet = SNIPPETS[next(SNIPPETS.len())];
+                    text = chars[..at].iter().collect::<String>() + snippet + &chars[at..].iter().collect::<String>();
+                }
+                _ => {
+                    let other = SEEDS[next(SEEDS.len())];
+                    text = chars[..at].iter().collect::<String>() + other;
+                }
+            }
+        }
+        assert!(survives(&text), "round {round} panicked on {text:?}");
+    }
+    assert!(started.elapsed().as_secs() < 120, "fuzzing took {:?}", started.elapsed());
+}
+
+#[test]
+fn tagged_templates_pass_frozen_cooked_and_raw_strings_once_per_site() {
+    assert_eq!(
+        evaluate(
+            r#"
+function t(s, ...v) { return s.join('|') + '#' + v.join(',') + '#' + s.raw.join('|') + '#' + Object.isFrozen(s) + Object.isFrozen(s.raw); }
+var out = [];
+out.push(t`a${1}b\n${2}c`);
+out.push(t`\u{zz}${1}\xg`);
+function id(s) { return s; }
+function f() { return id`x`; }
+out.push(f() === f(), id`x` === id`x`);
+var o = { m(s, a) { return this === o ? 'ok' + a : 'bad'; } };
+out.push(o.m`q${5}`);
+out.push(String.raw`a\n${1}bA`);
+out.push(String.raw`line1
+line2`.length);
+out.push(`x${1}y`);
+out.push(id`a\u{zz}`[0] === undefined, id`a\u{zz}`.raw[0]);
+try { eval('`\\u{zz}`'); out.push('no'); } catch (e) { out.push(e.name); }
+out.join('|')
+"#
+        ),
+        Value::String(r#"a|b
+|c#1,2#a|b\n|c#truetrue||#1#\u{zz}|\xg#truetrue|true|false|ok5|a\n1bA|11|x1y|true|a\u{zz}|SyntaxError"#.into())
+    );
+}
+
+#[test]
+fn prelude_provides_modern_array_set_promise_and_error_apis() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+out.push([1, 2, 3].toReversed().join(), [3, 1, 2].toSorted().join(), [1, 2, 3].toSpliced(1, 1, 'a', 'b').join(), [1, 2, 3].with(-1, 9).join());
+var g = Object.groupBy([1, 2, 3, 4], function (n) { return n % 2 ? 'odd' : 'even'; });
+out.push(Object.keys(g).join(), g.odd.join(), Map.groupBy([1, 2, 3], function (n) { return n > 1; }).get(true).join());
+out.push(String.raw`a\n${1}b`, 'x'.anchor('q"r'), 'abc'.isWellFormed());
+var a = new Set([1, 2, 3]), b = new Set([2, 3, 4]);
+out.push([...a.union(b)].join(), [...a.intersection(b)].join(), [...a.difference(b)].join(), [...a.symmetricDifference(b)].join());
+out.push(a.isSubsetOf(new Set([1, 2, 3, 4])), a.isSupersetOf(new Set([1])), a.isDisjointFrom(new Set([9])));
+var o = {}; o.__defineGetter__('x', function () { return 7; });
+out.push(o.x, typeof o.__lookupGetter__('x'));
+var e = new AggregateError([new Error('a')], 'many');
+out.push(e instanceof Error, e.errors.length, e.message, e.name, Error.isError(e), Error.isError({}));
+out.push(new WeakRef(o).deref() === o, typeof FinalizationRegistry);
+out.push(RegExp.escape('a.b*c'), RegExp.escape('1a'));
+var r = Promise.withResolvers();
+out.push(typeof r.resolve, typeof Promise.try, typeof Promise.allSettled, typeof Promise.any);
+out.push(typeof __gustDefineGlobal);
+out.join('|')
+"#
+        ),
+        Value::String(r#"3,2,1|1,2,3|1,a,b,3|1,2,9|odd,even|1,3|2,3|a\n1b|<a name="q&quot;r">x</a>|true|1,2,3,4|2,3|1|1,4|true|true|true|7|function|true|1|many|AggregateError|true|false|true|function|\x61\.b\*c|\x31a|function|function|function|function|undefined"#.into())
+    );
+}
+
+#[test]
+fn object_create_applies_property_descriptors() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var o = Object.create({ p: 1 }, { a: { value: 2, enumerable: true }, b: { get: function () { return 3; } } });
+out.push(o.a, o.b, o.p, Object.keys(o).join(), Object.getOwnPropertyNames(o).join());
+var d = Object.create(null, undefined);
+out.push(Object.getPrototypeOf(d));
+try { Object.create(null, null); } catch (e) { out.push(e.name); }
+var o2 = Object.defineProperties({}, { x: { value: 1, writable: true }, y: { value: 2 } });
+out.push(Object.getOwnPropertyNames(o2).join(), o2.x, o2.y);
+out.join('|')
+"#
+        ),
+        Value::String("2|3|1|a|a,b||TypeError|x,y|1|2".into())
+    );
+}
+
+#[test]
+fn proxy_traps_intercept_property_access_calls_and_reflection() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var log = [];
+var target = { a: 1, b: 2 };
+var p = new Proxy(target, {
+  get(t, k, r) { log.push('get:' + String(k)); return k in t ? t[k] : 'dflt'; },
+  set(t, k, v) { log.push('set:' + k); t[k] = v * 2; return true; },
+  has(t, k) { log.push('has:' + k); return k !== 'hidden' && k in t; },
+  deleteProperty(t, k) { log.push('del:' + k); delete t[k]; return true; },
+  ownKeys(t) { log.push('keys'); return Reflect.ownKeys(t); },
+  getPrototypeOf() { return Array.prototype; },
+});
+out.push(p.a, p.zzz);
+p.c = 5;
+out.push(target.c, 'a' in p, 'hidden' in p);
+delete p.a;
+out.push(Object.keys(p).join(), p instanceof Array);
+out.push(log.join(','));
+var fp = new Proxy(function (a, b) { return a + b; }, {
+  apply(t, thisArg, args) { return 'applied:' + t(...args); },
+  construct(t, args) { return { made: args.length }; },
+});
+out.push(typeof fp, fp(1, 2), new fp(1, 2, 3).made);
+var plain = new Proxy({}, {});
+plain.x = 1;
+out.push(plain.x, Array.isArray(new Proxy([], {})), typeof plain);
+var r = Proxy.revocable({}, {});
+r.revoke();
+try { r.proxy.x; } catch (e) { out.push(e.name); }
+try { Proxy({}, {}); } catch (e) { out.push(e.name); }
+try { new Proxy(1, {}); } catch (e) { out.push(e.name); }
+var arrp = new Proxy([1, 2, 3], {});
+out.push(arrp.length, arrp.map(function (x) { return x * 2; }).join());
+out.join('|')
+"#
+        ),
+        Value::String(
+            "1|dflt|10|true|false|b,c|true|get:a,get:zzz,set:c,has:a,has:hidden,del:a,keys|function|applied:3|3|1|true|object|TypeError|TypeError|TypeError|3|2,4,6"
+                .into()
+        )
     );
 }
