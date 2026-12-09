@@ -7,6 +7,7 @@ use gust_js::{Realm, Value};
 mod globals;
 mod lexing;
 mod limits;
+mod stacks;
 mod typed_arrays;
 
 /// Evaluates `source` in a fresh realm and returns the completion value.

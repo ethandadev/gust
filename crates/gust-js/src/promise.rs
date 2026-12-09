@@ -166,8 +166,10 @@ impl Evaluator<'_> {
                     "EvalError" => Builtin::EvalError,
                     _ => Builtin::Error,
                 };
+                let message = error.message.clone();
                 let value =
                     self.call_builtin(builtin, Value::Undefined, &[Value::String(error.message)])?;
+                self.apply_pending_trace(&value, &message)?;
                 if name == "HostError" {
                     self.set_property(&value, "name", Value::String(name.into()))?;
                 }

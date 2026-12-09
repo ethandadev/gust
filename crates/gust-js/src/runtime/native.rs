@@ -249,6 +249,7 @@ natives! {
     ProxyRevocable("Proxy.revocable", 2),
     // Hook used by the JavaScript prelude; removed from the global scope afterwards.
     InternalDefineGlobal("__gustDefineGlobal", 2),
+    InternalCaptureStack("__gustCaptureStack", 2),
 }
 
 impl Native {

@@ -195,6 +195,16 @@ impl Evaluator<'_> {
                 )))
             }
             Native::ProxyRevocable => self.proxy_revocable(args),
+            Native::InternalCaptureStack => {
+                // Called from the prelude's `Error.captureStackTrace`: the wrapper's own
+                // frame is on top of the trace and is always omitted.
+                let skip = match arg(1) {
+                    Value::Undefined => SkipFrames::Count(1),
+                    callee => SkipFrames::Through(callee),
+                };
+                self.attach_stack(&arg(0), skip)?;
+                Ok(Value::Undefined)
+            }
             Native::InternalDefineGlobal => {
                 self.realm.global_binding(&arg(0).to_js_string(), arg(1));
                 Ok(Value::Undefined)

@@ -616,6 +616,17 @@
       return isObject(value) && Object.prototype.toString.call(value) === '[object Error]';
     },
   });
+  // Error.stack is captured natively when an Error is constructed; these are the V8 knobs.
+  const captureStack = __gustCaptureStack;
+  defineProperty(Error, 'stackTraceLimit', {
+    value: 10, writable: true, enumerable: true, configurable: true,
+  });
+  install(Error, {
+    captureStackTrace(object, constructorOpt) {
+      if (!isObject(object)) throw new TypeError('Invalid argument');
+      captureStack(object, constructorOpt);
+    },
+  });
   const hex = (code, width) => code.toString(16).padStart(width, '0');
   install(RegExp, {
     escape(string) {

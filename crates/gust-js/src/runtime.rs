@@ -51,6 +51,8 @@ pub(crate) mod coroutine;
 mod date;
 mod global;
 mod iterators;
+mod stack_trace;
+use stack_trace::SkipFrames;
 mod json;
 mod library;
 mod native;
@@ -393,16 +395,16 @@ impl Realm {
     /// Evaluates the JavaScript half of the standard library, then drops its hook.
     fn run_prelude(&mut self) {
         const PRELUDE: &str = include_str!("prelude.js");
-        if let Err(error) = self.eval(PRELUDE, &mut ()) {
+        if let Err(error) = self.eval_with_url(PRELUDE, PRELUDE_URL, &mut ()) {
             panic!("standard library prelude failed: {error:?}");
         }
         if let Some(global) = self.global_object {
             let object = &mut self.objects[global.index];
-            object.properties.remove("__gustDefineGlobal");
-            object
-                .property_order
-                .retain(|name| name != "__gustDefineGlobal");
-            object.non_enumerable.remove("__gustDefineGlobal");
+            for hook in ["__gustDefineGlobal", "__gustCaptureStack"] {
+                object.properties.remove(hook);
+                object.property_order.retain(|name| name != hook);
+                object.non_enumerable.remove(hook);
+            }
         }
     }
 
@@ -430,8 +432,14 @@ impl Realm {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(Error::limit("source size"));
         }
-        let statements = parser::parse(source, url)?;
+        let (statements, script) = parser::parse_with_source(source, url)?;
         let mut evaluator = Evaluator::new(self, host);
+        evaluator.trace.push(TraceFrame {
+            callee: Value::Undefined,
+            function: None,
+            source: script,
+            pos: 0,
+        });
         evaluator.strict = has_use_strict_directive(&statements);
         let frame = Frame {
             env: 0,
@@ -1060,6 +1068,18 @@ enum ArrayReceiver {
     Host(u64),
 }
 
+/// One active function (or the running script) as seen by `Error.stack`.
+struct TraceFrame {
+    callee: Value,
+    function: Option<Rc<Function>>,
+    source: Rc<parser::Source>,
+    /// Byte offset of the call or construction currently executing in this frame.
+    pos: u32,
+}
+
+/// The URL the standard library's JavaScript half is parsed under; its frames are hidden.
+const PRELUDE_URL: &str = "gust:prelude";
+
 struct Evaluator<'a> {
     realm: &'a mut Realm,
     host: &'a mut (dyn Host + 'a),
@@ -1073,6 +1093,10 @@ struct Evaluator<'a> {
     /// The suspendable task whose body this evaluator runs on a coroutine stack.
     task: Option<*mut task::Task>,
     async_generator: bool,
+    /// Active frames, outermost first, for `Error.stack`.
+    trace: Vec<TraceFrame>,
+    /// Message and trace lines of the engine error most recently raised, until it is caught.
+    pending_trace: Option<(String, Vec<String>)>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -1087,6 +1111,8 @@ impl<'a> Evaluator<'a> {
             strict: false,
             task: None,
             async_generator: false,
+            trace: Vec::new(),
+            pending_trace: None,
         }
     }
 
@@ -2080,6 +2106,7 @@ impl<'a> Evaluator<'a> {
             ExprKind::New(callee, arguments) => {
                 let function = self.expression(callee, frame)?;
                 let values = self.argument_values(arguments, frame)?;
+                self.mark_position(expr.pos);
                 self.construct(function, &values)
             }
             ExprKind::Call(callee, arguments) => {
@@ -2102,6 +2129,7 @@ impl<'a> Evaluator<'a> {
                     (self.expression(callee, frame)?, Value::Undefined)
                 };
                 let values = self.argument_values(arguments, frame)?;
+                self.mark_position(expr.pos);
                 self.invoke(function, receiver, &values)
             }
         }
@@ -2165,6 +2193,7 @@ impl<'a> Evaluator<'a> {
                     return Ok(None);
                 }
                 let values = self.argument_values(args, frame)?;
+                self.mark_position(expr.pos);
                 Ok(Some((
                     self.invoke(function, receiver, &values)?,
                     Value::Undefined,
@@ -3474,6 +3503,12 @@ impl<'a> Evaluator<'a> {
             return Err(Error::range("Maximum call stack size exceeded"));
         }
         self.calls += 1;
+        self.trace.push(TraceFrame {
+            callee: function.clone(),
+            source: closure.function.source.clone(),
+            function: Some(closure.function.clone()),
+            pos: 0,
+        });
         // Environments created by a call that leaves no closure, arguments object, or
         // continuation behind cannot be observed again and are released.
         let environments = self.realm.environments.len();
@@ -3486,6 +3521,10 @@ impl<'a> Evaluator<'a> {
             self.call_function(closure, receiver, args)
         };
         self.calls -= 1;
+        if let Err(error) = &result {
+            self.note_failure(error);
+        }
+        self.trace.pop();
         if self.realm.capture_epoch == epoch {
             self.realm.environments.truncate(environments);
         }
@@ -3984,6 +4023,7 @@ impl<'a> Evaluator<'a> {
                             .insert("message".into());
                     }
                 }
+                self.attach_stack(&object, SkipFrames::None)?;
                 Ok(object)
             }
             Builtin::ErrorToString => {

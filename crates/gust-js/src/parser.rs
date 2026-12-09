@@ -4,6 +4,52 @@ use std::rc::Rc;
 use super::lexer::{tokenize, Tag, Token};
 use super::{Error, Value, MAX_EXPRESSION_HEIGHT, MAX_NESTING};
 
+/// The text and URL of one parsed script, shared by every function defined in it so that
+/// stack traces can turn byte offsets into `line:column`.
+pub(super) struct Source {
+    pub url: Rc<str>,
+    pub text: Rc<str>,
+    line_starts: std::cell::OnceCell<Vec<u32>>,
+    ascii: std::cell::OnceCell<bool>,
+}
+
+impl Source {
+    pub(super) fn new(url: &str, text: &str) -> Rc<Self> {
+        Rc::new(Self {
+            url: Rc::from(url),
+            text: Rc::from(text),
+            line_starts: std::cell::OnceCell::new(),
+            ascii: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// One-based line and UTF-16 column of a byte offset.
+    pub(super) fn line_column(&self, offset: usize) -> (usize, usize) {
+        let text: &str = &self.text;
+        let starts = self.line_starts.get_or_init(|| {
+            let mut starts = vec![0u32];
+            for (index, byte) in text.bytes().enumerate() {
+                if byte == b'\n' {
+                    starts.push(index as u32 + 1);
+                }
+            }
+            starts
+        });
+        let mut end = offset.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line = starts.partition_point(|start| *start as usize <= end) - 1;
+        let start = starts[line] as usize;
+        let column = if *self.ascii.get_or_init(|| text.is_ascii()) {
+            end - start
+        } else {
+            text[start..end].encode_utf16().count()
+        };
+        (line + 1, column + 1)
+    }
+}
+
 pub(super) enum Stmt {
     Empty,
     Expr(Expr),
@@ -151,6 +197,7 @@ pub(super) struct Function {
     pub generator: bool,
     /// The body (or a nested arrow) uses `super` or `new.target`.
     pub uses_super: bool,
+    pub source: Rc<Source>,
 }
 
 impl Function {
@@ -173,6 +220,8 @@ pub(super) enum FunctionKind {
 
 pub(super) struct Expr {
     pub kind: ExprKind,
+    /// Byte offset of the call or construction, for stack traces; zero elsewhere.
+    pub pos: u32,
     height: usize,
     grouped: bool,
     strict_directive: bool,
@@ -186,6 +235,7 @@ impl Expr {
     fn leaf(kind: ExprKind) -> Self {
         Self {
             kind,
+            pos: 0,
             height: 1,
             grouped: false,
             strict_directive: false,
@@ -198,6 +248,7 @@ impl Expr {
         }
         Ok(Self {
             kind,
+            pos: 0,
             height: child_height + 1,
             grouped: false,
             strict_directive: false,
@@ -329,11 +380,16 @@ pub(super) enum Binary {
 }
 
 pub(super) fn parse(source: &str, url: &str) -> Result<Vec<Stmt>, Error> {
+    parse_with_source(source, url).map(|(body, _)| body)
+}
+
+/// Parses a classic script and also returns its shared [`Source`].
+pub(super) fn parse_with_source(source: &str, url: &str) -> Result<(Vec<Stmt>, Rc<Source>), Error> {
     let mut parser = Parser::new(source, url)?;
     parser.strict = parser.directive_prologue_is_strict(0);
     let body = parser.statements(Tag::End)?;
     parser.check_scope(&[&body], true, None)?;
-    Ok(body)
+    Ok((body, parser.info.clone()))
 }
 
 pub(super) struct Module {
@@ -365,6 +421,7 @@ struct Parser<'a> {
     closing_parens: Vec<usize>,
     source: &'a str,
     source_url: Rc<str>,
+    info: Rc<Source>,
     cursor: usize,
     depth: usize,
     function_depth: usize,
@@ -420,6 +477,7 @@ impl<'a> Parser<'a> {
             closing_parens,
             source,
             source_url: Rc::from(url),
+            info: Source::new(url, source),
             cursor: 0,
             depth: 0,
             function_depth: 0,
@@ -1407,6 +1465,7 @@ impl<'a> Parser<'a> {
             asynchronous,
             generator,
             uses_super: used_super,
+            source: self.info.clone(),
         }))
     }
 
@@ -1719,6 +1778,7 @@ impl<'a> Parser<'a> {
             return Expr::enclosing(ExprKind::Await(Box::new(value)), height);
         }
         if !self.at_new_target() && self.eat(Tag::New) {
+            let new_pos = self.tokens[self.cursor - 1].start as u32;
             let token = self.current();
             if self.peek_offset(1) == Tag::LeftParen
                 && &self.source[token.start..token.end] == "import"
@@ -1727,10 +1787,12 @@ impl<'a> Parser<'a> {
             }
             let value = self.nested(Self::postfix)?;
             if Self::contains_call(&value) {
-                return Self::mark_new(value);
+                return Self::mark_new(value, new_pos);
             }
             let height = value.height;
-            return Expr::enclosing(ExprKind::New(Box::new(value), Vec::new()), height);
+            let mut created = Expr::enclosing(ExprKind::New(Box::new(value), Vec::new()), height)?;
+            created.pos = new_pos;
+            return Ok(created);
         }
         let op = match self.peek() {
             Tag::Bang => Unary::Not,
@@ -1845,13 +1907,16 @@ impl<'a> Parser<'a> {
                     self.nested(|parser| parser.tagged_template(value))?
                 }
                 Tag::LeftParen => {
+                    let pos = self.tokens[self.cursor.saturating_sub(1)].start as u32;
                     self.advance();
                     let args = self.call_arguments()?;
                     let height = args
                         .iter()
                         .map(|arg| arg.height)
                         .fold(value.height, usize::max);
-                    Expr::enclosing(ExprKind::Call(Box::new(value), args), height)?
+                    let mut call = Expr::enclosing(ExprKind::Call(Box::new(value), args), height)?;
+                    call.pos = pos;
+                    call
                 }
                 Tag::Dot | Tag::LeftBracket => {
                     let key = if self.eat(Tag::Dot) {
@@ -1903,20 +1968,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn mark_new(mut value: Expr) -> Result<Expr, Error> {
+    fn mark_new(mut value: Expr, new_pos: u32) -> Result<Expr, Error> {
         match value.kind {
             ExprKind::Call(callee, args) => {
                 // `new a.b(x).c(y)`: only the first argument list belongs to `new`.
                 if Self::contains_call(&callee) {
-                    let callee = Self::mark_new(*callee)?;
+                    let callee = Self::mark_new(*callee, new_pos)?;
                     value.kind = ExprKind::Call(Box::new(callee), args);
                 } else {
                     value.kind = ExprKind::New(callee, args);
+                    value.pos = new_pos;
                 }
                 Ok(value)
             }
             ExprKind::Member(base, key) => {
-                let base = Self::mark_new(*base)?;
+                let base = Self::mark_new(*base, new_pos)?;
                 value.kind = ExprKind::Member(Box::new(base), key);
                 Ok(value)
             }
@@ -2426,6 +2492,7 @@ impl<'a> Parser<'a> {
             asynchronous: false,
             generator: false,
             uses_super,
+            source: self.info.clone(),
         })))
     }
 
@@ -2500,6 +2567,7 @@ impl<'a> Parser<'a> {
                             asynchronous: false,
                             generator: false,
                             uses_super,
+                            source: self.info.clone(),
                         })),
                     });
                     continue;
@@ -2590,6 +2658,7 @@ impl<'a> Parser<'a> {
                     asynchronous: false,
                     generator: false,
                     uses_super: true,
+                    source: self.info.clone(),
                 }
             } else {
                 Function {
@@ -2602,6 +2671,7 @@ impl<'a> Parser<'a> {
                     asynchronous: false,
                     generator: false,
                     uses_super: false,
+                    source: self.info.clone(),
                 }
             }),
         };
