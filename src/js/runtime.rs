@@ -74,6 +74,8 @@ pub struct Realm {
     number_prototype: Option<ObjectId>,
     boolean_prototype: Option<ObjectId>,
     symbol_prototype: Option<ObjectId>,
+    /// Symbols that have been used as property keys, by id.
+    symbol_keys: HashMap<u64, Value>,
     intrinsics: HashMap<&'static str, ObjectId>,
     global_object: Option<ObjectId>,
     tasks: Vec<Option<Box<task::Task>>>,
@@ -376,6 +378,7 @@ impl Realm {
             number_prototype: None,
             boolean_prototype: None,
             symbol_prototype: None,
+            symbol_keys: HashMap::new(),
             intrinsics: HashMap::new(),
             global_object: None,
             tasks: Vec::new(),
@@ -604,8 +607,6 @@ struct Object {
     kind: ObjectKind,
     properties: HashMap<String, Value>,
     property_order: Vec<String>,
-    symbols: HashMap<u64, (Value, Value)>,
-    symbol_order: Vec<u64>,
     non_enumerable: HashSet<String>,
     non_configurable: HashSet<String>,
     non_writable: HashSet<String>,
@@ -621,8 +622,6 @@ impl Object {
             kind,
             properties: HashMap::new(),
             property_order: Vec::new(),
-            symbols: HashMap::new(),
-            symbol_order: Vec::new(),
             non_enumerable: HashSet::new(),
             non_configurable: HashSet::new(),
             non_writable: HashSet::new(),
@@ -2479,7 +2478,7 @@ impl<'a> Evaluator<'a> {
         };
         match base {
             Value::Object(object) => {
-                let mut index = self.realm.check_object(*object)?;
+                let index = self.realm.check_object(*object)?;
                 if *id == 3
                     && matches!(
                         self.realm.objects[index].kind,
@@ -2491,76 +2490,37 @@ impl<'a> Evaluator<'a> {
                 if *id == 3 && matches!(self.realm.objects[index].kind, ObjectKind::Set { .. }) {
                     return Ok(self.realm.builtin(Builtin::SetValues));
                 }
-                loop {
-                    let object = &self.realm.objects[index];
-                    if let Some((_, value)) = object.symbols.get(id) {
-                        return Ok(value.clone());
-                    }
-                    match object.prototype {
-                        Some(proto) => index = self.realm.check_object(proto)?,
-                        None => return Ok(Value::Undefined),
-                    }
-                }
+                let name = self.realm.property_name(key);
+                self.get_property(base, &name)
             }
             Value::Null | Value::Undefined => Err(Error::type_error(
                 "cannot read property of null or undefined",
             )),
             Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Symbol(..) => {
-                let prototype = match base {
-                    Value::String(_) => self.realm.string_prototype,
-                    Value::Number(_) => self.realm.number_prototype,
-                    Value::Bool(_) => self.realm.boolean_prototype,
-                    _ => self.realm.symbol_prototype,
-                };
-                let mut current = prototype;
-                while let Some(prototype) = current {
-                    let object = &self.realm.objects[self.realm.check_object(prototype)?];
-                    if let Some((_, value)) = object.symbols.get(id) {
-                        return Ok(value.clone());
-                    }
-                    current = object.prototype;
-                }
-                Ok(Value::Undefined)
+                let name = self.realm.property_name(key);
+                self.get_property(base, &name)
             }
             _ => Ok(Value::Undefined),
         }
     }
     fn set_key(&mut self, base: &Value, key: &Value, value: Value) -> Result<(), Error> {
-        let Value::Symbol(symbol, _) = key else {
+        let Value::Symbol(..) = key else {
             return self.set_property(base, &key.to_js_string(), value);
         };
-        let Value::Object(id) = base else {
+        let Value::Object(_) = base else {
             return Err(Error::type_error("cannot assign symbol property"));
         };
-        let index = self.realm.check_object(*id)?;
-        if self.realm.objects[index].module_exports.is_some() {
-            return Err(Error::type_error("cannot assign to a module namespace"));
-        }
-        if self.realm.objects[index].symbols.len() + self.realm.objects[index].properties.len()
-            >= MAX_PROPERTIES
-            && !self.realm.objects[index].symbols.contains_key(symbol)
-        {
-            return Err(Error::limit("object properties"));
-        }
-        self.realm.account_for("", &value)?;
-        let object = &mut self.realm.objects[index];
-        if !object.symbols.contains_key(symbol) {
-            object.symbol_order.push(*symbol);
-        }
-        object.symbols.insert(*symbol, (key.clone(), value));
-        Ok(())
+        let name = self.realm.property_name(key);
+        self.set_property(base, &name, value)
     }
     fn delete_key(&mut self, base: &Value, key: &Value) -> Result<bool, Error> {
-        let Value::Symbol(symbol, _) = key else {
+        let Value::Symbol(..) = key else {
             return self.delete_property(base, &key.to_js_string());
         };
         match base {
-            Value::Object(id) => {
-                let index = self.realm.check_object(*id)?;
-                let object = &mut self.realm.objects[index];
-                object.symbols.remove(symbol);
-                object.symbol_order.retain(|id| id != symbol);
-                Ok(true)
+            Value::Object(_) => {
+                let name = self.realm.property_name(key);
+                self.delete_property(base, &name)
             }
             Value::Null | Value::Undefined => Err(Error::type_error(
                 "cannot delete property of null or undefined",
@@ -2569,23 +2529,28 @@ impl<'a> Evaluator<'a> {
         }
     }
     fn has_key(&mut self, base: &Value, key: &Value) -> Result<bool, Error> {
-        let Value::Symbol(symbol, _) = key else {
+        let Value::Symbol(..) = key else {
             return self.has_property(base, &key.to_js_string());
         };
-        let Value::Object(id) = base else {
+        let Value::Object(_) = base else {
             return Err(Error::type_error("right operand of in must be an object"));
         };
-        let mut index = self.realm.check_object(*id)?;
-        loop {
-            let object = &self.realm.objects[index];
-            if object.symbols.contains_key(symbol) {
-                return Ok(true);
-            }
-            match object.prototype {
-                Some(proto) => index = self.realm.check_object(proto)?,
-                None => return Ok(false),
-            }
-        }
+        let name = self.realm.property_name(key);
+        self.has_property(base, &name)
+    }
+    /// Symbol keys of an object's own properties, in definition order.
+    fn own_symbol_keys(&self, value: &Value, enumerable_only: bool) -> Result<Vec<Value>, Error> {
+        let Value::Object(id) = value else {
+            return Ok(Vec::new());
+        };
+        let object = &self.realm.objects[self.realm.check_object(*id)?];
+        Ok(object
+            .property_order
+            .iter()
+            .filter(|key| !enumerable_only || !object.non_enumerable.contains(*key))
+            .filter_map(|key| symbol_from_name(key))
+            .filter_map(|symbol| self.realm.symbol_keys.get(&symbol).cloned())
+            .collect())
     }
     fn global_object_binding(&self, object: u64, key: &str) -> Option<&Binding> {
         if !self.host.is_global_object(object) {
@@ -4389,6 +4354,7 @@ impl<'a> Evaluator<'a> {
             }
             Builtin::ObjectHasOwnProperty => {
                 let key = args.first().unwrap_or(&Value::Undefined);
+                let key_name = self.realm.property_name(key);
                 let found = match &receiver {
                     Value::Null | Value::Undefined => {
                         return Err(Error::type_error(
@@ -4397,10 +4363,8 @@ impl<'a> Evaluator<'a> {
                     }
                     Value::Object(id) => {
                         let object = &self.realm.objects[self.realm.check_object(*id)?];
-                        if let Value::Symbol(id, _) = key {
-                            object.symbols.contains_key(id)
-                        } else {
-                            let key = key.to_js_string();
+                        {
+                            let key = key_name.clone();
                             object.properties.contains_key(&key)
                                 || matches!(object.kind, ObjectKind::Array { .. })
                                     && key == "length"
@@ -4539,6 +4503,7 @@ impl<'a> Evaluator<'a> {
             Builtin::ObjectGetOwnPropertyDescriptor => {
                 let target = args.first().unwrap_or(&Value::Undefined);
                 let key = args.get(1).unwrap_or(&Value::Undefined);
+                let key_name = self.realm.property_name(key);
                 let descriptor = match target {
                     Value::Null | Value::Undefined => {
                         return Err(Error::type_error(
@@ -4547,13 +4512,8 @@ impl<'a> Evaluator<'a> {
                     }
                     Value::Object(id) => {
                         let object = &self.realm.objects[self.realm.check_object(*id)?];
-                        if let Value::Symbol(symbol, _) = key {
-                            object
-                                .symbols
-                                .get(symbol)
-                                .map(|(_, value)| (Some(value.clone()), None, true, true, true))
-                        } else {
-                            let name = key.to_js_string();
+                        {
+                            let name = key_name.clone();
                             if let Some(binding) = object
                                 .module_exports
                                 .as_ref()
@@ -4658,12 +4618,7 @@ impl<'a> Evaluator<'a> {
                     ));
                 };
                 let key = args.get(1).unwrap_or(&Value::Undefined);
-                if matches!(key, Value::Symbol(..)) {
-                    return Err(Error::type_error(
-                        "symbol property descriptors are not supported",
-                    ));
-                }
-                let key = key.to_js_string();
+                let key = self.realm.property_name(key);
                 let descriptor = args.get(2).unwrap_or(&Value::Undefined);
                 if !matches!(descriptor, Value::Object(_)) {
                     return Err(Error::type_error("property descriptor must be an object"));
@@ -4885,16 +4840,7 @@ impl<'a> Evaluator<'a> {
                         "cannot convert null or undefined to object",
                     ));
                 }
-                let symbols = if let Value::Object(id) = arg {
-                    let object = &self.realm.objects[self.realm.check_object(*id)?];
-                    object
-                        .symbol_order
-                        .iter()
-                        .filter_map(|key| object.symbols.get(key).map(|(symbol, _)| symbol.clone()))
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
+                let symbols = self.own_symbol_keys(arg, false)?;
                 let result = self.realm.new_object(ObjectKind::Array { length: 0 })?;
                 for (index, symbol) in symbols.into_iter().enumerate() {
                     self.set_property(&result, &index.to_string(), symbol)?;
@@ -4974,16 +4920,9 @@ impl<'a> Evaluator<'a> {
                         let value = self.get_property(source, &key)?;
                         self.set_property(&target, &key, value)?;
                     }
-                    if let Value::Object(id) = source {
-                        let object = &self.realm.objects[self.realm.check_object(*id)?];
-                        let symbols = object
-                            .symbol_order
-                            .iter()
-                            .filter_map(|id| object.symbols.get(id).cloned())
-                            .collect::<Vec<_>>();
-                        for (key, value) in symbols {
-                            self.set_key(&target, &key, value)?;
-                        }
+                    for key in self.own_symbol_keys(source, true)? {
+                        let value = self.get_key(source, &key)?;
+                        self.set_key(&target, &key, value)?;
                     }
                 }
                 Ok(target)
@@ -5253,6 +5192,25 @@ impl<'a> Evaluator<'a> {
             }
         }
         Ok(result)
+    }
+}
+
+const SYMBOL_PREFIX: &str = "\0@";
+
+fn symbol_from_name(name: &str) -> Option<u64> {
+    name.strip_prefix(SYMBOL_PREFIX)?.parse().ok()
+}
+
+impl Realm {
+    /// The internal property name that stands for a symbol key.
+    fn property_name(&mut self, key: &Value) -> String {
+        match key {
+            Value::Symbol(id, _) => {
+                self.symbol_keys.entry(*id).or_insert_with(|| key.clone());
+                format!("{SYMBOL_PREFIX}{id}")
+            }
+            other => other.to_js_string(),
+        }
     }
 }
 

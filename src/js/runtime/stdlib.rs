@@ -239,15 +239,7 @@ impl Evaluator<'_> {
                     .filter(|key| !key.starts_with('\0'))
                     .map(Value::String)
                     .collect::<Vec<_>>();
-                if let Value::Object(id) = arg(0) {
-                    let object = &self.realm.objects[self.realm.check_object(id)?];
-                    keys.extend(
-                        object
-                            .symbol_order
-                            .iter()
-                            .filter_map(|id| object.symbols.get(id).map(|(symbol, _)| symbol.clone())),
-                    );
-                }
+                keys.extend(self.own_symbol_keys(&arg(0), false)?);
                 self.new_array(keys)
             }
             Native::ReflectPreventExtensions => {

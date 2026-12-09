@@ -1644,3 +1644,37 @@ out.join('|')
         )
     );
 }
+
+#[test]
+fn symbol_keys_support_accessors_attributes_and_descriptors() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var s = Symbol('k'), t = Symbol();
+var o = { get [s]() { return 'g' + this.x; }, set [s](v) { this.x = v; }, x: 1, [t]: 5 };
+out.push(o[s], (o[s] = 7, o.x), o[t], Object.keys(o).join(), Object.getOwnPropertySymbols(o).length);
+var d = Object.getOwnPropertyDescriptor(o, s);
+out.push(typeof d.get, typeof d.set, d.enumerable, d.configurable);
+Object.defineProperty(o, t, { value: 9, writable: false, enumerable: false, configurable: false });
+var e = Object.getOwnPropertyDescriptor(o, t);
+out.push(e.value, e.writable, e.enumerable, e.configurable);
+'use strict';
+out.push(delete o[t], o[t], Reflect.ownKeys(o).length, t in o, o.hasOwnProperty(t), Object.prototype.propertyIsEnumerable.call(o, t));
+class C { static get [Symbol.species]() { return 4; } get [s]() { return 'cg'; } static [t]() { return 'sm'; } *[Symbol.iterator]() { yield 1; yield 2; } }
+out.push(C[Symbol.species], new C()[s], C[t](), [...new C()].join(), C.prototype[Symbol.iterator].name);
+var spread = { ...{ [s]: 1 }, ...{ [t]: 2 } };
+out.push(spread[s], spread[t], Object.assign({}, { [s]: 3 })[s]);
+out.push(Object.getOwnPropertyNames(o).join(), JSON.stringify(o), Object.prototype.toString.call({ [Symbol.toStringTag]: 'Z' }));
+var fz = Object.freeze({ [s]: 1 }); fz[s] = 2; out.push(fz[s], Object.isFrozen(fz));
+async function* ag() { yield 1; }
+out.push(typeof ag()[Symbol.asyncIterator], [][Symbol.iterator] === [].values, 'ab'[Symbol.iterator]().next().value);
+out.push(Symbol.prototype[Symbol.toStringTag], Object.getOwnPropertyDescriptor(Map.prototype, Symbol.toStringTag) === undefined);
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"g1|7|5|x|2|function|function|true|true|9|false|false|false|false|9|3|true|true|false|4|cg|sm|1,2|[Symbol.iterator]|1|2|3|x|{"x":7}|[object Z]|1|true|function|true|a|Symbol|false"#.into()
+        )
+    );
+}

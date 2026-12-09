@@ -31,13 +31,10 @@ impl Evaluator<'_> {
         value: Value,
         enumerable: bool,
     ) -> Result<(), Error> {
-        if matches!(key, Value::Symbol(..)) {
-            return self.set_key(target, key, value);
-        }
         let Value::Object(id) = target else {
             return Err(Error::type_error("cannot define a property on a primitive"));
         };
-        let key = key.to_js_string();
+        let key = self.realm.property_name(key);
         let index = self.realm.check_object(*id)?;
         let object = &self.realm.objects[index];
         if !object.properties.contains_key(&key) && object.properties.len() >= MAX_PROPERTIES {
@@ -72,13 +69,10 @@ impl Evaluator<'_> {
         setter: Option<Value>,
         enumerable: bool,
     ) -> Result<(), Error> {
-        if matches!(key, Value::Symbol(..)) {
-            return Err(Error::type_error("symbol accessors are not supported"));
-        }
         let Value::Object(id) = target else {
             return Err(Error::type_error("cannot define a property on a primitive"));
         };
-        let key = key.to_js_string();
+        let key = self.realm.property_name(key);
         let index = self.realm.check_object(*id)?;
         let object = &self.realm.objects[index];
         if !object.properties.contains_key(&key) && object.properties.len() >= MAX_PROPERTIES {
@@ -147,17 +141,10 @@ impl Evaluator<'_> {
             let value = self.get_property(source, &key)?;
             self.define_data(target, &Value::String(key), value, true)?;
         }
-        if let Value::Object(id) = source {
-            let object = &self.realm.objects[self.realm.check_object(*id)?];
-            let symbols = object
-                .symbol_order
-                .iter()
-                .filter_map(|id| object.symbols.get(id).cloned())
-                .collect::<Vec<_>>();
-            for (key, value) in symbols {
-                if !excluded.contains(&key) {
-                    self.set_key(target, &key, value)?;
-                }
+        for key in self.own_symbol_keys(source, true)? {
+            if !excluded.contains(&key) {
+                let value = self.get_key(source, &key)?;
+                self.define_data(target, &key, value, true)?;
             }
         }
         Ok(())

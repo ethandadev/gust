@@ -266,6 +266,21 @@ pub(super) enum Hint {
 
 impl Realm {
     /// Creates the native function objects and wires them into prototypes and globals.
+    /// Defines a non-enumerable data property keyed by a well-known symbol.
+    fn symbol_data(&mut self, target: ObjectId, id: u64, description: &str, value: Value, writable: bool) {
+        let key = Value::Symbol(id, Some(description.into()));
+        let name = self.property_name(&key);
+        let object = &mut self.objects[target.index];
+        if !object.properties.contains_key(&name) {
+            object.property_order.push(name.clone());
+        }
+        object.properties.insert(name.clone(), value);
+        object.non_enumerable.insert(name.clone());
+        if !writable {
+            object.non_writable.insert(name);
+        }
+    }
+
     pub(super) fn install_natives(&mut self) {
         let realm = self.id;
         let object_prototype = ObjectId {
@@ -346,15 +361,7 @@ impl Realm {
         ] {
             let prototype = self.push_plain_object(Some(iterator_prototype));
             roots.insert(name, prototype);
-            let object = &mut self.objects[prototype.index];
-            object.symbol_order.push(11);
-            object.symbols.insert(
-                11,
-                (
-                    Value::Symbol(11, Some("Symbol.toStringTag".into())),
-                    Value::String(tag.into()),
-                ),
-            );
+            self.symbol_data(prototype, 11, "Symbol.toStringTag", Value::String(tag.into()), false);
         }
         let async_iterator_prototype = self.push_plain_object(Some(object_prototype));
         roots.insert("%AsyncIteratorPrototype%", async_iterator_prototype);
@@ -374,15 +381,7 @@ impl Realm {
                 (prototype, tag),
                 (function_prototype_object, if tag == "Generator" { "GeneratorFunction" } else { "AsyncGeneratorFunction" }),
             ] {
-                let object = &mut self.objects[object.index];
-                object.symbol_order.push(11);
-                object.symbols.insert(
-                    11,
-                    (
-                        Value::Symbol(11, Some("Symbol.toStringTag".into())),
-                        Value::String(text.into()),
-                    ),
-                );
+                self.symbol_data(object, 11, "Symbol.toStringTag", Value::String(text.into()), false);
             }
             for (owner, key, target) in [
                 (function_prototype_object, "prototype", prototype),
@@ -497,10 +496,7 @@ impl Realm {
                 function
                     .properties
                     .insert("name".into(), Value::String(format!("[{symbol_name}]")));
-                let key = Value::Symbol(symbol, Some(symbol_name.into()));
-                let target = &mut self.objects[target.index];
-                target.symbol_order.push(symbol);
-                target.symbols.insert(symbol, (key, Value::Object(object)));
+                self.symbol_data(target, symbol, symbol_name, Value::Object(object), true);
                 continue;
             }
             let target = &mut self.objects[target.index];
@@ -564,10 +560,7 @@ impl Realm {
             values,
             self.objects[roots["Array"].index].properties.get("prototype").cloned(),
         ) {
-            let key = Value::Symbol(3, Some("Symbol.iterator".into()));
-            let target = &mut self.objects[prototype.index];
-            target.symbol_order.push(3);
-            target.symbols.insert(3, (key, values));
+            self.symbol_data(prototype, 3, "Symbol.iterator", values, true);
         }
         let mut intrinsics: HashMap<&'static str, ObjectId> = HashMap::new();
         for (name, key) in [
@@ -598,6 +591,26 @@ impl Realm {
             intrinsics.insert(name, roots[name]);
         }
         self.intrinsics = intrinsics;
+        for (root, on_prototype, tag) in [
+            ("Map", true, "Map"),
+            ("Set", true, "Set"),
+            ("WeakMap", true, "WeakMap"),
+            ("WeakSet", true, "WeakSet"),
+            ("Symbol", true, "Symbol"),
+            ("Reflect", false, "Reflect"),
+            ("Math", false, "Math"),
+            ("JSON", false, "JSON"),
+        ] {
+            let owner = if on_prototype {
+                match self.objects[roots[root].index].properties.get("prototype") {
+                    Some(Value::Object(id)) => *id,
+                    _ => continue,
+                }
+            } else {
+                roots[root]
+            };
+            self.symbol_data(owner, 11, "Symbol.toStringTag", Value::String(tag.into()), false);
+        }
         if let Some(&prototype) = self.intrinsics.get("Date.prototype") {
             let object = &mut self.objects[prototype.index];
             if let Some(function) = object.properties.get("toUTCString").cloned() {

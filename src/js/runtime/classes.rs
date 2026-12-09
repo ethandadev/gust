@@ -376,10 +376,7 @@ impl Evaluator<'_> {
             return Ok(Value::Undefined);
         };
         let mut current = self.realm.objects[self.realm.check_object(home)?].prototype;
-        let name = match &key {
-            Value::Symbol(..) => None,
-            other => Some(other.to_js_string()),
-        };
+        let name = Some(self.realm.property_name(&key));
         while let Some(id) = current {
             let object = &self.realm.objects[self.realm.check_object(id)?];
             match &name {
@@ -396,13 +393,7 @@ impl Evaluator<'_> {
                         return Ok(value.clone());
                     }
                 }
-                None => {
-                    if let Value::Symbol(symbol, _) = &key {
-                        if let Some((_, value)) = object.symbols.get(symbol) {
-                            return Ok(value.clone());
-                        }
-                    }
-                }
+                None => {}
             }
             current = object.prototype;
         }
