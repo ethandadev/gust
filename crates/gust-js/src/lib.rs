@@ -40,6 +40,7 @@
 //! Script errors carry a V8-style `stack` (`Error.captureStackTrace`, `Error.stackTraceLimit`);
 //! pass a URL to [`Realm::eval_with_url`] to see it in the frames.
 
+mod bigint;
 mod lexer;
 mod parser;
 mod radix;
@@ -51,6 +52,7 @@ use std::cell::RefCell;
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
 
+pub use self::bigint::BigInt;
 pub use self::runtime::{DynamicImportRequest, Realm, TrustedType};
 
 /// Lists the static dependencies of an ECMAScript module in source order.
