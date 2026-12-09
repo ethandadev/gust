@@ -24,6 +24,8 @@ extern "C" {
         body: *const u8,
         body_len: usize,
         status: u16,
+        csp: *const u8,
+        csp_len: usize,
         restricts_scripts: bool,
         restricts_styles: bool,
         restricts_forms: bool,
@@ -252,6 +254,8 @@ fn load_page(
                 page.body.as_ptr(),
                 page.body.len(),
                 page.status,
+                page.csp.as_ptr(),
+                page.csp.len(),
                 page.restricts_scripts,
                 page.restricts_styles,
                 page.restricts_forms,
@@ -271,13 +275,31 @@ extern "C" fn gust_rust_open_document(
     body: *const u8,
     len: usize,
     scripts_allowed: bool,
+    url: *const u8,
+    url_len: usize,
+    csp: *const u8,
+    csp_len: usize,
     context: *mut c_void,
 ) -> *mut c_void {
     let result = catch_unwind(|| {
         // NSData owns the buffer for the duration of this call, and the parser
         // retains its own DOM.
         let body = byte_slice(body, len).ok_or("document body pointer is null")?;
-        render::RenderDocument::prepare(body, scripts_allowed)
+        // An empty URL and policy describe a document that did not come from the network.
+        let text = |bytes: *const u8, len: usize| {
+            if len == 0 {
+                return Ok(String::new());
+            }
+            byte_slice(bytes, len)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(str::to_owned)
+                .ok_or("document security context is not valid UTF-8")
+        };
+        let context = render::SecurityContext {
+            url: text(url, url_len)?,
+            csp: text(csp, csp_len)?,
+        };
+        render::RenderDocument::prepare_in(body, scripts_allowed, &context)
     });
     match result {
         Ok(Ok(document)) => Box::into_raw(Box::new(document)).cast(),

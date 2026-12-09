@@ -26,6 +26,7 @@ extern void gust_set_test_fixture_root(const uint8_t *der, size_t length);
 #endif
 
 static NSString *const rendererService = @"dev.gust.browser.renderer";
+static const NSUInteger maxCSPBytes = 64u * 1024u;
 static const NSUInteger maxHTMLBytes = 8u * 1024u * 1024u;
 static const NSUInteger maxPixelCount = 16u * 1024u * 1024u;
 static const NSUInteger maxExternalResources = 20;
@@ -48,6 +49,7 @@ extern void gust_rust_warm_up(void);
 extern void gust_rust_post_form(const char *url, const char *documentURL, const char *body,
                                void *context);
 extern void *gust_rust_open_document(const uint8_t *body, size_t len, bool scriptsAllowed,
+                                    const uint8_t *url, size_t urlLen, const uint8_t *csp, size_t cspLen,
                                     void *context);
 extern void gust_rust_close_document(void *document);
 extern bool gust_rust_click_document(void *document, size_t node, bool trusted);
@@ -77,11 +79,16 @@ extern void gust_rust_paint_document(void *document, uint32_t width, uint32_t he
 extern void gust_drop_pixels(uint8_t *pixels, size_t len);
 
 @protocol GustRenderer
+// documentURL and csp describe the document's origin and its enforced Content-Security-Policy
+// header. The renderer applies the policy script by script; it never sees the network.
 - (void)prepareHTML:(NSData *)body documentID:(uint64_t)documentID
+        documentURL:(NSString *)documentURL csp:(NSString *)csp
     scriptsAllowed:(BOOL)scriptsAllowed stylesAllowed:(BOOL)stylesAllowed
               reply:(void (^)(NSArray *, NSString *))reply;
 - (void)renderHTML:(NSData *)body
         documentID:(uint64_t)documentID
+       documentURL:(NSString *)documentURL
+               csp:(NSString *)csp
     scriptsAllowed:(BOOL)scriptsAllowed
      stylesAllowed:(BOOL)stylesAllowed
     resources:(NSArray *)resources
@@ -123,6 +130,7 @@ static NSString *stringFromBytes(const uint8_t *bytes, size_t len) {
 @property(strong) NSData *body;
 @property(copy) NSString *error;
 @property uint16_t status;
+@property(copy) NSString *csp;
 @property BOOL restrictsScripts;
 @property BOOL restrictsStyles;
 @property BOOL restrictsForms;
@@ -212,7 +220,8 @@ void gust_add_form_field(void *context, const uint8_t *name, size_t nameLen,
 
 void gust_set_page(void *context, const uint8_t *url, size_t urlLen,
                    const uint8_t *contentType, size_t typeLen, const uint8_t *body,
-                   size_t bodyLen, uint16_t status, bool restrictsScripts, bool restrictsStyles,
+                   size_t bodyLen, uint16_t status, const uint8_t *csp, size_t cspLen,
+                   bool restrictsScripts, bool restrictsStyles,
                    bool restrictsForms, bool restrictsSockets, bool restrictsMedia,
                    uint64_t headersNS, uint64_t fetchNS) {
     GustPage *page = (__bridge GustPage *)context;
@@ -220,7 +229,9 @@ void gust_set_page(void *context, const uint8_t *url, size_t urlLen,
     page.contentType = stringFromBytes(contentType, typeLen);
     page.body = [NSData dataWithBytes:body length:bodyLen];
     page.status = status;
-    page.restrictsScripts = restrictsScripts;
+    page.csp = stringFromBytes(csp, cspLen) ?: @"";
+    // A policy the renderer cannot take whole is not enforced halfway: scripts stay off.
+    page.restrictsScripts = restrictsScripts || cspLen > maxCSPBytes;
     page.restrictsStyles = restrictsStyles;
     page.restrictsForms = restrictsForms;
     page.restrictsSockets = restrictsSockets;
@@ -375,10 +386,10 @@ void gust_set_resource_url(void *context, const uint8_t *url, size_t len) {
 static NSXPCInterface *makeRendererInterface(void) {
     NSXPCInterface *interface = [NSXPCInterface interfaceWithProtocol:@protocol(GustRenderer)];
     NSSet *classes = [NSSet setWithArray:@[NSArray.class, NSNumber.class, NSString.class]];
-    SEL prepareSelector = @selector(prepareHTML:documentID:scriptsAllowed:stylesAllowed:reply:);
+    SEL prepareSelector = @selector(prepareHTML:documentID:documentURL:csp:scriptsAllowed:stylesAllowed:reply:);
     [interface setClasses:classes forSelector:prepareSelector argumentIndex:0 ofReply:YES];
-    SEL renderSelector = @selector(renderHTML:documentID:scriptsAllowed:stylesAllowed:resources:width:height:scale:scrollY:reply:);
-    [interface setClasses:classes forSelector:renderSelector argumentIndex:4 ofReply:NO];
+    SEL renderSelector = @selector(renderHTML:documentID:documentURL:csp:scriptsAllowed:stylesAllowed:resources:width:height:scale:scrollY:reply:);
+    [interface setClasses:classes forSelector:renderSelector argumentIndex:6 ofReply:NO];
     [interface setClasses:classes forSelector:renderSelector argumentIndex:1 ofReply:YES];
     [interface setClasses:classes forSelector:renderSelector argumentIndex:2 ofReply:YES];
     [interface setClasses:classes forSelector:@selector(clickDocument:node:trusted:reply:)
@@ -409,6 +420,7 @@ static NSXPCInterface *makeRendererInterface(void) {
 
 // Called while holding the service lock, so a resize cannot replace an open document.
 - (BOOL)openHTML:(NSData *)body documentID:(uint64_t)documentID
+     documentURL:(NSString *)documentURL csp:(NSString *)csp
    scriptsAllowed:(BOOL)scriptsAllowed result:(GustPixels *)result {
     if (_document && _documentID == documentID) {
         return YES;
@@ -417,8 +429,16 @@ static NSXPCInterface *makeRendererInterface(void) {
         result.error = @"Stale or oversized document";
         return NO;
     }
+    NSData *urlBytes = [documentURL ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *cspBytes = [csp ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    if (!urlBytes || !cspBytes || urlBytes.length > 8192 || cspBytes.length > maxCSPBytes) {
+        // Never run a document under a policy that was cut short.
+        scriptsAllowed = NO;
+        cspBytes = [NSData data];
+    }
     gust_rust_close_document(_document);
     _document = gust_rust_open_document(body.bytes, body.length, scriptsAllowed,
+                                       urlBytes.bytes, urlBytes.length, cspBytes.bytes, cspBytes.length,
                                        (__bridge void *)result);
     _documentID = documentID;
     _paintedDocument = NO;
@@ -428,12 +448,14 @@ static NSXPCInterface *makeRendererInterface(void) {
 }
 
 - (void)prepareHTML:(NSData *)body documentID:(uint64_t)documentID
+        documentURL:(NSString *)documentURL csp:(NSString *)csp
     scriptsAllowed:(BOOL)scriptsAllowed stylesAllowed:(BOOL)stylesAllowed
               reply:(void (^)(NSArray *, NSString *))reply {
     GustPixels *result = [[GustPixels alloc] init];
     result.requestedResources = [NSMutableArray array];
     @synchronized (self) {
-        if ([self openHTML:body documentID:documentID scriptsAllowed:scriptsAllowed result:result]) {
+        if ([self openHTML:body documentID:documentID documentURL:documentURL csp:csp
+            scriptsAllowed:scriptsAllowed result:result]) {
             gust_rust_collect_resources(_document, stylesAllowed, (__bridge void *)result);
         }
     }
@@ -441,6 +463,7 @@ static NSXPCInterface *makeRendererInterface(void) {
 }
 
 - (void)renderHTML:(NSData *)body documentID:(uint64_t)documentID
+       documentURL:(NSString *)documentURL csp:(NSString *)csp
     scriptsAllowed:(BOOL)scriptsAllowed stylesAllowed:(BOOL)stylesAllowed resources:(NSArray *)resources
              width:(uint32_t)width height:(uint32_t)height scale:(double)scale
            scrollY:(double)scrollY
@@ -454,7 +477,8 @@ static NSXPCInterface *makeRendererInterface(void) {
     GustPixels *frame = [[GustPixels alloc] init];
     frame.links = [NSMutableArray array];
     @synchronized (self) {
-        if ([self openHTML:body documentID:documentID scriptsAllowed:scriptsAllowed result:frame]) {
+        if ([self openHTML:body documentID:documentID documentURL:documentURL csp:csp
+            scriptsAllowed:scriptsAllowed result:frame]) {
             if (!_paintedDocument && resources.count <= maxExternalResources) {
                 for (NSArray *entry in resources) {
                     if ([entry isKindOfClass:NSArray.class] && entry.count == 3 &&
@@ -2486,7 +2510,8 @@ static NSRect inlineVideoRect(NSArray *entry) {
             }
         });
     }];
-    [remote prepareHTML:page.body documentID:navigation scriptsAllowed:!page.restrictsScripts
+    [remote prepareHTML:page.body documentID:navigation documentURL:page.url csp:page.csp
+        scriptsAllowed:!page.restrictsScripts
         stylesAllowed:!page.restrictsStyles reply:^(NSArray *requests, NSString *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (tab.navigation != navigation || ![self.tabs containsObject:tab]) {
@@ -2651,7 +2676,8 @@ static NSRect inlineVideoRect(NSArray *entry) {
             }
         });
     }];
-    [remote renderHTML:self.page.body documentID:self.navigation scriptsAllowed:!self.page.restrictsScripts
+    [remote renderHTML:self.page.body documentID:self.navigation
+        documentURL:self.page.url csp:self.page.csp scriptsAllowed:!self.page.restrictsScripts
         stylesAllowed:!self.page.restrictsStyles resources:self.page.externalResources ?: @[]
                  width:width height:height scale:scale
                  scrollY:requestedScroll reply:reply];
@@ -2858,7 +2884,7 @@ static BOOL verifyRendererForm(id<GustRenderer> remote) {
     __block NSNumber *passwordNode;
     __block NSNumber *submitNode;
     __block NSNumber *cancelledNode;
-    [remote renderHTML:fixture documentID:3 scriptsAllowed:YES stylesAllowed:YES resources:@[]
+    [remote renderHTML:fixture documentID:3 documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES resources:@[]
         width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
         (void)timing;
@@ -2959,7 +2985,7 @@ int gust_verify_renderer(const char *probePath) {
                          "<body><div id='box'></div>"
                          "<script>document.querySelector('title').textContent = 'Scripted recovery';</script>"
                        dataUsingEncoding:NSUTF8StringEncoding];
-        [next prepareHTML:body documentID:1 scriptsAllowed:YES stylesAllowed:YES
+        [next prepareHTML:body documentID:1 documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES
             reply:^(NSArray *requests, NSString *error) {
             NSArray *entry = requests.firstObject;
             if (error || requests.count != 1 || !IsResourceEntry(entry) ||
@@ -2968,7 +2994,7 @@ int gust_verify_renderer(const char *probePath) {
                 return;
             }
             NSString *css = @"body { margin:0 } #box { width:100px; height:80px; background:#19324b }";
-            [next renderHTML:body documentID:1 scriptsAllowed:YES stylesAllowed:YES resources:@[@[entry[0], entry[1], css]]
+            [next renderHTML:body documentID:1 documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES resources:@[@[entry[0], entry[1], css]]
                 width:200 height:100 scale:1 scrollY:0
                 reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *renderError) {
                     (void)links;
@@ -2991,7 +3017,7 @@ int gust_verify_renderer(const char *probePath) {
                             dataUsingEncoding:NSUTF8StringEncoding];
         uint64_t timerStart = nowNS();
         if (recovered) {
-            [next renderHTML:timerBody documentID:2 scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
+            [next renderHTML:timerBody documentID:2 documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
                 reply:^(NSData *initial, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
                     (void)links;
                     if (error || initial.length != 200 * 100 * 4 || timing.count < 9 ||
@@ -3001,7 +3027,7 @@ int gust_verify_renderer(const char *probePath) {
                     }
                     int64_t delay = [timing[8] longLongValue];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                        [next renderHTML:timerBody documentID:2 scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
+                        [next renderHTML:timerBody documentID:2 documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:NO resources:@[] width:200 height:100 scale:1 scrollY:0
                             reply:^(NSData *updated, NSArray *updatedLinks, NSArray *updatedTiming, NSString *updatedTitle, NSString *updatedError) {
                                 (void)updatedLinks;
                                 (void)updatedTiming;

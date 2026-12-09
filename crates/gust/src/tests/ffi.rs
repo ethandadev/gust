@@ -79,7 +79,7 @@ fn exported_functions_refuse_null_pointers() {
     ));
     assert!(!gust_rust_might_request_resources(null(), 100));
     // A nonzero length with no bytes cannot open a document.
-    assert!(gust_rust_open_document(null(), 5, false, context).is_null());
+    assert!(gust_rust_open_document(null(), 5, false, null(), 0, null(), 0, context).is_null());
 }
 
 #[test]
@@ -128,13 +128,14 @@ fn exported_functions_refuse_invalid_text_and_sizes() {
     ));
 
     // An empty document opens and closes cleanly.
-    let document = gust_rust_open_document(null(), 0, false, context);
+    let document = gust_rust_open_document(null(), 0, false, null(), 0, null(), 0, context);
     assert!(!document.is_null());
     gust_rust_close_document(document);
 
     // Resources larger than the limit are ignored rather than copied, and a null or
     // non-UTF-8 key never reaches a string constructor.
-    let document = gust_rust_open_document(b"<p>x</p>".as_ptr(), 8, true, context);
+    let document =
+        gust_rust_open_document(b"<p>x</p>".as_ptr(), 8, true, null(), 0, null(), 0, context);
     assert!(!document.is_null());
     gust_rust_provide_resource(document, 0, b"x".as_ptr(), 256 * 1024 + 1, false);
     gust_rust_provide_resource(document, 0, null(), 4, true);

@@ -18,7 +18,7 @@ static BOOL verifyRendererDynamicImports(id<GustRenderer> remote) {
                        "import('./missing.js').catch(() => { title.textContent += ' / rejected'; });";
     __block NSNumber *entryRequest;
     __block NSNumber *missingRequest;
-    [remote renderHTML:html documentID:documentID scriptsAllowed:YES stylesAllowed:YES
+    [remote renderHTML:html documentID:documentID documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES
         resources:@[@[@0, @0, script, referrer]] width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
             (void)timing;
@@ -67,7 +67,7 @@ static BOOL verifyRendererDynamicImports(id<GustRenderer> remote) {
     if (!awaitSignal(completed, 10) || !rejected) return NO;
 
     __block BOOL painted = NO;
-    [remote renderHTML:html documentID:documentID scriptsAllowed:YES stylesAllowed:YES
+    [remote renderHTML:html documentID:documentID documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES
         resources:@[] width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
             (void)links;
@@ -87,7 +87,7 @@ static BOOL verifyWebPlatform(id<GustRenderer> remote) {
                     "<main><video id='clip' width='120' height='60' muted controls></video></main>"
                     "<script type='module' src='/entry.js'></script>" dataUsingEncoding:NSUTF8StringEncoding];
     __block NSNumber *slot;
-    [remote prepareHTML:html documentID:documentID scriptsAllowed:YES stylesAllowed:YES
+    [remote prepareHTML:html documentID:documentID documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES
         reply:^(NSArray *requests, NSString *error) {
             NSArray *entry = requests.firstObject;
             if (!error && requests.count == 1 && IsResourceEntry(entry) &&
@@ -125,7 +125,7 @@ static BOOL verifyWebPlatform(id<GustRenderer> remote) {
                        @[dependencyURL, dependencySource, @[]]];
     NSArray *expectedOpen = @[@"socket", @[@[@0, @0, socketURL, @0]]];
     __block BOOL opened = NO;
-    [remote renderHTML:html documentID:documentID scriptsAllowed:YES stylesAllowed:YES
+    [remote renderHTML:html documentID:documentID documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES
         resources:@[@[slot, @2, @[entryURL, graph]]] width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
             (void)timing;
@@ -151,7 +151,7 @@ static BOOL verifyWebPlatform(id<GustRenderer> remote) {
     if (!awaitSignal(completed, 10) || !received) return NO;
 
     __block NSNumber *videoNode;
-    [remote renderHTML:html documentID:documentID scriptsAllowed:YES stylesAllowed:YES resources:@[]
+    [remote renderHTML:html documentID:documentID documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES resources:@[]
         width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
             (void)timing;
@@ -189,7 +189,7 @@ static BOOL verifyWebPlatform(id<GustRenderer> remote) {
     if (!awaitSignal(completed, 10) || !requestedPaint) return NO;
 
     __block BOOL observedPlayback = NO;
-    [remote renderHTML:html documentID:documentID scriptsAllowed:YES stylesAllowed:YES resources:@[]
+    [remote renderHTML:html documentID:documentID documentURL:@"" csp:@"" scriptsAllowed:YES stylesAllowed:YES resources:@[]
         width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
             (void)links;

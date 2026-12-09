@@ -21,11 +21,17 @@ pub struct Response {
     pub url: String,
     pub status: u16,
     pub content_type: String,
+    /// True when scripts cannot run at all: a sandbox without `allow-scripts` and
+    /// `allow-same-origin`, or a `Content-Security-Policy` header that cannot be parsed.
+    /// Everything else in the policy is enforced by the renderer from [`Response::csp`].
     pub restricts_scripts: bool,
     pub restricts_styles: bool,
     pub restricts_forms: bool,
     pub restricts_sockets: bool,
     pub restricts_media: bool,
+    /// The enforced `Content-Security-Policy` header value (repeated headers joined with commas),
+    /// or empty. `Content-Security-Policy-Report-Only` is never read, so it can block nothing.
+    pub csp: String,
     pub body: Vec<u8>,
     pub headers_elapsed: Option<Duration>,
     /// The protocol the system negotiated, such as `h2` or `http/1.1`. Empty when unknown.
@@ -201,6 +207,7 @@ struct NativeResponse {
     body: NativeBytes,
     error: NativeBytes,
     protocol: NativeBytes,
+    csp: NativeBytes,
     headers_elapsed_nanos: u64,
     status: u16,
     has_headers_elapsed: u8,
@@ -484,6 +491,7 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
         restricts_forms: raw.restricts_forms != 0,
         restricts_sockets: raw.restricts_sockets != 0,
         restricts_media: raw.restricts_media != 0,
+        csp: String::from_utf8_lossy(raw.bytes(raw.csp)).into_owned(),
         body: raw.bytes(raw.body).to_vec(),
         headers_elapsed: (raw.has_headers_elapsed != 0)
             .then(|| Duration::from_nanos(raw.headers_elapsed_nanos)),

@@ -143,7 +143,7 @@ fn browser_posts_a_form_and_keeps_an_ephemeral_session() {
 fn form_policy_is_independent_of_script_policy() {
     let fixture = Fixture::start();
     for (name, restricts_forms, restricts_scripts) in [
-        ("form-script-only", false, true),
+        ("form-script-only", false, false),
         ("form-action", true, false),
         ("form-sandbox", true, true),
         ("form-sandbox-opaque", true, true),
@@ -359,18 +359,18 @@ fn linked_stylesheets_respect_each_enforcing_document_policy() {
     for (name, restricts_scripts, restricts_styles) in [
         ("none", false, false),
         ("report-only", false, false),
-        ("self", true, false),
+        ("self", false, false),
         ("elem", false, false),
-        ("elem-deny", true, true),
-        ("default", true, false),
-        ("default-deny", true, true),
-        ("ungoverned", true, false),
+        ("elem-deny", false, true),
+        ("default", false, false),
+        ("default-deny", false, true),
+        ("ungoverned", false, false),
         ("wildcard", false, true),
-        ("empty", true, true),
+        ("empty", false, true),
         ("first", false, false),
         ("first-deny", false, true),
-        ("multiple", true, false),
-        ("multiple-deny", true, true),
+        ("multiple", false, false),
+        ("multiple-deny", false, true),
         ("repeated-deny", false, true),
         ("sandbox", true, false),
         ("sandbox-deny", true, true),
@@ -393,21 +393,21 @@ fn script_socket_and_media_policy_apply_independently() {
         ("frame-only", false, false, true),
         ("connect-only", false, false, true),
         ("connect-deny", false, true, true),
-        ("connect-override", true, false, true),
-        ("connect-empty", true, true, true),
+        ("connect-override", false, false, true),
+        ("connect-empty", false, true, true),
         ("connect-wildcard", false, true, true),
         ("connect-host", false, true, true),
         ("connect-first", false, false, true),
-        ("connect-multiple", true, false, true),
-        ("connect-repeated-deny", true, true, true),
+        ("connect-multiple", false, false, true),
+        ("connect-repeated-deny", false, true, true),
         ("connect-malformed-source", false, true, true),
-        ("default", true, false, true),
-        ("default-deny", true, true, true),
+        ("default", false, false, true),
+        ("default-deny", false, true, true),
         ("malformed-separator", true, true, true),
         ("media-only", false, false, true),
         ("script-attr", false, false, true),
-        ("trusted-types", true, false, true),
-        ("script-elem", true, false, true),
+        ("trusted-types", false, false, true),
+        ("script-elem", false, false, true),
         ("sandbox-scripts-allowed", false, false, true),
         ("sandbox-deny", true, true, true),
     ] {
@@ -438,4 +438,25 @@ fn live_script_cache() {
         }
     }
     eprintln!("live_script_cache fetch times: {times:?}");
+}
+
+/// The renderer enforces script policy, so the transport hands it the enforced header text
+/// and nothing else: a report-only policy is never passed along and so cannot block a script.
+#[test]
+fn the_enforced_content_security_policy_header_is_forwarded_verbatim() {
+    let fixture = Fixture::start();
+    for (name, expected) in [
+        ("none", ""),
+        ("report-only", ""),
+        ("trusted-types", "require-trusted-types-for 'script'"),
+        ("default", "default-src 'self'"),
+        ("repeated-deny", "style-src 'self', style-src 'none'"),
+        (
+            "script-elem",
+            "frame-ancestors 'none', SCRIPT-SRC-ELEM 'none'",
+        ),
+    ] {
+        let response = fixture.fetch(&format!("/csp/{name}")).unwrap();
+        assert_eq!(response.csp, expected, "{name}");
+    }
 }

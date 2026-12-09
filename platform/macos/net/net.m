@@ -20,6 +20,7 @@ typedef struct {
     RustwebBytes body;
     RustwebBytes error;
     RustwebBytes protocol;
+    RustwebBytes csp;
     uint64_t headers_elapsed_nanos;
     uint16_t status;
     uint8_t has_headers_elapsed;
@@ -869,14 +870,17 @@ static BOOL RestrictsForms(NSArray<CSPDirectives *> *policies) {
     return NO;
 }
 
+// Whether scripts cannot run in the document at all. A script-src, default-src or Trusted Types
+// policy does not disable scripts: the renderer receives the header text (RustwebFetchResponse.csp)
+// and applies it script by script, so a nonce'd or same-origin script still runs and a violating
+// one is blocked. A header that cannot be parsed, or a sandbox without allow-scripts and
+// allow-same-origin, still disables every script, since the renderer could not enforce it.
 static BOOL RestrictsScripts(NSArray<CSPDirectives *> *policies) {
     if (!policies) return YES;
     for (CSPDirectives *directives in policies) {
         NSArray<NSString *> *sandbox = directives[@"sandbox"];
-        if (directives[@"script-src-elem"] || directives[@"script-src"] ||
-            directives[@"default-src"] || directives[@"require-trusted-types-for"] ||
-            (sandbox && (![sandbox containsObject:@"allow-scripts"] ||
-                         ![sandbox containsObject:@"allow-same-origin"]))) return YES;
+        if (sandbox && (![sandbox containsObject:@"allow-scripts"] ||
+                        ![sandbox containsObject:@"allow-same-origin"])) return YES;
     }
     return NO;
 }
@@ -905,20 +909,24 @@ static void WriteResult(RustwebFetchResponse *out, RustwebFetchDelegate *delegat
     NSData *typeData = [contentType dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     NSData *errorData = [failure dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     NSData *protocolData = [delegate.protocolName dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    // Only the enforced header: Content-Security-Policy-Report-Only is never read, so a report-only
+    // policy cannot block anything. Foundation joins repeated fields with commas.
+    NSString *policy = [response valueForHTTPHeaderField:@"Content-Security-Policy"];
+    NSData *policyData = [policy dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     NSData *body = response == nil ? [NSData data] : [delegate.body copy];
     BOOL hasTiming = response != nil && delegate.startedAt != 0 && delegate.headersAt >= delegate.startedAt;
 
     // Hold the backing bytes across the autorelease pool and until Rust copies them.
-    out->owner = CFBridgingRetain(@[urlData, typeData, body, errorData, protocolData]);
+    out->owner = CFBridgingRetain(@[urlData, typeData, body, errorData, protocolData, policyData]);
     out->url = BytesForData(urlData);
     out->content_type = BytesForData(typeData);
     out->body = BytesForData(body);
     out->error = BytesForData(errorData);
     out->protocol = BytesForData(protocolData);
+    out->csp = BytesForData(policyData);
     out->error_kind = failure == nil ? 0 : (failureKind != 0 ? failureKind : RustwebErrorOther);
     out->cache_state = delegate.cacheState;
     out->status = (uint16_t)response.statusCode;
-    NSString *policy = [response valueForHTTPHeaderField:@"Content-Security-Policy"];
     NSArray<CSPDirectives *> *policies = ParseCSPPolicies(policy);
     out->restricts_scripts = RestrictsScripts(policies);
     out->restricts_styles = RestrictsStyles(policies);

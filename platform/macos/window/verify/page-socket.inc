@@ -15,7 +15,7 @@
             weakSelf.verificationError = error.localizedDescription;
         });
     }];
-    [remote renderHTML:tab.page.body documentID:tab.navigation scriptsAllowed:YES stylesAllowed:YES
+    [remote renderHTML:tab.page.body documentID:tab.navigation documentURL:tab.page.url csp:tab.page.csp scriptsAllowed:YES stylesAllowed:YES
         resources:@[] width:200 height:100 scale:1 scrollY:0
         reply:^(NSData *data, NSArray *links, NSArray *timing, NSString *title, NSString *error) {
             (void)timing;

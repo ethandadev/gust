@@ -663,10 +663,13 @@ fn never_stores_what_the_server_forbids_or_cannot_be_reused() {
 fn cached_pages_keep_their_security_headers_and_scripts_are_checked_again() {
     let fixture = Fixture::start();
     let url = fixture.cache_url("csp");
-    assert!(fixture.fetch_url(&url).unwrap().restricts_scripts);
+    let first = fixture.fetch_url(&url).unwrap();
+    assert_eq!(first.csp, "script-src 'none'");
+    assert!(!first.restricts_scripts);
     let cached = fixture.fetch_url(&url).unwrap();
     assert_eq!(cached.cache, CacheState::Fresh);
-    assert!(cached.restricts_scripts);
+    assert_eq!(cached.csp, "script-src 'none'");
+    assert!(!cached.restricts_scripts);
 
     // A cacheable script is downloaded once.
     for _ in 0..3 {
