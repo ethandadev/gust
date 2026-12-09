@@ -260,8 +260,14 @@ impl Evaluator<'_> {
             Native::ReflectSet => {
                 self.require_object(&arg(0), "Reflect.set")?;
                 let key = self.to_property_key(&arg(1))?;
-                self.set_key(&arg(0), &key, arg(2))?;
-                Ok(Value::Bool(true))
+                match self.set_key(&arg(0), &key, arg(2)) {
+                    Ok(()) => Ok(Value::Bool(true)),
+                    Err(Error {
+                        kind: Failure::Runtime("TypeErrorSilent"),
+                        ..
+                    }) => Ok(Value::Bool(false)),
+                    Err(error) => Err(error),
+                }
             }
             Native::ReflectSetPrototypeOf => {
                 self.require_object(&arg(0), "Reflect.setPrototypeOf")?;

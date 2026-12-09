@@ -121,8 +121,8 @@ impl Evaluator<'_> {
                     Value::Object(handler),
                     &[Value::Object(target), key_value, value, Value::Object(proxy)],
                 )?;
-                if !accepted.is_truthy() && self.strict {
-                    return Err(Error::type_error(format_args!(
+                if !accepted.is_truthy() {
+                    return Err(Error::readonly(format_args!(
                         "proxy set trap returned falsish for property {key}"
                     )));
                 }
