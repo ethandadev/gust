@@ -1678,3 +1678,45 @@ out.join('|')
         )
     );
 }
+
+#[test]
+fn anonymous_functions_and_classes_are_named_by_their_binding_or_key() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var a = function () {}; out.push(a.name);
+let b = () => {}; out.push(b.name);
+const c = class {}; out.push(c.name);
+var d; d = function () {}; out.push(d.name);
+var o = { e: function () {}, f: () => {}, g: class {}, ['h' + 1]: function () {}, [Symbol('sy')]: function () {}, get i() { return 1; } };
+out.push(o.e.name, o.f.name, o.g.name, o.h1.name, Object.getOwnPropertyDescriptor(o, 'i').get.name);
+var [p = function () {}, q = () => {}, r = class {}] = [];
+out.push(p.name, q.name, r.name);
+var { s = function () {}, t: u = () => {} } = {};
+out.push(s.name, u.name);
+function fn(v = function () {}, w = class {}) { return v.name + w.name; }
+out.push(fn());
+var x1; [x1 = function () {}] = []; out.push(x1.name);
+var x2; ({ x2 = () => {} } = {}); out.push(x2.name);
+var l1 = null; l1 ??= function () {}; out.push(l1.name);
+var l2 = 0; l2 ||= () => {}; out.push(l2.name);
+class K { static sf = function () {}; if1 = () => {}; #pm = function () {}; static m() {} getPm() { return this.#pm.name; } }
+out.push(K.sf.name, new K().if1.name, new K().getPm(), K.m.name);
+var cls = class Named {}; out.push(cls.name);
+var cc = class { static name() {} }; out.push(typeof cc.name);
+out.push((function () {}).name === '', (() => {}).name === '', (class {}).name === '');
+out.push(Object.getOwnPropertyDescriptor(a, 'name').configurable, Object.getOwnPropertyDescriptor(a, 'name').writable);
+var bound = a.bind(null); out.push(bound.name);
+var sym = Symbol('desc'); var o2 = { [sym]() {} };
+out.push(o2[sym].name);
+let ng = function* () {}; out.push(ng.name);
+let na = async () => {}; out.push(na.name);
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"a|b|c|d|e|f|g|h1|get i|p|q|r|s|u|vw|x1|x2|l1|l2|sf|if1|#pm|m|Named|function|true|true|true|true|false|bound a|[desc]|ng|na"#.into()
+        )
+    );
+}

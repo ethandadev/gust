@@ -98,6 +98,31 @@ impl Evaluator<'_> {
         Ok(())
     }
 
+    /// Evaluates `expr`, naming it after `key` when it is an anonymous function or class.
+    pub(super) fn named_expression(
+        &mut self,
+        expr: &Expr,
+        frame: &Frame,
+        key: &Value,
+    ) -> Result<Value, Error> {
+        let value = self.expression(expr, frame)?;
+        if is_anonymous_definition(expr) {
+            self.name_function(&value, key)?;
+        }
+        Ok(value)
+    }
+
+    /// Names an accessor function `get key` or `set key`.
+    pub(super) fn name_accessor(&mut self, value: &Value, key: &Value, prefix: &str) -> Result<(), Error> {
+        let base = match key {
+            Value::Symbol(_, Some(description)) => format!("[{description}]"),
+            Value::Symbol(_, None) => String::new(),
+            other => other.to_js_string(),
+        };
+        let base = base.strip_prefix('\0').unwrap_or(&base).to_owned();
+        self.name_function(value, &Value::String(format!("{prefix} {base}")))
+    }
+
     /// Gives an anonymous function value the name of the property it is stored in.
     pub(super) fn name_function(&mut self, value: &Value, key: &Value) -> Result<(), Error> {
         let Value::Object(id) = value else {
@@ -114,6 +139,7 @@ impl Evaluator<'_> {
             Value::Symbol(_, None) => String::new(),
             other => other.to_js_string(),
         };
+        let name = name.strip_prefix('\0').map_or(name.clone(), str::to_owned);
         object.properties.insert("name".into(), Value::String(name));
         object.property_order.push("name".into());
         object.non_enumerable.insert("name".into());
@@ -160,20 +186,19 @@ impl Evaluator<'_> {
             match member {
                 ObjectMember::Value(key, expr) => {
                     let key = self.property_key_value(key, frame)?;
-                    let value = self.expression(expr, frame)?;
-                    if matches!(expr.kind, ExprKind::Function(_)) {
-                        self.name_function(&value, &key)?;
-                    }
+                    let value = self.named_expression(expr, frame, &key)?;
                     self.define_data(&object, &key, value, true)?;
                 }
                 ObjectMember::Getter(key, function) => {
                     let key = self.property_key_value(key, frame)?;
                     let getter = self.make_function(function, frame, true)?;
+                    self.name_accessor(&getter, &key, "get")?;
                     self.define_accessor(&object, &key, Some(getter), None, true)?;
                 }
                 ObjectMember::Setter(key, function) => {
                     let key = self.property_key_value(key, frame)?;
                     let setter = self.make_function(function, frame, true)?;
+                    self.name_accessor(&setter, &key, "set")?;
                     self.define_accessor(&object, &key, None, Some(setter), true)?;
                 }
                 ObjectMember::Spread(expr) => {
@@ -277,12 +302,18 @@ impl Evaluator<'_> {
                     let mut item = values.get(index).cloned().unwrap_or(Value::Undefined);
                     if item == Value::Undefined {
                         if let Some(default) = &element.default {
-                            item = self.expression(default, frame)?;
-                            if let (Pattern::Name(name), ExprKind::Function(_)) =
-                                (&element.target, &default.kind)
-                            {
-                                self.name_function(&item, &Value::String(name.clone()))?;
-                            }
+                            item = match &element.target {
+                                Pattern::Name(name) => {
+                                    self.named_expression(default, frame, &Value::String(name.clone()))?
+                                }
+                                Pattern::Target(target) => match &target.kind {
+                                    ExprKind::Variable(name) => {
+                                        self.named_expression(default, frame, &Value::String(name.clone()))?
+                                    }
+                                    _ => self.expression(default, frame)?,
+                                },
+                                _ => self.expression(default, frame)?,
+                            };
                         }
                     }
                     self.bind_pattern(&element.target, item, frame, declare)?;
@@ -309,12 +340,18 @@ impl Evaluator<'_> {
                     used.push(key);
                     if item == Value::Undefined {
                         if let Some(default) = &property.default {
-                            item = self.expression(default, frame)?;
-                            if let (Pattern::Name(name), ExprKind::Function(_)) =
-                                (&property.target, &default.kind)
-                            {
-                                self.name_function(&item, &Value::String(name.clone()))?;
-                            }
+                            item = match &property.target {
+                                Pattern::Name(name) => {
+                                    self.named_expression(default, frame, &Value::String(name.clone()))?
+                                }
+                                Pattern::Target(target) => match &target.kind {
+                                    ExprKind::Variable(name) => {
+                                        self.named_expression(default, frame, &Value::String(name.clone()))?
+                                    }
+                                    _ => self.expression(default, frame)?,
+                                },
+                                _ => self.expression(default, frame)?,
+                            };
                         }
                     }
                     self.bind_pattern(&property.target, item, frame, declare)?;
@@ -366,12 +403,18 @@ impl Evaluator<'_> {
             let Some(element) = element else { continue };
             if item == Value::Undefined {
                 if let Some(default) = &element.default {
-                    item = self.expression(default, frame)?;
-                    if let (Pattern::Name(name), ExprKind::Function(_)) =
-                        (&element.target, &default.kind)
-                    {
-                        self.name_function(&item, &Value::String(name.clone()))?;
-                    }
+                    item = match &element.target {
+                        Pattern::Name(name) => {
+                            self.named_expression(default, frame, &Value::String(name.clone()))?
+                        }
+                        Pattern::Target(target) => match &target.kind {
+                            ExprKind::Variable(name) => {
+                                self.named_expression(default, frame, &Value::String(name.clone()))?
+                            }
+                            _ => self.expression(default, frame)?,
+                        },
+                        _ => self.expression(default, frame)?,
+                    };
                 }
             }
             self.bind_pattern(&element.target, item, frame, declare)?;
@@ -398,5 +441,14 @@ impl Evaluator<'_> {
             self.bind_pattern(rest, array, frame, declare)?;
         }
         Ok(())
+    }
+}
+
+/// True for function, arrow and class expressions that have no name of their own.
+pub(super) fn is_anonymous_definition(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Function(function) => function.name.is_none(),
+        ExprKind::Class(class) => class.name.is_none(),
+        _ => false,
     }
 }

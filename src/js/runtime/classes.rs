@@ -153,6 +153,7 @@ impl Evaluator<'_> {
                 MemberKind::Getter(function) | MemberKind::Setter(function) => {
                     let is_getter = matches!(member.kind, MemberKind::Getter(_));
                     let value = self.make_function_in(function, &class_frame, true, Some(home))?;
+                    self.name_accessor(&value, &key, if is_getter { "get" } else { "set" })?;
                     let (getter, setter) = if is_getter {
                         (Some(value), None)
                     } else {
@@ -198,7 +199,11 @@ impl Evaluator<'_> {
             match element {
                 StaticElement::Field(key, init) => {
                     let value = match init {
-                        Some(init) => self.invoke(init, constructor.clone(), &[])?,
+                        Some(init) => {
+                            let value = self.invoke(init.clone(), constructor.clone(), &[])?;
+                            self.name_field_value(&init, &value, &key)?;
+                            value
+                        }
                         None => Value::Undefined,
                     };
                     let enumerable = !matches!(&key, Value::String(text) if is_private(text));
@@ -210,6 +215,24 @@ impl Evaluator<'_> {
             }
         }
         Ok(constructor)
+    }
+
+    /// Names a class field's value when its initializer is an anonymous function or class.
+    fn name_field_value(&mut self, init: &Value, value: &Value, key: &Value) -> Result<(), Error> {
+        let Value::Object(id) = init else {
+            return Ok(());
+        };
+        let anonymous = match &self.realm.objects[self.realm.check_object(*id)?].kind {
+            ObjectKind::Function(closure) => match closure.function.body.as_slice() {
+                [Stmt::Return(Some(expr))] => super::objects::is_anonymous_definition(expr),
+                _ => false,
+            },
+            _ => false,
+        };
+        if anonymous {
+            self.name_function(value, key)?;
+        }
+        Ok(())
     }
 
     pub(super) fn is_constructor(&self, value: &Value) -> bool {
@@ -293,7 +316,11 @@ impl Evaluator<'_> {
         for element in &info.elements {
             if let InstanceElement::Field(key, init) = element {
                 let value = match init {
-                    Some(init) => self.invoke(init.clone(), instance.clone(), &[])?,
+                    Some(init) => {
+                        let value = self.invoke(init.clone(), instance.clone(), &[])?;
+                        self.name_field_value(init, &value, key)?;
+                        value
+                    }
                     None => Value::Undefined,
                 };
                 let enumerable = !matches!(key, Value::String(text) if is_private(text));

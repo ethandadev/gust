@@ -1349,15 +1349,12 @@ impl<'a> Evaluator<'a> {
         };
         for declarator in declarators {
             let value = match &declarator.init {
-                Some(init) => {
-                    let value = self.expression(init, frame)?;
-                    if let (Pattern::Name(name), ExprKind::Function(_)) =
-                        (&declarator.target, &init.kind)
-                    {
-                        self.name_function(&value, &Value::String(name.clone()))?;
+                Some(init) => match &declarator.target {
+                    Pattern::Name(name) => {
+                        self.named_expression(init, frame, &Value::String(name.clone()))?
                     }
-                    value
-                }
+                    _ => self.expression(init, frame)?,
+                },
                 None => Value::Undefined,
             };
             self.bind_pattern(&declarator.target, value, frame, Some(target))?;
@@ -1514,7 +1511,9 @@ impl<'a> Evaluator<'a> {
         };
         for (name, initializer) in bindings {
             let value = match initializer {
-                Some(initializer) => self.expression(initializer, frame)?,
+                Some(initializer) => {
+                    self.named_expression(initializer, frame, &Value::String(name.clone()))?
+                }
                 None if mode == Declaration::Var => continue,
                 None => Value::Undefined,
             };
@@ -1983,9 +1982,16 @@ impl<'a> Evaluator<'a> {
                     if short_circuits(*operator, &old) {
                         return Ok(old);
                     }
-                    let right = self.expression(right, frame)?;
+                    let right = match (&left.kind, operator) {
+                        (ExprKind::Variable(name), Binary::And | Binary::Or | Binary::Nullish) => {
+                            self.named_expression(right, frame, &Value::String(name.clone()))?
+                        }
+                        _ => self.expression(right, frame)?,
+                    };
                     let (old, right) = self.coerce_operands(*operator, old, right)?;
                     binary(*operator, old, right)?
+                } else if let ExprKind::Variable(name) = &left.kind {
+                    self.named_expression(right, frame, &Value::String(name.clone()))?
                 } else {
                     self.expression(right, frame)?
                 };
@@ -3464,7 +3470,7 @@ impl<'a> Evaluator<'a> {
                 let mut value = args.get(index).cloned().unwrap_or(Value::Undefined);
                 if matches!(value, Value::Undefined) {
                     if let Some(initializer) = initializer {
-                        value = self.expression(initializer, &frame)?;
+                        value = self.named_expression(initializer, &frame, &Value::String(name.clone()))?;
                     }
                 }
                 self.initialize(env, name, value)?;
@@ -4342,11 +4348,25 @@ impl<'a> Evaluator<'a> {
                 for value in &bound_args {
                     self.realm.account_for("", value)?;
                 }
-                self.realm.new_object(ObjectKind::BoundFunction {
+                let target_name = match self.get_property(&receiver, "name")? {
+                    Value::String(name) => name,
+                    _ => String::new(),
+                };
+                let bound = self.realm.new_object(ObjectKind::BoundFunction {
                     target: receiver,
                     receiver: bound_receiver,
                     args: bound_args,
-                })
+                })?;
+                if let Value::Object(id) = &bound {
+                    let object = &mut self.realm.objects[id.index];
+                    object
+                        .properties
+                        .insert("name".into(), Value::String(format!("bound {target_name}")));
+                    object.property_order.push("name".into());
+                    object.non_enumerable.insert("name".into());
+                    object.non_writable.insert("name".into());
+                }
+                Ok(bound)
             }
             Builtin::FunctionCall => {
                 let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
