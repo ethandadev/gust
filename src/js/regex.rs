@@ -119,7 +119,7 @@ impl Property {
             Property::Lowercase => ch.is_lowercase(),
             Property::Number => ch.is_numeric(),
             Property::DecimalNumber => {
-                ch.is_numeric() && ch.to_digit(10).is_some()
+                ch.is_ascii_digit()
                     || (ch.is_numeric()
                         && !ch.is_ascii()
                         && ch.to_string().chars().all(char::is_numeric)
@@ -1145,9 +1145,8 @@ fn canonicalize(code: u32, unicode: bool) -> u32 {
     let mut upper = ch.to_uppercase();
     match (upper.next(), upper.next()) {
         (Some(single), None) => {
-            if code >= 128 && (single as u32) < 128 {
-                code
-            } else if single as u32 > 0xFFFF {
+            // Never map a non-ASCII character to ASCII, nor out of the BMP.
+            if (code >= 128 && (single as u32) < 128) || single as u32 > 0xFFFF {
                 code
             } else {
                 single as u32

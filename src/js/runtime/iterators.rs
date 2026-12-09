@@ -213,7 +213,7 @@ impl Evaluator<'_> {
                     Value::Null | Value::Undefined => {
                         return Err(Error::type_error("String iterator requires a string"))
                     }
-                    other => self.to_text(other)?,
+                    other => self.coerce_text(other)?,
                 };
                 self.realm
                     .new_object(ObjectKind::StringIterator { text, position: 0 })

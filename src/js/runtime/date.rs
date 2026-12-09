@@ -673,10 +673,10 @@ impl Evaluator<'_> {
                 match existing {
                     Some(time) => time,
                     None => {
-                        let primitive = self.to_primitive(single, native::Hint::Default)?;
+                        let primitive = self.coerce_primitive(single, native::Hint::Default)?;
                         match primitive {
                             Value::String(text) => parse_date(&text),
-                            other => time_clip(self.to_number(&other)?),
+                            other => time_clip(self.coerce_number(&other)?),
                         }
                     }
                 }
@@ -684,7 +684,7 @@ impl Evaluator<'_> {
             _ => {
                 let mut numbers = [f64::NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
                 for (slot, value) in numbers.iter_mut().zip(args) {
-                    *slot = self.to_number(value)?;
+                    *slot = self.coerce_number(value)?;
                 }
                 let mut year = numbers[0];
                 if !year.is_nan() {
@@ -740,7 +740,7 @@ impl Evaluator<'_> {
         let (id, time) = self.date_value(this)?;
         let mut numbers = Vec::new();
         for value in args.iter().take(max_args) {
-            numbers.push(self.to_number(value)?);
+            numbers.push(self.coerce_number(value)?);
         }
         if numbers.is_empty() {
             numbers.push(f64::NAN);
@@ -788,7 +788,7 @@ impl Evaluator<'_> {
             Native::DateUTC => {
                 let mut numbers = [f64::NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
                 for (slot, value) in numbers.iter_mut().zip(args) {
-                    *slot = self.to_number(value)?;
+                    *slot = self.coerce_number(value)?;
                 }
                 let mut year = numbers[0];
                 if !year.is_nan() {
@@ -803,7 +803,7 @@ impl Evaluator<'_> {
                 ))))
             }
             Native::DateParse => {
-                let text = self.to_text(&argument)?;
+                let text = self.coerce_text(&argument)?;
                 Ok(Value::Number(parse_date(&text)))
             }
             Native::DateGetTime | Native::DateValueOf => {
@@ -842,7 +842,7 @@ impl Evaluator<'_> {
             }
             Native::DateSetTime => {
                 let (id, _) = self.date_value(&this)?;
-                let time = self.to_number(&argument)?;
+                let time = self.coerce_number(&argument)?;
                 Ok(self.store_time(id, time))
             }
             Native::DateSetMilliseconds => self.set_field(&this, args, Milliseconds, 1, false),
@@ -861,7 +861,7 @@ impl Evaluator<'_> {
             Native::DateSetUTCFullYear => self.set_field(&this, args, Year, 3, true),
             Native::DateSetYear => {
                 let (id, time) = self.date_value(&this)?;
-                let year = self.to_number(&argument)?;
+                let year = self.coerce_number(&argument)?;
                 if year.is_nan() {
                     return Ok(self.store_time(id, f64::NAN));
                 }
@@ -887,7 +887,7 @@ impl Evaluator<'_> {
                 Ok(Value::String(to_iso_string(time)))
             }
             Native::DateToJSON => {
-                let primitive = self.to_primitive(&this, native::Hint::Number)?;
+                let primitive = self.coerce_primitive(&this, native::Hint::Number)?;
                 if let Value::Number(number) = primitive {
                     if !number.is_finite() {
                         return Ok(Value::Null);

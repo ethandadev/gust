@@ -831,8 +831,10 @@ impl Realm {
     }
 }
 
+// The abstract conversions below (ToPrimitive, ToNumber, ...) are named `coerce_*`
+// rather than `to_*`: they take `&mut self` because they can run user code.
 impl Evaluator<'_> {
-    pub(super) fn to_primitive(&mut self, value: &Value, hint: Hint) -> Result<Value, Error> {
+    pub(super) fn coerce_primitive(&mut self, value: &Value, hint: Hint) -> Result<Value, Error> {
         if !matches!(value, Value::Object(_)) {
             return Ok(value.clone());
         }
@@ -870,26 +872,26 @@ impl Evaluator<'_> {
         ))
     }
 
-    pub(super) fn to_number(&mut self, value: &Value) -> Result<f64, Error> {
+    pub(super) fn coerce_number(&mut self, value: &Value) -> Result<f64, Error> {
         match value {
             Value::Symbol(..) => Err(Error::type_error("cannot convert a symbol to a number")),
             Value::Object(_) => {
-                let primitive = self.to_primitive(value, Hint::Number)?;
-                self.to_number(&primitive)
+                let primitive = self.coerce_primitive(value, Hint::Number)?;
+                self.coerce_number(&primitive)
             }
             other => Ok(other.number()),
         }
     }
 
-    pub(super) fn to_text(&mut self, value: &Value) -> Result<String, Error> {
+    pub(super) fn coerce_text(&mut self, value: &Value) -> Result<String, Error> {
         match value {
             Value::String(text) => Ok(text.clone()),
             other => self.string_conversion(other.clone()),
         }
     }
 
-    pub(super) fn to_integer(&mut self, value: &Value) -> Result<f64, Error> {
-        let number = self.to_number(value)?;
+    pub(super) fn coerce_integer(&mut self, value: &Value) -> Result<f64, Error> {
+        let number = self.coerce_number(value)?;
         Ok(if number.is_nan() { 0.0 } else { number.trunc() })
     }
 
@@ -903,7 +905,7 @@ impl Evaluator<'_> {
         match value {
             None | Some(Value::Undefined) => Ok(default),
             Some(value) => {
-                let relative = self.to_integer(value)?;
+                let relative = self.coerce_integer(value)?;
                 Ok(if relative < 0.0 {
                     (length + relative).max(0.0)
                 } else {
@@ -918,12 +920,12 @@ impl Evaluator<'_> {
     }
 
     /// ToPropertyKey: symbols stay symbols, everything else becomes a string.
-    pub(super) fn to_property_key(&mut self, value: &Value) -> Result<Value, Error> {
+    pub(super) fn coerce_property_key(&mut self, value: &Value) -> Result<Value, Error> {
         match value {
             Value::Symbol(..) => Ok(value.clone()),
             Value::Object(_) | Value::HostObject(_) => {
-                let primitive = self.to_primitive(value, Hint::String)?;
-                self.to_property_key(&primitive)
+                let primitive = self.coerce_primitive(value, Hint::String)?;
+                self.coerce_property_key(&primitive)
             }
             other => Ok(Value::String(other.to_js_string())),
         }
@@ -938,7 +940,7 @@ impl Evaluator<'_> {
             }
         }
         let length = self.get_property(value, "length")?;
-        let number = self.to_integer(&length)?;
+        let number = self.coerce_integer(&length)?;
         Ok(number.clamp(0.0, 9007199254740991.0) as u64)
     }
 

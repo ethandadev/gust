@@ -27,7 +27,7 @@ impl Evaluator<'_> {
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Undefined);
         let number_arg = |this: &mut Self, index: usize| -> Result<f64, Error> {
             let value = args.get(index).cloned().unwrap_or(Value::Undefined);
-            this.to_number(&value)
+            this.coerce_number(&value)
         };
         match native {
             n if (Native::ArrayJoin as u32..=Native::ArrayCopyWithin as u32)
@@ -115,7 +115,7 @@ impl Evaluator<'_> {
             Native::StringFromCharCode => {
                 let mut units = Vec::new();
                 for value in args {
-                    let number = self.to_number(value)?;
+                    let number = self.coerce_number(value)?;
                     units.push(to_uint32(number) as u16);
                 }
                 Ok(Value::String(from_utf16(&units)))
@@ -123,7 +123,7 @@ impl Evaluator<'_> {
             Native::StringFromCodePoint => {
                 let mut text = String::new();
                 for value in args {
-                    let number = self.to_number(value)?;
+                    let number = self.coerce_number(value)?;
                     if number.fract() != 0.0 || !(0.0..=1114111.0).contains(&number) {
                         return Err(Error::range("invalid code point"));
                     }
@@ -137,7 +137,7 @@ impl Evaluator<'_> {
             | Native::StringAt => {
                 let text = self.this_text(&this)?;
                 let units = utf16(&text);
-                let position = self.to_integer(&arg(0))?;
+                let position = self.coerce_integer(&arg(0))?;
                 let position = if native == Native::StringAt && position < 0.0 {
                     position + units.len() as f64
                 } else {
@@ -171,8 +171,8 @@ impl Evaluator<'_> {
             }
             Native::StringLastIndexOf => {
                 let text = utf16(&self.this_text(&this)?);
-                let needle = utf16(&self.to_text(&arg(0))?);
-                let position = self.to_number(&arg(1))?;
+                let needle = utf16(&self.coerce_text(&arg(0))?);
+                let position = self.coerce_number(&arg(1))?;
                 let start = if position.is_nan() {
                     text.len()
                 } else {
@@ -196,11 +196,11 @@ impl Evaluator<'_> {
                 let text = utf16(&self.this_text(&this)?);
                 let length = text.len() as f64;
                 let (start, end) = if native == Native::StringSubstring {
-                    let start = self.to_integer(&arg(0))?.clamp(0.0, length);
+                    let start = self.coerce_integer(&arg(0))?.clamp(0.0, length);
                     let end = if arg(1) == Value::Undefined {
                         length
                     } else {
-                        self.to_integer(&arg(1))?.clamp(0.0, length)
+                        self.coerce_integer(&arg(1))?.clamp(0.0, length)
                     };
                     (start.min(end), start.max(end))
                 } else {
@@ -208,7 +208,7 @@ impl Evaluator<'_> {
                     let count = if arg(1) == Value::Undefined {
                         length - start
                     } else {
-                        self.to_integer(&arg(1))?.clamp(0.0, length - start)
+                        self.coerce_integer(&arg(1))?.clamp(0.0, length - start)
                     };
                     (start, start + count)
                 };
@@ -234,23 +234,23 @@ impl Evaluator<'_> {
                         "first argument must not be a regular expression",
                     ));
                 }
-                let needle = utf16(&self.to_text(&arg(0))?);
+                let needle = utf16(&self.coerce_text(&arg(0))?);
                 let length = text.len() as f64;
                 let result = match native {
                     Native::StringStartsWith => {
-                        let start = self.to_integer(&arg(1))?.clamp(0.0, length) as usize;
+                        let start = self.coerce_integer(&arg(1))?.clamp(0.0, length) as usize;
                         text[start..].starts_with(&needle)
                     }
                     Native::StringEndsWith => {
                         let end = if arg(1) == Value::Undefined {
                             length
                         } else {
-                            self.to_integer(&arg(1))?.clamp(0.0, length)
+                            self.coerce_integer(&arg(1))?.clamp(0.0, length)
                         } as usize;
                         text[..end].ends_with(&needle)
                     }
                     _ => {
-                        let start = self.to_integer(&arg(1))?.clamp(0.0, length) as usize;
+                        let start = self.coerce_integer(&arg(1))?.clamp(0.0, length) as usize;
                         needle.is_empty()
                             || text[start..]
                                 .windows(needle.len())
@@ -261,7 +261,7 @@ impl Evaluator<'_> {
             }
             Native::StringRepeat => {
                 let text = self.this_text(&this)?;
-                let count = self.to_integer(&arg(0))?;
+                let count = self.coerce_integer(&arg(0))?;
                 if count < 0.0 || count.is_infinite() {
                     return Err(Error::range("invalid repeat count"));
                 }
@@ -272,11 +272,11 @@ impl Evaluator<'_> {
             }
             Native::StringPadStart | Native::StringPadEnd => {
                 let text = utf16(&self.this_text(&this)?);
-                let target = self.to_integer(&arg(0))?;
+                let target = self.coerce_integer(&arg(0))?;
                 let filler = if arg(1) == Value::Undefined {
                     vec![32u16]
                 } else {
-                    utf16(&self.to_text(&arg(1))?)
+                    utf16(&self.coerce_text(&arg(1))?)
                 };
                 if target <= text.len() as f64 || filler.is_empty() {
                     return Ok(Value::String(from_utf16(&text)));
@@ -296,7 +296,7 @@ impl Evaluator<'_> {
             Native::StringConcat => {
                 let mut text = self.this_text(&this)?;
                 for value in args {
-                    text.push_str(&self.to_text(value)?);
+                    text.push_str(&self.coerce_text(value)?);
                     if text.len() > MAX_STRING_BYTES {
                         return Err(Error::limit("string size"));
                     }
@@ -305,7 +305,7 @@ impl Evaluator<'_> {
             }
             Native::StringLocaleCompare => {
                 let left = self.this_text(&this)?;
-                let right = self.to_text(&arg(0))?;
+                let right = self.coerce_text(&arg(0))?;
                 Ok(Value::Number(match left.cmp(&right) {
                     std::cmp::Ordering::Less => -1.0,
                     std::cmp::Ordering::Equal => 0.0,
@@ -315,7 +315,7 @@ impl Evaluator<'_> {
             Native::StringNormalize => {
                 let text = self.this_text(&this)?;
                 if arg(0) != Value::Undefined {
-                    let form = self.to_text(&arg(0))?;
+                    let form = self.coerce_text(&arg(0))?;
                     if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
                         return Err(Error::range("invalid normalization form"));
                     }
@@ -365,7 +365,7 @@ impl Evaluator<'_> {
             }
             Native::NumberProtoToFixed => {
                 let number = self.this_number(&this)?;
-                let digits = self.to_integer(&arg(0))?;
+                let digits = self.coerce_integer(&arg(0))?;
                 if !(0.0..=100.0).contains(&digits) {
                     return Err(Error::range("toFixed digits out of range"));
                 }
@@ -383,7 +383,7 @@ impl Evaluator<'_> {
             }
             Native::NumberProtoToExponential => {
                 let number = self.this_number(&this)?;
-                let digits = self.to_integer(&arg(0))?;
+                let digits = self.coerce_integer(&arg(0))?;
                 if !number.is_finite() {
                     return Ok(Value::String(number_string(number)));
                 }
@@ -402,7 +402,7 @@ impl Evaluator<'_> {
                 if arg(0) == Value::Undefined || !number.is_finite() {
                     return Ok(Value::String(number_string(number)));
                 }
-                let precision = self.to_integer(&arg(0))?;
+                let precision = self.coerce_integer(&arg(0))?;
                 if !(1.0..=100.0).contains(&precision) {
                     return Err(Error::range("toPrecision digits out of range"));
                 }
@@ -453,18 +453,18 @@ impl Evaluator<'_> {
                 other => Ok(other),
             },
             Native::ParseInt => {
-                let text = self.to_text(&arg(0))?;
-                let radix = to_int32(self.to_number(&arg(1))?);
+                let text = self.coerce_text(&arg(0))?;
+                let radix = to_int32(self.coerce_number(&arg(1))?);
                 Ok(Value::Number(parse_int(&text, radix)))
             }
             Native::ParseFloat => {
-                let text = self.to_text(&arg(0))?;
+                let text = self.coerce_text(&arg(0))?;
                 Ok(Value::Number(parse_float(&text)))
             }
             Native::IsNaN => Ok(Value::Bool(number_arg(self, 0)?.is_nan())),
             Native::IsFinite => Ok(Value::Bool(number_arg(self, 0)?.is_finite())),
             Native::EncodeUriComponent | Native::EncodeUri => {
-                let text = self.to_text(&arg(0))?;
+                let text = self.coerce_text(&arg(0))?;
                 let keep = if native == Native::EncodeUri {
                     format!("{URI_RESERVED}{URI_UNESCAPED_MARKS}")
                 } else {
@@ -484,7 +484,7 @@ impl Evaluator<'_> {
                 Ok(Value::String(output))
             }
             Native::DecodeUriComponent | Native::DecodeUri => {
-                let text = self.to_text(&arg(0))?;
+                let text = self.coerce_text(&arg(0))?;
                 let keep = if native == Native::DecodeUri {
                     URI_RESERVED
                 } else {
@@ -534,7 +534,7 @@ impl Evaluator<'_> {
                     .map_err(|_| uri_error())
             }
             Native::Escape => {
-                let text = self.to_text(&arg(0))?;
+                let text = self.coerce_text(&arg(0))?;
                 let mut output = String::new();
                 for unit in text.encode_utf16() {
                     let ch = char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}');
@@ -549,7 +549,7 @@ impl Evaluator<'_> {
                 Ok(Value::String(output))
             }
             Native::Unescape => {
-                let text = utf16(&self.to_text(&arg(0))?);
+                let text = utf16(&self.coerce_text(&arg(0))?);
                 let mut output = Vec::new();
                 let mut index = 0;
                 while index < text.len() {
@@ -585,7 +585,7 @@ impl Evaluator<'_> {
             Native::MathMax | Native::MathHypot => {
                 let mut numbers = Vec::with_capacity(args.len());
                 for value in args {
-                    numbers.push(self.to_number(value)?);
+                    numbers.push(self.coerce_number(value)?);
                 }
                 Ok(Value::Number(if native == Native::MathMax {
                     let mut best = f64::NEG_INFINITY;
@@ -656,7 +656,7 @@ impl Evaluator<'_> {
                     Native::MathRound => {
                         if !x.is_finite() || x.fract() == 0.0 {
                             x
-                        } else if x < 0.0 && x >= -0.5 {
+                        } else if (-0.5..0.0).contains(&x) {
                             -0.0
                         } else {
                             (x + 0.5).floor()
@@ -702,7 +702,7 @@ impl Evaluator<'_> {
             Value::Null | Value::Undefined => Err(Error::type_error(
                 "String.prototype method called on null or undefined",
             )),
-            other => self.to_text(other),
+            other => self.coerce_text(other),
         }
     }
 
@@ -745,7 +745,7 @@ impl Evaluator<'_> {
                 if matches!(flags, Value::Undefined | Value::Null) {
                     return Err(Error::type_error("flags is null or undefined"));
                 }
-                if !self.to_text(&flags)?.contains('g') {
+                if !self.coerce_text(&flags)?.contains('g') {
                     return Err(Error::type_error(
                         "replaceAll must be called with a global RegExp",
                     ));
@@ -761,12 +761,12 @@ impl Evaluator<'_> {
             }
         }
         let text = self.this_text(&this)?;
-        let needle = self.to_text(&pattern)?;
+        let needle = self.coerce_text(&pattern)?;
         let callable = self.is_callable(&replacement);
         let template = if callable {
             String::new()
         } else {
-            self.to_text(&replacement)?
+            self.coerce_text(&replacement)?
         };
         let mut output = String::new();
         let mut last = 0;
@@ -793,7 +793,7 @@ impl Evaluator<'_> {
                         Value::String(text.clone()),
                     ],
                 )?;
-                output.push_str(&self.to_text(&result)?);
+                output.push_str(&self.coerce_text(&result)?);
             } else {
                 output.push_str(&expand_template(&template, matched, &text, position, &[]));
             }
@@ -964,7 +964,7 @@ impl Evaluator<'_> {
                     return Ok(Value::String("[object Object]".into()));
                 }
                 let separator = if native == Native::ArrayJoin && arg(0) != Value::Undefined {
-                    self.to_text(&arg(0))?
+                    self.coerce_text(&arg(0))?
                 } else {
                     ",".to_owned()
                 };
@@ -980,7 +980,7 @@ impl Evaluator<'_> {
                     }
                     let item = self.get_index(&this, index)?;
                     if !matches!(item, Value::Undefined | Value::Null) {
-                        output.push_str(&self.to_text(&item)?);
+                        output.push_str(&self.coerce_text(&item)?);
                     }
                     if output.len() > MAX_STRING_BYTES {
                         return Err(Error::limit("string size"));
@@ -1009,7 +1009,9 @@ impl Evaluator<'_> {
                 let delete = match args.len() {
                     0 => 0,
                     1 => items.len() - start,
-                    _ => self.to_integer(&args[1])?.clamp(0.0, length - start as f64) as usize,
+                    _ => self
+                        .coerce_integer(&args[1])?
+                        .clamp(0.0, length - start as f64) as usize,
                 };
                 let inserted: Vec<Option<Value>> = args.iter().skip(2).cloned().map(Some).collect();
                 let removed: Vec<Value> = items
@@ -1080,7 +1082,7 @@ impl Evaluator<'_> {
                 let target = arg(0);
                 if native == Native::ArrayLastIndexOf {
                     let from = if args.len() > 1 {
-                        let relative = self.to_integer(&args[1])?;
+                        let relative = self.coerce_integer(&args[1])?;
                         if relative < 0.0 {
                             length as f64 + relative
                         } else {
@@ -1126,7 +1128,7 @@ impl Evaluator<'_> {
             }
             Native::ArrayAt => {
                 let length = self.length_of(&this)? as f64;
-                let relative = self.to_integer(&arg(0))?;
+                let relative = self.coerce_integer(&arg(0))?;
                 let index = if relative < 0.0 {
                     length + relative
                 } else {
@@ -1170,7 +1172,7 @@ impl Evaluator<'_> {
                 } else if arg(0) == Value::Undefined {
                     (1.0, None)
                 } else {
-                    (self.to_integer(&arg(0))?, None)
+                    (self.coerce_integer(&arg(0))?, None)
                 };
                 let mut output = Vec::new();
                 self.flatten_into(&this, depth, &mapper, arg(1), &mut output)?;
@@ -1365,8 +1367,8 @@ impl Evaluator<'_> {
         while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
             self.step()?;
             let order = if *comparator == Value::Undefined {
-                let a = self.to_text(a)?;
-                let b = self.to_text(b)?;
+                let a = self.coerce_text(a)?;
+                let b = self.coerce_text(b)?;
                 utf16_compare(&a, &b) as i32 as f64
             } else {
                 let result = self.invoke(
@@ -1374,7 +1376,7 @@ impl Evaluator<'_> {
                     Value::Undefined,
                     &[a.clone(), b.clone()],
                 )?;
-                self.to_number(&result)?
+                self.coerce_number(&result)?
             };
             if order > 0.0 {
                 merged.extend(right.next());

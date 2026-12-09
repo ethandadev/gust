@@ -141,8 +141,8 @@ impl Evaluator<'_> {
         }
     }
 
-    fn to_length(&mut self, value: &Value) -> Result<usize, Error> {
-        let number = self.to_integer(value)?;
+    fn coerce_length(&mut self, value: &Value) -> Result<usize, Error> {
+        let number = self.coerce_integer(value)?;
         Ok(number.clamp(0.0, MAX_LENGTH) as usize)
     }
 
@@ -204,7 +204,7 @@ impl Evaluator<'_> {
     ) -> Result<Value, Error> {
         let source = match pattern {
             Value::Undefined => String::new(),
-            other => self.to_text(other)?,
+            other => self.coerce_text(other)?,
         };
         self.new_regex(source, flags.unwrap_or("").to_owned())
     }
@@ -222,7 +222,7 @@ impl Evaluator<'_> {
         let (regex, flags) = self.regexp_parts(id)?;
         let target = Value::Object(id);
         let stored = self.get_property(&target, "lastIndex")?;
-        let last = self.to_length(&stored)?;
+        let last = self.coerce_length(&stored)?;
         let stateful = flags.global || flags.sticky;
         let start = if stateful { last } else { 0 };
         if start > units.len() {
@@ -361,7 +361,7 @@ impl Evaluator<'_> {
 
     fn flags_of(&mut self, rx: &Value) -> Result<String, Error> {
         let flags = self.get_property(rx, "flags")?;
-        self.to_text(&flags)
+        self.coerce_text(&flags)
     }
 
     fn advance_last_index(
@@ -371,7 +371,7 @@ impl Evaluator<'_> {
         unicode: bool,
     ) -> Result<(), Error> {
         let stored = self.get_property(rx, "lastIndex")?;
-        let index = self.to_length(&stored)?;
+        let index = self.coerce_length(&stored)?;
         self.set_property(
             rx,
             "lastIndex",
@@ -388,13 +388,13 @@ impl Evaluator<'_> {
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Undefined);
         match native {
             Native::RegExpExec => {
-                let text = self.to_text(&arg(0))?;
+                let text = self.coerce_text(&arg(0))?;
                 let units = units_of(&text);
                 self.builtin_exec(&this, &text, &units)
             }
             Native::RegExpTest => {
                 self.require_receiver(&this, "RegExp.prototype.test")?;
-                let text = self.to_text(&arg(0))?;
+                let text = self.coerce_text(&arg(0))?;
                 let units = units_of(&text);
                 if let Some(id) = self.has_builtin_exec(&this)? {
                     return Ok(Value::Bool(self.match_at_last_index(id, &units)?.is_some()));
@@ -406,7 +406,7 @@ impl Evaluator<'_> {
             Native::RegExpToString => {
                 self.require_receiver(&this, "RegExp.prototype.toString")?;
                 let source = self.get_property(&this, "source")?;
-                let source = self.to_text(&source)?;
+                let source = self.coerce_text(&source)?;
                 let flags = self.flags_of(&this)?;
                 Ok(Value::String(format!("/{source}/{flags}")))
             }
@@ -433,7 +433,7 @@ impl Evaluator<'_> {
                         if matches!(flag_text, Value::Undefined | Value::Null) {
                             return Err(Error::type_error("flags is null or undefined"));
                         }
-                        if !self.to_text(&flag_text)?.contains('g') {
+                        if !self.coerce_text(&flag_text)?.contains('g') {
                             return Err(Error::type_error("matchAll requires a global RegExp"));
                         }
                     }
@@ -441,7 +441,7 @@ impl Evaluator<'_> {
                         return self.invoke(method, pattern, &[this]);
                     }
                 }
-                let text = self.to_text(&this)?;
+                let text = self.coerce_text(&this)?;
                 let regexp = self.create_regexp(&pattern, flags)?;
                 let method =
                     self.get_key(&regexp, &Value::Symbol(id, Some(format!("Symbol.{name}"))))?;
@@ -453,7 +453,7 @@ impl Evaluator<'_> {
 
     fn regexp_match(&mut self, rx: Value, string: Value) -> Result<Value, Error> {
         self.require_receiver(&rx, "RegExp.prototype[Symbol.match]")?;
-        let text = self.to_text(&string)?;
+        let text = self.coerce_text(&string)?;
         let units = units_of(&text);
         let flags = self.flags_of(&rx)?;
         if !flags.contains('g') {
@@ -482,7 +482,7 @@ impl Evaluator<'_> {
                     break;
                 }
                 let first = self.get_property(&result, "0")?;
-                let first = self.to_text(&first)?;
+                let first = self.coerce_text(&first)?;
                 if first.is_empty() {
                     self.advance_last_index(&rx, &units, unicode)?;
                 }
@@ -500,7 +500,7 @@ impl Evaluator<'_> {
 
     fn regexp_match_all(&mut self, rx: Value, string: Value) -> Result<Value, Error> {
         self.require_receiver(&rx, "RegExp.prototype[Symbol.matchAll]")?;
-        let text = self.to_text(&string)?;
+        let text = self.coerce_text(&string)?;
         let units = units_of(&text);
         let flags = self.flags_of(&rx)?;
         let constructor = Value::Object(ObjectId {
@@ -509,7 +509,7 @@ impl Evaluator<'_> {
         });
         let matcher = self.construct(constructor, &[rx.clone(), Value::String(flags.clone())])?;
         let stored = self.get_property(&rx, "lastIndex")?;
-        let last = self.to_length(&stored)?;
+        let last = self.coerce_length(&stored)?;
         self.set_property(&matcher, "lastIndex", Value::Number(last as f64))?;
         let global = flags.contains('g');
         let unicode = flags.contains('u') || flags.contains('v');
@@ -528,7 +528,7 @@ impl Evaluator<'_> {
                 break;
             }
             let first = self.get_property(&result, "0")?;
-            if self.to_text(&first)?.is_empty() {
+            if self.coerce_text(&first)?.is_empty() {
                 self.advance_last_index(&matcher, &units, unicode)?;
             }
         }
@@ -539,7 +539,7 @@ impl Evaluator<'_> {
 
     fn regexp_search(&mut self, rx: Value, string: Value) -> Result<Value, Error> {
         self.require_receiver(&rx, "RegExp.prototype[Symbol.search]")?;
-        let text = self.to_text(&string)?;
+        let text = self.coerce_text(&string)?;
         let units = units_of(&text);
         let previous = self.get_property(&rx, "lastIndex")?;
         if !stdlib::same_value(&previous, &Value::Number(0.0)) {
@@ -601,17 +601,17 @@ impl Evaluator<'_> {
                 break;
             }
             let length = self.get_property(&result, "length")?;
-            let length = self.to_length(&length)?;
+            let length = self.coerce_length(&length)?;
             let first = self.get_property(&result, "0")?;
-            let matched = self.to_text(&first)?;
+            let matched = self.coerce_text(&first)?;
             let index = self.get_property(&result, "index")?;
-            let position = (self.to_integer(&index)?.max(0.0) as usize).min(units.len());
+            let position = (self.coerce_integer(&index)?.max(0.0) as usize).min(units.len());
             let mut captures = Vec::new();
             for number in 1..length.min(MAX_PROPERTIES) {
                 let capture = self.get_property(&result, &number.to_string())?;
                 captures.push(match capture {
                     Value::Undefined => None,
-                    other => Some(self.to_text(&other)?),
+                    other => Some(self.coerce_text(&other)?),
                 });
             }
             let named = self.get_property(&result, "groups")?;
@@ -642,13 +642,13 @@ impl Evaluator<'_> {
         replacement: Value,
     ) -> Result<Value, Error> {
         self.require_receiver(&rx, "RegExp.prototype[Symbol.replace]")?;
-        let text = self.to_text(&string)?;
+        let text = self.coerce_text(&string)?;
         let units = units_of(&text);
         let callable = self.is_callable(&replacement);
         let template = if callable {
             String::new()
         } else {
-            self.to_text(&replacement)?
+            self.coerce_text(&replacement)?
         };
         let flags = self.flags_of(&rx)?;
         let global = flags.contains('g');
@@ -673,7 +673,7 @@ impl Evaluator<'_> {
                     call_args.push(hit.named.clone());
                 }
                 let result = self.invoke(replacement.clone(), Value::Undefined, &call_args)?;
-                self.to_text(&result)?
+                self.coerce_text(&result)?
             } else {
                 self.substitute(&template, &hit, &units)?
             };
@@ -765,7 +765,7 @@ impl Evaluator<'_> {
                                 chars[index + 2..index + 2 + length].iter().collect();
                             let value = self.get_property(groups, &name)?;
                             if value != Value::Undefined {
-                                output.push_str(&self.to_text(&value)?);
+                                output.push_str(&self.coerce_text(&value)?);
                             }
                             index += 3 + length;
                         }
@@ -782,13 +782,13 @@ impl Evaluator<'_> {
 
     fn regexp_split(&mut self, rx: Value, string: Value, limit: Value) -> Result<Value, Error> {
         self.require_receiver(&rx, "RegExp.prototype[Symbol.split]")?;
-        let text = self.to_text(&string)?;
+        let text = self.coerce_text(&string)?;
         let units = units_of(&text);
         let flags = self.flags_of(&rx)?;
         let unicode = flags.contains('u') || flags.contains('v');
         let limit = match limit {
             Value::Undefined => u32::MAX as usize,
-            other => to_uint32(self.to_number(&other)?) as usize,
+            other => to_uint32(self.coerce_number(&other)?) as usize,
         };
         let mut pieces: Vec<Value> = Vec::new();
         if limit == 0 {
@@ -875,7 +875,7 @@ impl Evaluator<'_> {
                 continue;
             }
             let stored = self.get_property(&splitter, "lastIndex")?;
-            let end = self.to_length(&stored)?.min(size);
+            let end = self.coerce_length(&stored)?.min(size);
             if end == p {
                 q = advance(&units, q, unicode);
                 continue;
@@ -886,7 +886,7 @@ impl Evaluator<'_> {
             }
             p = end;
             let length = self.get_property(&result, "length")?;
-            let length = self.to_length(&length)?;
+            let length = self.coerce_length(&length)?;
             for number in 1..length.min(MAX_PROPERTIES) {
                 pieces.push(self.get_property(&result, &number.to_string())?);
                 if pieces.len() == limit {

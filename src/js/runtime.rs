@@ -1922,7 +1922,7 @@ impl<'a> Evaluator<'a> {
                 let mut output = String::new();
                 for (text, expr) in parts {
                     let value = self.expression(expr, frame)?;
-                    let value = self.to_text(&value)?;
+                    let value = self.coerce_text(&value)?;
                     if output
                         .len()
                         .saturating_add(text.len())
@@ -2056,7 +2056,7 @@ impl<'a> Evaluator<'a> {
             ExprKind::Update(step, prefix, operand) => {
                 let reference = self.reference(operand, frame)?;
                 let before = self.read(&reference)?;
-                let before = self.to_number(&before)?;
+                let before = self.coerce_number(&before)?;
                 let after = before + f64::from(*step);
                 self.write(&reference, Value::Number(after))?;
                 Ok(Value::Number(if *prefix { after } else { before }))
@@ -2216,10 +2216,10 @@ impl<'a> Evaluator<'a> {
         };
         Ok(match op {
             Unary::Not => Value::Bool(!value.is_truthy()),
-            Unary::Plus => Value::Number(self.to_number(&value)?),
-            Unary::Minus => Value::Number(-self.to_number(&value)?),
+            Unary::Plus => Value::Number(self.coerce_number(&value)?),
+            Unary::Minus => Value::Number(-self.coerce_number(&value)?),
             Unary::BitNot => {
-                let number = self.to_number(&value)?;
+                let number = self.coerce_number(&value)?;
                 Value::Number(f64::from(!(to_uint32(number) as i32)))
             }
             Unary::Typeof => Value::String(self.type_name(&value)?.into()),
@@ -2984,18 +2984,18 @@ impl<'a> Evaluator<'a> {
                     is_object(a) && !is_object(b) && !matches!(b, Value::Null | Value::Undefined)
                 };
                 if object_vs_primitive(&left, &right) {
-                    let left = self.to_primitive(&left, native::Hint::Default)?;
+                    let left = self.coerce_primitive(&left, native::Hint::Default)?;
                     Ok((left, right))
                 } else if object_vs_primitive(&right, &left) {
-                    let right = self.to_primitive(&right, native::Hint::Default)?;
+                    let right = self.coerce_primitive(&right, native::Hint::Default)?;
                     Ok((left, right))
                 } else {
                     Ok((left, right))
                 }
             }
             Binary::Add => {
-                let left = self.to_primitive(&left, native::Hint::Default)?;
-                let right = self.to_primitive(&right, native::Hint::Default)?;
+                let left = self.coerce_primitive(&left, native::Hint::Default)?;
+                let right = self.coerce_primitive(&right, native::Hint::Default)?;
                 if matches!(left, Value::Symbol(..)) || matches!(right, Value::Symbol(..)) {
                     return Err(Error::type_error(
                         "cannot convert a symbol to a string or number",
@@ -3004,16 +3004,16 @@ impl<'a> Evaluator<'a> {
                 Ok((left, right))
             }
             Binary::Less | Binary::LessEqual | Binary::Greater | Binary::GreaterEqual => {
-                let left = self.to_primitive(&left, native::Hint::Number)?;
-                let right = self.to_primitive(&right, native::Hint::Number)?;
+                let left = self.coerce_primitive(&left, native::Hint::Number)?;
+                let right = self.coerce_primitive(&right, native::Hint::Number)?;
                 if matches!(left, Value::Symbol(..)) || matches!(right, Value::Symbol(..)) {
                     return Err(Error::type_error("cannot convert a symbol to a number"));
                 }
                 Ok((left, right))
             }
             _ => {
-                let left = Value::Number(self.to_number(&left)?);
-                let right = Value::Number(self.to_number(&right)?);
+                let left = Value::Number(self.coerce_number(&left)?);
+                let right = Value::Number(self.coerce_number(&right)?);
                 Ok((left, right))
             }
         }
@@ -3027,10 +3027,7 @@ impl<'a> Evaluator<'a> {
         let statements = parser::parse(source, "").map_err(|error| match error.kind {
             Failure::Syntax => Error::runtime(
                 "SyntaxError",
-                error
-                    .message
-                    .trim_start_matches(|c| c == ':' || c == ' ')
-                    .to_owned(),
+                error.message.trim_start_matches([':', ' ']).to_owned(),
             ),
             _ => error,
         })?;
@@ -3785,16 +3782,16 @@ impl<'a> Evaluator<'a> {
         match builtin {
             Builtin::Number => match args.first() {
                 None => Ok(Value::Number(0.0)),
-                Some(value) => Ok(Value::Number(self.to_number(value)?)),
+                Some(value) => Ok(Value::Number(self.coerce_number(value)?)),
             },
             Builtin::Boolean => Ok(Value::Bool(args.first().is_some_and(Value::is_truthy))),
             Builtin::FunctionConstructor => {
                 let mut parameters = Vec::new();
                 for value in args.iter().take(args.len().saturating_sub(1)) {
-                    parameters.push(self.to_text(value)?);
+                    parameters.push(self.coerce_text(value)?);
                 }
                 let body = match args.last() {
-                    Some(value) => self.to_text(value)?,
+                    Some(value) => self.coerce_text(value)?,
                     None => String::new(),
                 };
                 let source = format!(
@@ -4290,26 +4287,26 @@ impl<'a> Evaluator<'a> {
                         (source.clone(), flags.clone())
                     } else if self.is_regexp(&pattern)? {
                         let source = self.get_property(&pattern, "source")?;
-                        let source = self.to_text(&source)?;
+                        let source = self.coerce_text(&source)?;
                         let flags = if flags_argument == Value::Undefined {
                             let flags = self.get_property(&pattern, "flags")?;
-                            self.to_text(&flags)?
+                            self.coerce_text(&flags)?
                         } else {
                             String::new()
                         };
                         (source, flags)
                     } else {
-                        (self.to_text(&pattern)?, String::new())
+                        (self.coerce_text(&pattern)?, String::new())
                     }
                 } else if matches!(pattern, Value::Undefined) {
                     (String::new(), String::new())
                 } else {
-                    (self.to_text(&pattern)?, String::new())
+                    (self.coerce_text(&pattern)?, String::new())
                 };
                 let flags = if flags_argument == Value::Undefined {
                     old_flags
                 } else {
-                    self.to_text(&flags_argument)?
+                    self.coerce_text(&flags_argument)?
                 };
                 self.new_regex(source, flags)
             }
@@ -4679,7 +4676,7 @@ impl<'a> Evaluator<'a> {
                 let target = args.first().unwrap_or(&Value::Undefined);
                 let key = args.get(1).unwrap_or(&Value::Undefined);
                 if let Some((_, proxy_target, handler)) = self.proxy_of(target)? {
-                    let key = self.to_property_key(key)?;
+                    let key = self.coerce_property_key(key)?;
                     return self.proxy_get_own_property_descriptor(proxy_target, handler, &key);
                 }
                 let key_name = self.realm.property_name(key);
@@ -4797,7 +4794,7 @@ impl<'a> Evaluator<'a> {
                     ));
                 };
                 if let Some((proxy_target, handler)) = self.proxy_ref(*target)? {
-                    let key = self.to_property_key(args.get(1).unwrap_or(&Value::Undefined))?;
+                    let key = self.coerce_property_key(args.get(1).unwrap_or(&Value::Undefined))?;
                     let descriptor = args.get(2).cloned().unwrap_or(Value::Undefined);
                     self.proxy_define_property(proxy_target, handler, &key, &descriptor)?;
                     return Ok(Value::Object(*target));

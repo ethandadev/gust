@@ -34,7 +34,7 @@ impl Evaluator<'_> {
                 let object = self.realm.new_object(ObjectKind::Ordinary)?;
                 for entry in self.spread_values(arg(0))? {
                     let key = self.get_index(&entry, 0)?;
-                    let key = self.to_property_key(&key)?;
+                    let key = self.coerce_property_key(&key)?;
                     let value = self.get_index(&entry, 1)?;
                     self.define_data(&object, &key, value, true)?;
                 }
@@ -118,7 +118,7 @@ impl Evaluator<'_> {
                 Ok(target)
             }
             Native::ObjectHasOwn => {
-                let key = self.to_property_key(&arg(1))?;
+                let key = self.coerce_property_key(&arg(1))?;
                 self.call_builtin(Builtin::ObjectHasOwnProperty, arg(0), &[key])
             }
             Native::ObjectGetOwnPropertyDescriptors => {
@@ -149,7 +149,7 @@ impl Evaluator<'_> {
                 }
             }
             Native::ObjectProtoPropertyIsEnumerable => {
-                let key = self.to_property_key(&arg(0))?.to_js_string();
+                let key = self.coerce_property_key(&arg(0))?.to_js_string();
                 let Value::Object(id) = this else {
                     return Ok(Value::Bool(false));
                 };
@@ -243,17 +243,17 @@ impl Evaluator<'_> {
             }
             Native::ReflectDeleteProperty => {
                 self.require_object(&arg(0), "Reflect.deleteProperty")?;
-                let key = self.to_property_key(&arg(1))?;
+                let key = self.coerce_property_key(&arg(1))?;
                 Ok(Value::Bool(self.delete_key(&arg(0), &key)?))
             }
             Native::ReflectGet => {
                 self.require_object(&arg(0), "Reflect.get")?;
-                let key = self.to_property_key(&arg(1))?;
+                let key = self.coerce_property_key(&arg(1))?;
                 self.get_key(&arg(0), &key)
             }
             Native::ReflectGetOwnPropertyDescriptor => {
                 self.require_object(&arg(0), "Reflect.getOwnPropertyDescriptor")?;
-                let key = self.to_property_key(&arg(1))?;
+                let key = self.coerce_property_key(&arg(1))?;
                 self.call_builtin(
                     Builtin::ObjectGetOwnPropertyDescriptor,
                     Value::Undefined,
@@ -266,7 +266,7 @@ impl Evaluator<'_> {
             }
             Native::ReflectHas => {
                 self.require_object(&arg(0), "Reflect.has")?;
-                let key = self.to_property_key(&arg(1))?;
+                let key = self.coerce_property_key(&arg(1))?;
                 Ok(Value::Bool(self.has_key(&arg(0), &key)?))
             }
             Native::ReflectIsExtensible => {
@@ -285,7 +285,7 @@ impl Evaluator<'_> {
             }
             Native::ReflectSet => {
                 self.require_object(&arg(0), "Reflect.set")?;
-                let key = self.to_property_key(&arg(1))?;
+                let key = self.coerce_property_key(&arg(1))?;
                 match self.set_key(&arg(0), &key, arg(2)) {
                     Ok(()) => Ok(Value::Bool(true)),
                     Err(Error {

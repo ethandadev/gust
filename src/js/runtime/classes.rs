@@ -426,24 +426,19 @@ impl Evaluator<'_> {
             return Ok(Value::Undefined);
         };
         let mut current = self.realm.objects[self.realm.check_object(home)?].prototype;
-        let name = Some(self.realm.property_name(&key));
+        let name = self.realm.property_name(&key);
         while let Some(id) = current {
             let object = &self.realm.objects[self.realm.check_object(id)?];
-            match &name {
-                Some(name) => {
-                    if let Some((getter, _)) = object.accessors.get(name) {
-                        let getter = getter.clone();
-                        return if getter == Value::Undefined {
-                            Ok(Value::Undefined)
-                        } else {
-                            self.invoke(getter, this.clone(), &[])
-                        };
-                    }
-                    if let Some(value) = object.properties.get(name) {
-                        return Ok(value.clone());
-                    }
-                }
-                None => {}
+            if let Some((getter, _)) = object.accessors.get(&name) {
+                let getter = getter.clone();
+                return if getter == Value::Undefined {
+                    Ok(Value::Undefined)
+                } else {
+                    self.invoke(getter, this.clone(), &[])
+                };
+            }
+            if let Some(value) = object.properties.get(&name) {
+                return Ok(value.clone());
             }
             current = object.prototype;
         }
