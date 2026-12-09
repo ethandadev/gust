@@ -9,7 +9,6 @@ use super::promise::Reaction;
 use super::*;
 
 const MAX_LIVE_TASKS: usize = 2048;
-const COROUTINE_RESERVE: usize = 96 * 1024;
 
 pub(super) type TaskId = usize;
 
@@ -71,7 +70,7 @@ pub(super) struct Task {
 fn task_entry(task: *mut Task) {
     // SAFETY: the task is boxed in the realm's task table and is not freed while its
     // body runs; the realm and host pointers were stored by the resuming evaluator.
-    let (realm, host, work, calls, nesting, steps, floor) = unsafe {
+    let (realm, host, work, calls, nesting, steps) = unsafe {
         let task = &mut *task;
         task.inbox.take();
         (
@@ -81,16 +80,12 @@ fn task_entry(task: *mut Task) {
             task.base_calls,
             task.base_nesting,
             task.steps,
-            task.coroutine
-                .as_ref()
-                .map_or(0, |coroutine| coroutine.stack_base()),
         )
     };
     let mut evaluator = Evaluator::new(realm, host);
     evaluator.steps = steps;
     evaluator.calls = calls;
     evaluator.nesting = nesting;
-    evaluator.stack_floor = floor + COROUTINE_RESERVE;
     evaluator.task = Some(task);
     let result = evaluator.run_work(work);
     let steps = evaluator.steps;

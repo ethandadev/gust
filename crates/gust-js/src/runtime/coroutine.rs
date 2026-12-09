@@ -94,8 +94,13 @@ thread_local! {
 
 const MAX_POOLED_STACKS: usize = 32;
 
-pub(super) struct Coroutine {
+/// Native stack kept free below a generator's coroutine stack for code that cannot check.
+const GENERATOR_RESERVE: usize = 96 * 1024;
+
+pub(crate) struct Coroutine {
     stack: Box<[u8]>,
+    /// Bytes at the low end of the stack that recursion must not enter.
+    reserve: usize,
     /// Saved stack pointer of the suspended side that is not currently running.
     coroutine_sp: *mut u8,
     caller_sp: *mut u8,
@@ -141,6 +146,7 @@ impl Coroutine {
             stack: STACK_POOL
                 .with(|pool| pool.borrow_mut().pop())
                 .unwrap_or_else(|| vec![0u8; STACK_SIZE].into_boxed_slice()),
+            reserve: GENERATOR_RESERVE,
             coroutine_sp: std::ptr::null_mut(),
             caller_sp: std::ptr::null_mut(),
             entry: Some(entry),
@@ -150,12 +156,34 @@ impl Coroutine {
         })
     }
 
+    /// A coroutine with its own stack of `size` bytes and no body yet; see [`Self::restart`].
+    pub(crate) fn with_stack(size: usize, reserve: usize) -> Box<Self> {
+        Box::new(Self {
+            stack: vec![0u8; size].into_boxed_slice(),
+            reserve,
+            coroutine_sp: std::ptr::null_mut(),
+            caller_sp: std::ptr::null_mut(),
+            entry: None,
+            finished: true,
+            started: true,
+            panic: None,
+        })
+    }
+
+    /// Prepares a finished coroutine to run `entry` from the top of its stack again.
+    pub(crate) fn restart(&mut self, entry: Box<dyn FnOnce()>) {
+        self.entry = Some(entry);
+        self.finished = false;
+        self.started = false;
+        self.panic = None;
+    }
+
     /// Lowest address of the coroutine stack, for stack overflow checks.
-    pub(super) fn stack_base(&self) -> usize {
+    pub(crate) fn stack_base(&self) -> usize {
         self.stack.as_ptr() as usize
     }
 
-    pub(super) fn is_finished(&self) -> bool {
+    pub(crate) fn is_finished(&self) -> bool {
         self.finished
     }
 
@@ -196,13 +224,15 @@ impl Coroutine {
     }
 
     /// Runs the coroutine until it suspends or finishes.
-    pub(super) fn resume(&mut self) {
+    pub(crate) fn resume(&mut self) {
         assert!(!self.finished, "resumed a finished coroutine");
         if !self.started {
             self.prepare();
         }
+        let previous = crate::stack::set_floor(self.stack_base() + self.reserve);
         // SAFETY: `coroutine_sp` was produced by `prepare` or a previous `suspend`.
         unsafe { gust_coroutine_switch(&mut self.caller_sp, self.coroutine_sp) };
+        crate::stack::set_floor(previous);
         if let Some(payload) = self.panic.take() {
             resume_unwind(payload);
         }

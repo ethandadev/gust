@@ -5,6 +5,7 @@ mod parser;
 mod radix;
 mod regex;
 mod runtime;
+mod stack;
 
 use std::cell::RefCell;
 use std::fmt::{self, Display, Formatter};
@@ -21,8 +22,12 @@ pub fn module_dependencies(source: &str) -> Result<Vec<String>, Error> {
         .collect())
 }
 
-const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_NESTING: usize = 64;
+const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Deepest syntactic nesting (blocks, parentheses, calls, literals) the parser accepts.
+/// Together with [`stack::remaining`] this bounds parser recursion on any thread.
+const MAX_NESTING: usize = 512;
+/// Tallest expression tree (a long `a + b + c ...` chain is as tall as it is long).
+const MAX_EXPRESSION_HEIGHT: usize = 4096;
 const MAX_STEPS: usize = 3_000_000;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
 

@@ -104,6 +104,10 @@ pub(super) fn install(
 impl Realm {
     /// Runs queued microtasks in FIFO order at a host task boundary.
     pub fn drain_jobs(&mut self, host: &mut impl Host) -> Vec<Error> {
+        crate::stack::with_large_stack(|| self.drain_jobs_on_engine_stack(host))
+    }
+
+    fn drain_jobs_on_engine_stack(&mut self, host: &mut impl Host) -> Vec<Error> {
         let mut evaluator = Evaluator::new(self, host);
         let mut errors = Vec::new();
         let mut checkpoint_steps = MAX_STEPS;

@@ -111,16 +111,20 @@ pub(super) struct Token {
 
 // Large minified bundles have a high token-to-byte ratio. Keep token allocation
 // bounded independently of the source and execution limits.
-const MAX_TOKENS: usize = 131_072;
+const MAX_TOKENS: usize = 4_000_000;
 
 pub(super) fn tokenize(source: &str) -> Result<Vec<Token>, Error> {
+    tokenize_limited(source, MAX_TOKENS)
+}
+
+pub(super) fn tokenize_limited(source: &str, max_tokens: usize) -> Result<Vec<Token>, Error> {
     let mut lexer = Lexer { source, cursor: 0 };
     let mut tokens = Vec::new();
     let mut regex_allowed = true;
     let mut parens = Vec::new();
     let mut templates: Vec<usize> = Vec::new();
     loop {
-        if tokens.len() == MAX_TOKENS {
+        if tokens.len() == max_tokens {
             return Err(Error::limit("token count"));
         }
         let mut token = lexer.token(regex_allowed)?;

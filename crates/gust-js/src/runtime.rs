@@ -23,8 +23,6 @@ const MAX_PROPERTIES: usize = 65_536;
 const MAX_STORAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CALL_DEPTH: usize = 400;
 const MAX_EXECUTION_NESTING: usize = 6_000;
-/// Native stack kept free for the host and for unwinding when scripts recurse.
-const STACK_RESERVE: usize = 256 * 1024;
 
 static SYMBOL_REGISTRY: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
@@ -49,7 +47,7 @@ mod async_function;
 
 mod binary;
 mod classes;
-mod coroutine;
+pub(crate) mod coroutine;
 mod date;
 mod iterators;
 mod json;
@@ -421,6 +419,15 @@ impl Realm {
         url: &str,
         host: &mut impl Host,
     ) -> Result<Value, Error> {
+        crate::stack::with_large_stack(|| self.eval_on_engine_stack(source, url, host))
+    }
+
+    fn eval_on_engine_stack(
+        &mut self,
+        source: &str,
+        url: &str,
+        host: &mut impl Host,
+    ) -> Result<Value, Error> {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(Error::limit("source size"));
         }
@@ -449,7 +456,9 @@ impl Realm {
         if arguments.len() > MAX_PROPERTIES {
             return Err(Error::limit("call arguments"));
         }
-        Evaluator::new(self, host).invoke(function, receiver, arguments)
+        crate::stack::with_large_stack(|| {
+            Evaluator::new(self, host).invoke(function, receiver, arguments)
+        })
     }
 
     /// Allocates a plain JavaScript object with the supplied own data properties.
@@ -1047,8 +1056,6 @@ struct Evaluator<'a> {
     steps: usize,
     calls: usize,
     nesting: usize,
-    /// Lowest stack address the interpreter may use before it throws a RangeError.
-    stack_floor: usize,
     /// Callee and `new.target` of the construction about to start a function frame.
     construct_info: Option<(Value, Value)>,
     /// Whether the running code is strict mode code.
@@ -1056,34 +1063,6 @@ struct Evaluator<'a> {
     /// The suspendable task whose body this evaluator runs on a coroutine stack.
     task: Option<*mut task::Task>,
     async_generator: bool,
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn pthread_self() -> usize;
-    fn pthread_get_stackaddr_np(thread: usize) -> usize;
-    fn pthread_get_stacksize_np(thread: usize) -> usize;
-}
-
-/// Address below which the current thread's stack is considered exhausted.
-fn stack_floor() -> usize {
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: these queries only read the calling thread's own stack bounds.
-        let (top, size) = unsafe {
-            let thread = pthread_self();
-            (
-                pthread_get_stackaddr_np(thread),
-                pthread_get_stacksize_np(thread),
-            )
-        };
-        if top != 0 && size != 0 {
-            let reserve = STACK_RESERVE.min(size / 4);
-            return top.saturating_sub(size).saturating_add(reserve);
-        }
-    }
-    let marker = 0u8;
-    (&marker as *const u8 as usize).saturating_sub(512 * 1024)
 }
 
 impl<'a> Evaluator<'a> {
@@ -1094,7 +1073,6 @@ impl<'a> Evaluator<'a> {
             steps: MAX_STEPS,
             calls: 0,
             nesting: 0,
-            stack_floor: stack_floor(),
             construct_info: None,
             strict: false,
             task: None,
@@ -1111,10 +1089,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn nested<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        let marker = 0u8;
-        if self.nesting >= MAX_EXECUTION_NESTING
-            || (&marker as *const u8 as usize) < self.stack_floor
-        {
+        if self.nesting >= MAX_EXECUTION_NESTING || !crate::stack::remaining() {
             return Err(Error::range("Maximum call stack size exceeded"));
         }
         self.nesting += 1;

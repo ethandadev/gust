@@ -5,6 +5,7 @@
 use gust_js::{Realm, Value};
 
 mod lexing;
+mod limits;
 
 /// Evaluates `source` in a fresh realm and returns the completion value.
 pub fn run(source: &str) -> Value {

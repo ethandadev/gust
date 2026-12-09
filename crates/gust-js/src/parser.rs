@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::lexer::{tokenize, Tag, Token};
-use super::{Error, Value, MAX_NESTING};
+use super::{Error, Value, MAX_EXPRESSION_HEIGHT, MAX_NESTING};
 
 pub(super) enum Stmt {
     Empty,
@@ -193,7 +193,7 @@ impl Expr {
     }
 
     fn enclosing(kind: ExprKind, child_height: usize) -> Result<Self, Error> {
-        if child_height >= MAX_NESTING {
+        if child_height >= MAX_EXPRESSION_HEIGHT {
             return Err(Error::limit("expression depth"));
         }
         Ok(Self {
@@ -2846,7 +2846,7 @@ impl<'a> Parser<'a> {
     }
 
     fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        if self.depth >= MAX_NESTING {
+        if self.depth >= MAX_NESTING || !crate::stack::remaining() {
             return Err(Error::limit("parser nesting"));
         }
         self.depth += 1;

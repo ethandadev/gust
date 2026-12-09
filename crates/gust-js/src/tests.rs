@@ -540,14 +540,14 @@ fn reports_errors_and_bounds_work() {
         assert!(error.to_string().contains(message), "{source}: {error}");
     }
 
-    let nested = format!("{}0{}", "(".repeat(1024), ")".repeat(1024));
+    let nested = format!("{}0{}", "(".repeat(2048), ")".repeat(2048));
     assert!(realm
         .eval(&nested, &mut ())
         .unwrap_err()
         .to_string()
         .contains("nesting"));
     assert!(realm
-        .eval(&"1+".repeat(512), &mut ())
+        .eval(&"1+".repeat(super::MAX_EXPRESSION_HEIGHT + 1), &mut ())
         .unwrap_err()
         .to_string()
         .contains("expression depth"));
@@ -670,8 +670,10 @@ fn float32_arrays_are_mutable_and_visible_to_host_calls() {
 
 #[test]
 fn token_limit_is_bounded() {
-    assert!(super::lexer::tokenize(&";".repeat(131_071)).is_ok());
-    assert!(super::lexer::tokenize(&";".repeat(131_072)).is_err());
+    assert!(super::lexer::tokenize_limited(&";".repeat(999), 1000).is_ok());
+    assert!(super::lexer::tokenize_limited(&";".repeat(1000), 1000).is_err());
+    // Minified bundles of several megabytes lex to far more than the old 131,072 tokens.
+    assert!(super::lexer::tokenize(&";".repeat(300_000)).is_ok());
 }
 
 #[test]

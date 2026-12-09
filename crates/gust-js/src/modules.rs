@@ -76,6 +76,18 @@ impl Realm {
         host: &mut dyn Host,
         resolve: &mut ModuleResolver<'_>,
     ) -> Result<(), Error> {
+        crate::stack::with_large_stack(|| {
+            self.complete_dynamic_import_inner(id, module, host, resolve)
+        })
+    }
+
+    fn complete_dynamic_import_inner(
+        &mut self,
+        id: u32,
+        module: Result<(&str, &str), String>,
+        host: &mut dyn Host,
+        resolve: &mut ModuleResolver<'_>,
+    ) -> Result<(), Error> {
         let Some(target) = self.dynamic_imports.promises.remove(&id) else {
             return Ok(());
         };
@@ -120,6 +132,19 @@ impl Realm {
 
     /// Uses a separate metadata URL for an entry with an opaque graph key.
     pub fn evaluate_module_with_url(
+        &mut self,
+        key: &str,
+        url: &str,
+        source: &str,
+        host: &mut dyn Host,
+        resolve: &mut ModuleResolver<'_>,
+    ) -> Result<(), Error> {
+        crate::stack::with_large_stack(|| {
+            self.evaluate_module_on_engine_stack(key, url, source, host, resolve)
+        })
+    }
+
+    fn evaluate_module_on_engine_stack(
         &mut self,
         key: &str,
         url: &str,
