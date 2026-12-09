@@ -891,7 +891,19 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         NSString *support = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject]
             ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
         NSString *state = [[support stringByAppendingPathComponent:@"Gust"] stringByAppendingPathComponent:@"downloads.json"];
-        shared = [[GustDownloadManager alloc] initWithDirectory:nil
+        // Testing knob: GUST_DOWNLOAD_DIR (an absolute path) saves into that folder instead of
+        // ~/Downloads and keeps the list beside it, so a scripted run never touches the real
+        // list. GUST_DOWNLOAD_STATE overrides where the list goes.
+        NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
+        NSString *directory = environment[@"GUST_DOWNLOAD_DIR"];
+        if (directory.length && directory.isAbsolutePath) {
+            state = environment[@"GUST_DOWNLOAD_STATE"].length
+                ? environment[@"GUST_DOWNLOAD_STATE"]
+                : [directory stringByAppendingPathComponent:@".gust-downloads.json"];
+        } else {
+            directory = nil;
+        }
+        shared = [[GustDownloadManager alloc] initWithDirectory:directory
                                                       stateFile:state
                                                   maxConcurrent:kDefaultMaxConcurrent
                                                    maxFileBytes:kDefaultMaxFileBytes
