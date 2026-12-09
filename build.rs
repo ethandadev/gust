@@ -20,14 +20,29 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo always sets OUT_DIR"));
     let mut objects = Vec::new();
 
+    println!("cargo:rerun-if-changed=native/chrome.h");
     println!("cargo:rerun-if-changed=native/metal.h");
+    println!("cargo:rerun-if-changed=native/media.h");
+    println!("cargo:rerun-if-changed=native/modules.h");
+    println!("cargo:rerun-if-changed=native/page-socket.h");
+    println!("cargo:rerun-if-changed=native/verify-web.inc");
+    println!("cargo:rerun-if-changed=native/verify-page-socket.inc");
+    println!("cargo:rerun-if-changed=native/verify-mse.inc");
+    println!("cargo:rerun-if-changed=native/verify-live-import.inc");
     for source in [
         "native/net.m",
+        "native/downloads.m",
         "native/regex.m",
         "native/text.m",
+        "native/boxes.m",
         "native/vector.m",
         "native/metal.m",
         "native/webgl.m",
+        "native/chrome.m",
+        "native/media.m",
+        "native/modules.m",
+        "native/page-socket.m",
+        "native/socket.m",
         "native/app.m",
     ] {
         println!("cargo:rerun-if-changed={source}");
@@ -55,11 +70,16 @@ fn main() {
         .args(objects));
     println!("cargo:rustc-link-search=native={}", output.display());
     println!("cargo:rustc-link-lib=static=gust_apple");
+    println!("cargo:rustc-link-lib=z");
     for framework in [
         "Foundation",
         "AppKit",
+        "AVFoundation",
+        "AVKit",
         "CoreGraphics",
+        "CoreMedia",
         "CoreText",
+        "CoreVideo",
         "ImageIO",
         "Metal",
         "QuartzCore",

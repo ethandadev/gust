@@ -25,7 +25,33 @@ enum Test<'a> {
     First,
     Last,
     NthChild(i64, i64, bool),
+    NthOfType(i64, i64, bool),
+    FirstOfType,
+    LastOfType,
+    OnlyChild,
+    OnlyOfType,
+    Not(Vec<Selector<'a>>),
+    Is(Vec<Selector<'a>>),
+    Checked,
+    Disabled,
+    Enabled,
+    Required,
+    Optional,
+    Focus,
+    PlaceholderShown,
+    /// State that needs user interaction (`:hover`, `:active`, `:visited`).
+    Never,
     Link,
+}
+
+/// Generated or styled parts of an element that a selector can target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pseudo {
+    Before,
+    After,
+    Placeholder,
+    Marker,
+    Selection,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +71,7 @@ pub struct Selector<'a> {
     compounds: Vec<Compound<'a>>,
     relations: Vec<Relation>,
     pub specificity: Specificity,
+    pub pseudo: Option<Pseudo>,
 }
 
 pub fn list(mut input: &str) -> Option<Vec<Selector<'_>>> {
@@ -65,7 +92,8 @@ pub fn list(mut input: &str) -> Option<Vec<Selector<'_>>> {
 fn selector<'a>(input: &mut &'a str) -> Option<Selector<'a>> {
     *input = input.trim_start_matches(html_space);
     let mut specificity = Specificity::default();
-    let mut compounds = vec![compound(input, &mut specificity)?];
+    let mut pseudo = None;
+    let mut compounds = vec![compound(input, &mut specificity, &mut pseudo)?];
     let mut relations = Vec::new();
     loop {
         let rest = input.trim_start_matches(html_space);
@@ -84,20 +112,25 @@ fn selector<'a>(input: &mut &'a str) -> Option<Selector<'a>> {
         if !matches!(relation, Relation::Ancestor) {
             *input = input[1..].trim_start_matches(html_space);
         }
-        if compounds.len() == MAX_COMPOUNDS {
+        if compounds.len() == MAX_COMPOUNDS || pseudo.is_some() {
             return None;
         }
         relations.push(relation);
-        compounds.push(compound(input, &mut specificity)?);
+        compounds.push(compound(input, &mut specificity, &mut pseudo)?);
     }
     Some(Selector {
         compounds,
         relations,
         specificity,
+        pseudo,
     })
 }
 
-fn compound<'a>(input: &mut &'a str, specificity: &mut Specificity) -> Option<Compound<'a>> {
+fn compound<'a>(
+    input: &mut &'a str,
+    specificity: &mut Specificity,
+    pseudo: &mut Option<Pseudo>,
+) -> Option<Compound<'a>> {
     let start = input.len();
     let tag = if let Some(rest) = input.strip_prefix('*') {
         *input = rest;
@@ -160,12 +193,34 @@ fn compound<'a>(input: &mut &'a str, specificity: &mut Specificity) -> Option<Co
             }
             b':' => {
                 *input = &input[1..];
+                let element = input.starts_with(':');
+                if element {
+                    *input = &input[1..];
+                }
+                let name = ident(input)?;
+                if element || matches!(name, "before" | "after") {
+                    // Pseudo-elements end the selector and count as a type selector.
+                    *pseudo = Some(match name {
+                        "before" => Pseudo::Before,
+                        "after" => Pseudo::After,
+                        "placeholder" => Pseudo::Placeholder,
+                        "marker" => Pseudo::Marker,
+                        "selection" => Pseudo::Selection,
+                        _ => return None,
+                    });
+                    specificity.2 += 1;
+                    break;
+                }
                 specificity.1 += 1;
-                match ident(input)? {
+                match name {
                     "root" => Test::Root,
                     "empty" => Test::Empty,
                     "first-child" => Test::First,
                     "last-child" => Test::Last,
+                    "only-child" => Test::OnlyChild,
+                    "first-of-type" => Test::FirstOfType,
+                    "last-of-type" => Test::LastOfType,
+                    "only-of-type" => Test::OnlyOfType,
                     "nth-child" => {
                         let (a, b) = nth_expression(input)?;
                         Test::NthChild(a, b, false)
@@ -174,7 +229,45 @@ fn compound<'a>(input: &mut &'a str, specificity: &mut Specificity) -> Option<Co
                         let (a, b) = nth_expression(input)?;
                         Test::NthChild(a, b, true)
                     }
+                    "nth-of-type" => {
+                        let (a, b) = nth_expression(input)?;
+                        Test::NthOfType(a, b, false)
+                    }
+                    "nth-last-of-type" => {
+                        let (a, b) = nth_expression(input)?;
+                        Test::NthOfType(a, b, true)
+                    }
+                    "not" | "is" | "where" | "matches" | "-webkit-any" => {
+                        let tail = input.strip_prefix('(')?;
+                        let end = matching_paren(tail)?;
+                        let inner_list = list(tail[..end].trim())?;
+                        *input = &tail[end + 1..];
+                        let inner = inner_list
+                            .iter()
+                            .map(|s| s.specificity)
+                            .max()
+                            .unwrap_or_default();
+                        specificity.1 -= 1;
+                        if name != "where" {
+                            specificity.0 += inner.0;
+                            specificity.1 += inner.1;
+                            specificity.2 += inner.2;
+                        }
+                        if name == "not" {
+                            Test::Not(inner_list)
+                        } else {
+                            Test::Is(inner_list)
+                        }
+                    }
                     "link" | "any-link" => Test::Link,
+                    "checked" => Test::Checked,
+                    "disabled" => Test::Disabled,
+                    "enabled" => Test::Enabled,
+                    "required" => Test::Required,
+                    "optional" => Test::Optional,
+                    "focus" | "focus-visible" | "focus-within" => Test::Focus,
+                    "placeholder-shown" => Test::PlaceholderShown,
+                    "hover" | "active" | "visited" | "target" => Test::Never,
                     _ => return None,
                 }
             }
@@ -229,6 +322,19 @@ fn nth_expression(input: &mut &str) -> Option<(i64, i64)> {
     } else {
         Some((0, expression.parse().ok()?))
     }
+}
+
+fn matching_paren(input: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, byte) in input.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Some(index),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn ident<'a>(input: &mut &'a str) -> Option<&'a str> {
@@ -320,6 +426,37 @@ impl Selector<'_> {
     }
 }
 
+fn nth_matches(position: usize, a: i64, b: i64) -> bool {
+    let difference = (position as i128 + 1) - i128::from(b);
+    let a = i128::from(a);
+    if a == 0 {
+        difference == 0
+    } else {
+        difference % a == 0 && difference / a >= 0
+    }
+}
+
+pub(super) fn is_disabled(nodes: &[Node], index: usize) -> bool {
+    let node = &nodes[index];
+    if !matches!(
+        node.name(),
+        "input" | "button" | "select" | "textarea" | "fieldset"
+    ) {
+        return false;
+    }
+    if node.attribute("disabled").is_some() {
+        return true;
+    }
+    let mut parent = node.parent;
+    while let Some(ancestor) = parent {
+        if nodes[ancestor].name() == "fieldset" && nodes[ancestor].attribute("disabled").is_some() {
+            return true;
+        }
+        parent = nodes[ancestor].parent;
+    }
+    false
+}
+
 impl Compound<'_> {
     fn matches(&self, nodes: &[Node], index: usize) -> bool {
         let node = &nodes[index];
@@ -405,17 +542,66 @@ impl Compound<'_> {
                 } else {
                     elements.position(|child| child == index)
                 };
-                position.is_some_and(|position| {
-                    let difference = (position as i128 + 1) - i128::from(*b);
-                    let a = i128::from(*a);
-                    if a == 0 {
-                        difference == 0
-                    } else {
-                        difference % a == 0 && difference / a >= 0
-                    }
-                })
+                position.is_some_and(|position| nth_matches(position, *a, *b))
             }),
             Test::Link => matches!(node.name(), "a" | "area") && node.attribute("href").is_some(),
+            Test::Not(list) => !list.iter().any(|s| s.matches(nodes, index)),
+            Test::Is(list) => list.iter().any(|s| s.matches(nodes, index)),
+            Test::FirstOfType | Test::LastOfType | Test::OnlyChild | Test::OnlyOfType => {
+                let Some(parent) = node.parent else {
+                    return false;
+                };
+                let all: Vec<usize> = nodes[parent]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        !nodes[c].name().is_empty()
+                            && (matches!(test, Test::OnlyChild) || nodes[c].name() == node.name())
+                    })
+                    .collect();
+                match test {
+                    Test::FirstOfType => all.first() == Some(&index),
+                    Test::LastOfType => all.last() == Some(&index),
+                    _ => all == [index],
+                }
+            }
+            Test::NthOfType(a, b, from_end) => node.parent.is_some_and(|parent| {
+                let same: Vec<usize> = nodes[parent]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| nodes[c].name() == node.name())
+                    .collect();
+                let position = if *from_end {
+                    same.iter().rev().position(|&c| c == index)
+                } else {
+                    same.iter().position(|&c| c == index)
+                };
+                position.is_some_and(|p| nth_matches(p, *a, *b))
+            }),
+            Test::Checked => {
+                node.name() == "input" && node.attribute("checked").is_some()
+                    || node.name() == "option" && node.attribute("selected").is_some()
+            }
+            Test::Disabled => is_disabled(nodes, index),
+            Test::Enabled => {
+                matches!(node.name(), "input" | "button" | "select" | "textarea")
+                    && !is_disabled(nodes, index)
+            }
+            Test::Required => node.attribute("required").is_some(),
+            Test::Optional => {
+                matches!(node.name(), "input" | "select" | "textarea")
+                    && node.attribute("required").is_none()
+            }
+            Test::Focus => node.attribute("autofocus").is_some(),
+            Test::PlaceholderShown => {
+                matches!(node.name(), "input" | "textarea")
+                    && node.attribute("placeholder").is_some_and(|p| !p.is_empty())
+                    && node.attribute("value").is_none_or(str::is_empty)
+                    && node.children.is_empty()
+            }
+            Test::Never => false,
         })
     }
 }

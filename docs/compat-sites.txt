@@ -1,0 +1,144 @@
+# Gust real-world compatibility corpus.
+#
+# One public HTTPS URL per line, optionally followed by a category label.
+# Blank lines and lines starting with '#' are ignored. Only logged-out landing
+# or article pages are listed; nothing here requires an account. The list is a
+# smoke-test sample, not a ranking. Some sites block automated clients (HTTP
+# 403/429, bot walls): scripts/compat_corpus.py reports those as fetch
+# failures, separately from rendering failures.
+#
+# Edit freely, but keep it polite: one request per site per run.
+
+# --- minimal / spec-like text pages ---
+https://example.com/                                         minimal
+https://example.org/                                         minimal
+https://www.iana.org/                                        minimal
+https://httpbin.org/html                                     minimal
+https://text.npr.org/                                        minimal
+https://lite.cnn.com/                                        minimal
+https://news.ycombinator.com/                                text
+https://lobste.rs/                                           text
+https://www.gutenberg.org/                                   text
+https://www.gutenberg.org/files/1342/1342-h/1342-h.htm       text-large
+
+# --- reference and standards ---
+https://en.wikipedia.org/wiki/Main_Page                      reference
+https://en.wikipedia.org/wiki/Web_browser                    reference
+https://en.wikipedia.org/wiki/Rust_(programming_language)    reference
+https://www.wikipedia.org/                                   reference
+https://www.wikidata.org/wiki/Wikidata:Main_Page             reference
+https://developer.mozilla.org/en-US/docs/Web/HTML            reference
+https://developer.mozilla.org/en-US/docs/Web/CSS             reference
+https://www.w3.org/                                          reference
+https://dom.spec.whatwg.org/                                 reference
+https://datatracker.ietf.org/doc/html/rfc2616                reference
+https://www.rfc-editor.org/rfc/rfc9110.html                  reference
+https://man7.org/linux/man-pages/man1/ls.1.html              reference
+https://caniuse.com/                                         reference
+https://www.w3schools.com/                                   reference
+https://web.dev/                                             reference
+https://wpt.fyi/                                             reference
+
+# --- language and project documentation ---
+https://doc.rust-lang.org/book/                              docs
+https://doc.rust-lang.org/std/                               docs
+https://docs.python.org/3/                                   docs
+https://docs.python.org/3/tutorial/index.html                docs
+https://go.dev/doc/                                          docs
+https://nodejs.org/en                                        docs
+https://www.typescriptlang.org/                              docs
+https://react.dev/                                           docs
+https://vuejs.org/                                           docs
+https://svelte.dev/                                          docs
+https://angular.dev/                                         docs
+https://tailwindcss.com/                                     docs
+https://getbootstrap.com/                                    docs
+https://jquery.com/                                          docs
+https://www.sqlite.org/index.html                            docs
+https://www.postgresql.org/                                  docs
+https://curl.se/                                             docs
+https://www.php.net/                                         docs
+https://www.ruby-lang.org/en/                                docs
+https://www.gnu.org/                                         docs
+https://www.kernel.org/                                      docs
+https://www.debian.org/                                      docs
+
+# --- news and magazines ---
+https://www.bbc.com/news                                     news
+https://www.theguardian.com/international                    news
+https://apnews.com/                                          news
+https://www.npr.org/                                         news
+https://www.aljazeera.com/                                   news
+https://www.cnn.com/                                         news
+https://www.nytimes.com/                                     news
+https://arstechnica.com/                                     news
+https://www.theverge.com/                                    news
+https://www.wired.com/                                       news
+https://techcrunch.com/                                      news
+https://www.economist.com/                                   news
+
+# --- blogs and long-form writing ---
+https://danluu.com/                                          blog
+https://www.paulgraham.com/articles.html                     blog
+https://daringfireball.net/                                  blog
+https://www.joelonsoftware.com/                              blog
+https://jvns.ca/                                             blog
+https://martinfowler.com/                                    blog
+https://css-tricks.com/                                      blog
+https://www.smashingmagazine.com/                            blog
+https://blog.rust-lang.org/                                  blog
+https://blog.cloudflare.com/                                 blog
+https://medium.com/                                          blog
+
+# --- government and institutions ---
+https://www.nasa.gov/                                        gov
+https://www.noaa.gov/                                        gov
+https://www.weather.gov/                                     gov
+https://www.usa.gov/                                         gov
+https://www.gov.uk/                                          gov
+https://european-union.europa.eu/index_en                    gov
+https://www.who.int/                                         gov
+https://www.un.org/en/                                       gov
+https://archive.org/                                         gov
+
+# --- app-like and script-heavy ---
+https://github.com/                                          app
+https://github.com/rust-lang/rust                            app
+https://gitlab.com/                                          app
+https://www.npmjs.com/                                       app
+https://crates.io/                                           app
+https://pypi.org/                                            app
+https://hub.docker.com/                                      app
+https://stackoverflow.com/                                   app
+https://www.reddit.com/                                      app
+https://www.youtube.com/                                     app
+https://www.twitch.tv/                                       app
+https://www.spotify.com/                                     app
+https://www.netflix.com/                                     app
+https://www.figma.com/                                       app
+https://www.notion.so/                                       app
+https://trello.com/                                          app
+https://slack.com/                                           app
+https://discord.com/                                         app
+https://vercel.com/                                          app
+https://www.netlify.com/                                     app
+https://stripe.com/                                          app
+https://www.cloudflare.com/                                  app
+https://openai.com/                                          app
+https://www.anthropic.com/                                   app
+https://www.openstreetmap.org/                               app
+
+# --- search ---
+https://duckduckgo.com/                                      search
+https://www.bing.com/                                        search
+https://www.google.com/                                      search
+https://search.brave.com/                                    search
+
+# --- commerce and marketing ---
+https://www.amazon.com/                                      commerce
+https://www.ebay.com/                                        commerce
+https://www.etsy.com/                                        commerce
+https://www.shopify.com/                                     commerce
+https://www.apple.com/                                       commerce
+https://www.microsoft.com/                                   commerce
+https://www.mozilla.org/en-US/                               commerce

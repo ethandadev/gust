@@ -1,10 +1,13 @@
 mod apple;
+mod downloads;
+mod ext;
 mod gl_buffer;
 mod gl_program;
 mod js;
 mod net;
 mod radix;
 mod render;
+mod socket;
 mod webgl;
 
 use std::env;
@@ -14,7 +17,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 const DEFAULT_URL: &str = "https://example.com/";
-const USAGE: &str = "Usage: gust js <script-file>\n       gust fetch <https-url>\n       gust browse [https-url]\n       gust measure <html-file> [width height scale]\n       gust screenshot <html-file> <png-file> [width height scale]\n       gust session <html-file> [width height scale]";
+const USAGE: &str = "Usage: gust js <script-file>\n       gust fetch <https-url>\n       gust browse [https-url]\n       gust socket <wss-url> <https-origin> [text]\n       gust measure <html-file> [width height scale]\n       gust screenshot <html-file> <png-file> [width height scale]\n       gust session <html-file> [width height scale]";
 
 fn main() -> ExitCode {
     let started = Instant::now();
@@ -36,10 +39,21 @@ fn run(started: Instant) -> Result<(), String> {
         return apple::run_renderer();
     }
 
-    let args: Vec<_> = env::args().skip(1).collect();
+    // env::args() panics on an argument that is not valid Unicode.
+    let args = env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .into_string()
+                .map_err(|_| "arguments must be valid UTF-8".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     match args.as_slice() {
         [command, path] if command == "js" => javascript(path),
         [command, url] if command == "fetch" => fetch(url, started),
+        [command, url, origin, payload @ ..] if command == "socket" && payload.len() <= 1 => {
+            verify_socket(url, origin, payload.first().map(String::as_str))
+        }
         [command, path, ..] if command == "measure" => headless(path, None, &args[2..], started),
         [command, path, png, ..] if command == "screenshot" => {
             headless(path, Some(png), &args[3..], started)
@@ -48,6 +62,9 @@ fn run(started: Instant) -> Result<(), String> {
         [command] if command == "browse" => browse(&executable, bundled, DEFAULT_URL, started),
         [command, url] if command == "browse" => browse(&executable, bundled, url, started),
         [command, path] if command == "verify-renderer" && bundled => apple::verify_renderer(path),
+        [command] if command == "verify-page-socket" && bundled => apple::verify_page_socket(),
+        [command, path] if command == "verify-mse" && bundled => apple::verify_mse(path),
+        [command] if command == "verify-live-import" && bundled => apple::verify_live_import(),
         [] if bundled => apple::run_browser(DEFAULT_URL, started.elapsed()),
         [] => {
             println!("{USAGE}");
@@ -59,6 +76,21 @@ fn run(started: Instant) -> Result<(), String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+fn verify_socket(url: &str, origin: &str, text: Option<&str>) -> Result<(), String> {
+    let mut connection = socket::Socket::connect(url, origin)?;
+    if let Some(text) = text {
+        connection.send(&socket::Message::Text(text.to_owned()))?;
+    }
+    match connection.receive()? {
+        socket::Event::Message(socket::Message::Text(message)) => println!("{message}"),
+        socket::Event::Message(socket::Message::Binary(bytes)) => {
+            println!("{} binary bytes", bytes.len())
+        }
+        socket::Event::Closed(code) => return Err(format!("peer closed with code {code}")),
+    }
+    Ok(())
 }
 
 struct ScriptShell;
@@ -103,9 +135,14 @@ impl js::Host for ScriptShell {
 
 fn javascript(path: &str) -> Result<(), String> {
     let source = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    js::Realm::new()
-        .eval(&source, &mut ScriptShell)
-        .map_err(|error| error.to_string())?;
+    let mut realm = js::Realm::new();
+    let mut host = ScriptShell;
+    let result = realm.eval(&source, &mut host);
+    let errors = realm.drain_jobs(&mut host);
+    result.map_err(|error| error.to_string())?;
+    if let Some(error) = errors.first() {
+        return Err(error.to_string());
+    }
     Ok(())
 }
 
@@ -113,6 +150,17 @@ fn fetch(url: &str, started: Instant) -> Result<(), String> {
     let before_fetch = Instant::now();
     let response = net::fetch(url)?;
     let fetch_time = before_fetch.elapsed();
+    if env::var_os("GUST_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let cache = match response.cache {
+            net::CacheState::Network => "network",
+            net::CacheState::Fresh => "fresh",
+            net::CacheState::Revalidated => "revalidated",
+        };
+        eprintln!(
+            "GUST_NET {{\"protocol\":\"{}\",\"cache\":\"{cache}\"}}",
+            response.protocol.escape_default()
+        );
+    }
     if !(200..300).contains(&response.status) {
         return Err(format!("HTTP {} from {}", response.status, response.url));
     }

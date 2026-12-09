@@ -1,26 +1,42 @@
+mod boxes;
 mod css;
 mod dom;
 mod flex;
+mod forms;
+mod grid;
 mod html;
+mod mse;
+mod position;
 mod script;
 mod selectors;
 mod svg;
+mod table;
+mod values;
+mod video;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use css::{Display, Length, Style, TextAlign, TextStyle};
+use boxes::Decor;
+use css::{Display, Length, Style, TextAlign, TextStyle, TextTransform, VerticalAlign, WhiteSpace};
+use forms::{input_kind, InputKind};
 use html::{Kind, Node};
+
+pub use forms::{FormMethod, FormSubmission};
+pub use script::{VideoPlaybackEvent, VideoPlaybackState, WebSocketCommand, WebSocketEvent};
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_PAINT_ITEMS: usize = 100_000;
+const MAX_STYLESHEET_BYTES: usize = 512 * 1024;
 
 pub struct Frame {
     pub pixels: Vec<u8>,
     pub links: Vec<Link>,
     pub hits: Vec<HitRegion>,
+    pub videos: Vec<VideoRegion>,
     pub title: Option<String>,
     pub scroll_y: f64,
     pub content_height: f64,
@@ -43,6 +59,19 @@ pub struct HitRegion {
     pub element: usize,
 }
 
+pub struct VideoRegion {
+    pub rect: HitRegion,
+    pub source: String,
+    pub muted: bool,
+    pub controls: bool,
+}
+
+struct VideoRegionSource {
+    source: String,
+    muted: bool,
+    controls: bool,
+}
+
 pub struct Timings {
     pub parse: Duration,
     pub script: Duration,
@@ -58,7 +87,38 @@ pub struct RenderDocument {
     script_errors: Vec<String>,
     script_state: Option<script::ScriptState>,
     pending_scripts: Vec<dom::PageScript>,
+    stylesheets: Vec<LinkedStylesheet>,
+    modules: ModuleGraph,
     display_list: RefCell<Option<DisplayList>>,
+    media_restricted: bool,
+    dark: Cell<bool>,
+}
+
+#[derive(Default)]
+pub(super) struct ModuleGraph {
+    pub(super) sources: HashMap<String, String>,
+    pub(super) edges: HashMap<String, HashMap<String, String>>,
+}
+
+impl ModuleGraph {
+    fn resolve(&self, importer: &str, specifier: &str) -> Result<(String, String), String> {
+        let resolved = self
+            .edges
+            .get(importer)
+            .and_then(|edges| edges.get(specifier))
+            .ok_or_else(|| format!("Module dependency unavailable: {specifier}"))?;
+        let source = self
+            .sources
+            .get(resolved)
+            .ok_or_else(|| format!("Module source unavailable: {resolved}"))?;
+        Ok((resolved.clone(), source.clone()))
+    }
+}
+
+struct LinkedStylesheet {
+    node: dom::NodeId,
+    href: String,
+    source: Option<String>,
 }
 
 struct DisplayList {
@@ -67,6 +127,8 @@ struct DisplayList {
     content_height: f64,
     paint: Vec<Paint>,
     links: Vec<Link>,
+    /// Ranges of `links` that belong to `position: fixed` boxes.
+    fixed_links: Vec<(usize, usize)>,
 }
 
 impl RenderDocument {
@@ -79,8 +141,21 @@ impl RenderDocument {
     pub fn prepare(body: &[u8], scripts_allowed: bool) -> Result<Self, String> {
         let started = Instant::now();
         let document = dom::Document::parse(body)?;
-        let pending_scripts = if scripts_allowed && !document.has_meta_csp() {
+        let has_meta_csp = document.has_meta_csp();
+        let pending_scripts = if scripts_allowed && !has_meta_csp {
             document.scripts()
+        } else {
+            Vec::new()
+        };
+        let stylesheets = if document.meta_csp_allows_stylesheets() {
+            document
+                .external_stylesheets()
+                .map(|(node, href)| LinkedStylesheet {
+                    node,
+                    href: href.to_owned(),
+                    source: None,
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -91,8 +166,36 @@ impl RenderDocument {
             script_errors: Vec::new(),
             script_state: None,
             pending_scripts,
+            stylesheets,
+            modules: ModuleGraph::default(),
             display_list: RefCell::new(None),
+            media_restricted: has_meta_csp,
+            dark: Cell::new(false),
         })
+    }
+
+    pub fn external_stylesheets(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.stylesheets
+            .iter()
+            .map(|sheet| (sheet.node, sheet.href.as_str()))
+    }
+
+    pub fn provide_stylesheet(&mut self, slot: usize, css: &str) {
+        if css.len() <= MAX_STYLESHEET_BYTES {
+            if let Some(sheet) = self.stylesheets.iter_mut().find(|sheet| sheet.node == slot) {
+                sheet.source = Some(css.to_owned());
+                self.display_list.get_mut().take();
+            }
+        }
+    }
+
+    fn stylesheet_source(&self, id: dom::NodeId) -> Option<&str> {
+        let href = self.document.stylesheet_href(id)?;
+        self.stylesheets
+            .iter()
+            .find(|sheet| sheet.node == id && sheet.href == href)?
+            .source
+            .as_deref()
     }
 
     pub fn external_scripts(&self) -> impl Iterator<Item = (usize, &str)> {
@@ -118,12 +221,67 @@ impl RenderDocument {
         }
     }
 
+    pub fn provide_script_url(&mut self, slot: usize, url: &str) {
+        if let Some(dom::PageScript::External { resolved_url, .. }) =
+            self.pending_scripts.get_mut(slot)
+        {
+            *resolved_url = Some(url.to_owned());
+        }
+    }
+
+    pub fn module_requests(&self) -> impl Iterator<Item = (usize, bool, &str)> {
+        self.pending_scripts
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, script)| match script {
+                dom::PageScript::Module { input, inline, .. } => {
+                    Some((slot, *inline, input.as_str()))
+                }
+                _ => None,
+            })
+    }
+
+    pub fn provide_module_entry(&mut self, slot: usize, resolved: &str) {
+        if let Some(dom::PageScript::Module { key, .. }) = self.pending_scripts.get_mut(slot) {
+            *key = Some(resolved.to_owned());
+        }
+    }
+
+    pub fn provide_module_source(&mut self, key: &str, source: &str) {
+        if self.modules.sources.len() < 64 && source.len() <= 256 * 1024 {
+            self.modules
+                .sources
+                .entry(key.to_owned())
+                .or_insert_with(|| source.to_owned());
+        }
+    }
+
+    pub fn provide_module_edge(&mut self, importer: &str, specifier: &str, resolved: &str) {
+        if self.modules.sources.contains_key(importer) {
+            let edges = self.modules.edges.entry(importer.to_owned()).or_default();
+            if edges.len() < 32 {
+                edges
+                    .entry(specifier.to_owned())
+                    .or_insert_with(|| resolved.to_owned());
+            }
+        }
+    }
+
     pub fn run_scripts(&mut self) {
         if !self.pending_scripts.is_empty() {
             let started = Instant::now();
-            let (state, errors) = script::run(
+            let mut scripts = std::mem::take(&mut self.pending_scripts);
+            scripts.sort_by_key(|script| {
+                matches!(
+                    script,
+                    dom::PageScript::External { deferred: true, .. }
+                        | dom::PageScript::Module { .. }
+                )
+            });
+            let (state, errors) = script::run_with_modules(
                 &mut self.document,
-                std::mem::take(&mut self.pending_scripts),
+                scripts,
+                std::mem::take(&mut self.modules),
             );
             self.script_state = Some(state);
             self.script_errors = errors;
@@ -144,6 +302,37 @@ impl RenderDocument {
         prevented
     }
 
+    pub fn is_editable_input(&self, node: usize) -> bool {
+        self.document.is_editable_input(node)
+    }
+
+    pub fn input_is_password(&self, node: usize) -> bool {
+        self.document.node(node).and_then(input_kind) == Some(InputKind::Password)
+    }
+
+    pub fn input_value(&self, node: usize) -> Option<&str> {
+        self.document.input_value(node)
+    }
+
+    pub fn set_input_value(&mut self, node: usize, value: String) -> Result<(), String> {
+        self.document.set_input_value(node, value)?;
+        self.display_list.get_mut().take();
+        Ok(())
+    }
+
+    pub fn form_submission(&self, node: usize, implicit: bool) -> Option<FormSubmission> {
+        self.document.form_submission(node, implicit)
+    }
+
+    /// Selects the `prefers-color-scheme` the page is styled for. Pages that
+    /// do not use it, and all author colors, are unaffected.
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.dark.get() != dark {
+            self.dark.set(dark);
+            self.display_list.get_mut().take();
+        }
+    }
+
     pub fn script_errors(&self) -> &[String] {
         &self.script_errors
     }
@@ -162,6 +351,102 @@ impl RenderDocument {
         self.script_state
             .as_ref()
             .and_then(script::ScriptState::next_timer_delay)
+    }
+
+    pub fn drain_websocket_commands(&mut self) -> Vec<WebSocketCommand> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::drain_websocket_commands)
+    }
+
+    pub fn drain_module_imports(&mut self) -> Vec<crate::js::DynamicImportRequest> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_dynamic_imports)
+    }
+
+    pub fn complete_module_import(&mut self, request: u32, response: Result<&str, &str>) -> bool {
+        let graph = std::mem::take(&mut self.modules);
+        let Some(state) = &mut self.script_state else {
+            return false;
+        };
+        for error in state.complete_dynamic_import(&mut self.document, request, response, graph) {
+            eprintln!("page import: {error}");
+        }
+        self.display_list.get_mut().take();
+        true
+    }
+
+    pub fn dispatch_websocket_event(&mut self, id: u32, event: WebSocketEvent) {
+        if let Some(state) = &mut self.script_state {
+            for error in state.dispatch_websocket_event(&mut self.document, id, event) {
+                eprintln!("page event: {error}");
+            }
+            self.display_list.get_mut().take();
+        }
+    }
+
+    pub fn update_video_playback(
+        &mut self,
+        node: usize,
+        source: &str,
+        state: VideoPlaybackState,
+        event: VideoPlaybackEvent,
+    ) -> bool {
+        if self
+            .video_source(node)
+            .is_none_or(|current| current.source != source)
+        {
+            return false;
+        }
+        let Some(script) = &mut self.script_state else {
+            return false;
+        };
+        let (needs_paint, errors) =
+            script.update_video_playback(&mut self.document, node, state, Some(event));
+        for error in errors {
+            eprintln!("page media event: {error}");
+        }
+        if needs_paint {
+            self.display_list.get_mut().take();
+        }
+        needs_paint
+    }
+
+    fn buffered_video_key(&self, node: usize) -> Option<String> {
+        let script = self.script_state.as_ref()?;
+        let id = script.media_source_for_video(&self.document, node)?;
+        script.media_bytes_for_video(&self.document, node)?;
+        Some(format!("gust-media:{id}"))
+    }
+
+    pub fn buffered_video(&self, node: usize, key: &str) -> Option<&[u8]> {
+        if self.media_restricted
+            || !key.starts_with("gust-media:")
+            || self.buffered_video_key(node)?.as_str() != key
+        {
+            return None;
+        }
+        self.script_state
+            .as_ref()?
+            .media_bytes_for_video(&self.document, node)
+    }
+
+    fn video_source(&self, node: usize) -> Option<VideoRegionSource> {
+        if let Some(source) = video::direct_source(&self.document, node) {
+            return Some(VideoRegionSource {
+                source: source.src.to_owned(),
+                muted: source.muted,
+                controls: source.controls,
+            });
+        }
+        let source = self.buffered_video_key(node)?;
+        let element = self.document.node(node)?;
+        Some(VideoRegionSource {
+            source,
+            muted: element.attribute("muted").is_some(),
+            controls: element.attribute("controls").is_some(),
+        })
     }
 
     pub fn paint(&self, width: u32, height: u32, scale: f64) -> Result<Frame, String> {
@@ -190,11 +475,16 @@ impl RenderDocument {
         let mut cache = self.display_list.borrow_mut();
         let (style, layout_time) = if cache.as_ref().is_none_or(|list| list.viewport != viewport) {
             let started = Instant::now();
-            let styles = css::compute(nodes, viewport);
+            let computed = css::compute_all(nodes, viewport, self.dark.get(), |id| {
+                self.stylesheet_source(id)
+            });
+            let styles = computed.styles;
+            let layout_nodes: &[Node] = computed.nodes.as_deref().unwrap_or(nodes);
             let style = started.elapsed();
 
             let started = Instant::now();
-            let mut layout = Layout::new(nodes, &styles, viewport);
+            let mut layout = Layout::new(&self.document, layout_nodes, &styles, viewport);
+            layout.dark = self.dark.get();
             layout.track_hits = self
                 .script_state
                 .as_ref()
@@ -202,10 +492,11 @@ impl RenderDocument {
             let content_height = layout.block(0, 0.0, 0.0, viewport.0)?.max(viewport.1);
             *cache = Some(DisplayList {
                 viewport,
-                background: page_background(nodes, &styles),
+                background: page_background(layout_nodes, &styles, self.dark.get()),
                 content_height,
                 paint: layout.paint,
                 links: layout.links,
+                fixed_links: layout.fixed_links,
             });
             (style, started.elapsed())
         } else {
@@ -222,11 +513,49 @@ impl RenderDocument {
         let started = Instant::now();
         let mut pixels = vec![0; count * 4];
         let mut hits = Vec::new();
+        let mut videos = Vec::new();
         {
             let canvas = Canvas::new(&mut pixels, width, height, scale)?;
             canvas.fill(0.0, 0.0, viewport.0, viewport.1, list.background);
+            let page_scroll = scroll_y;
+            let mut fixed = false;
             for item in &list.paint {
                 match item {
+                    Paint::FixedStart => fixed = true,
+                    Paint::FixedEnd => fixed = false,
+                    _ => {}
+                }
+                let scroll_y = if fixed { 0.0 } else { page_scroll };
+                let viewport_bottom = scroll_y + viewport.1;
+                match item {
+                    Paint::Video {
+                        x,
+                        y,
+                        width,
+                        height,
+                        element,
+                    } if !self.media_restricted
+                        && *x < viewport.0
+                        && x + width > 0.0
+                        && *y < viewport_bottom
+                        && y + height > scroll_y
+                        && videos.len() < 8 =>
+                    {
+                        if let Some(source) = self.video_source(*element) {
+                            videos.push(VideoRegion {
+                                rect: HitRegion {
+                                    x: *x,
+                                    y: *y - scroll_y,
+                                    width: *width,
+                                    height: *height,
+                                    element: *element,
+                                },
+                                source: source.source,
+                                muted: source.muted,
+                                controls: source.controls,
+                            });
+                        }
+                    }
                     Paint::Hit {
                         x,
                         y,
@@ -257,6 +586,28 @@ impl RenderDocument {
                     } if y + height > scroll_y && *y < viewport_bottom => {
                         canvas.fill(*x, *y - scroll_y, *width, *height, *color)
                     }
+                    Paint::Box(decor)
+                        if decor.y + decor.height + 64.0 > scroll_y
+                            && decor.y - 64.0 < viewport_bottom =>
+                    {
+                        decor.paint(canvas.handle.as_ptr(), scroll_y)
+                    }
+                    Paint::ClipPush {
+                        x,
+                        y,
+                        width,
+                        height,
+                        radii,
+                    } => boxes::clip_push(
+                        canvas.handle.as_ptr(),
+                        (*x, *y - scroll_y, *width, *height),
+                        radii,
+                    ),
+                    Paint::ClipPop => boxes::clip_pop(canvas.handle.as_ptr()),
+                    Paint::OpacityPush(alpha) => {
+                        boxes::opacity_push(canvas.handle.as_ptr(), *alpha)
+                    }
+                    Paint::OpacityPop => boxes::opacity_pop(canvas.handle.as_ptr()),
                     Paint::Line {
                         x,
                         baseline,
@@ -308,7 +659,18 @@ impl RenderDocument {
         let links = list
             .links
             .iter()
-            .filter_map(|link| {
+            .enumerate()
+            .filter_map(|(position, link)| {
+                let scroll_y = if list
+                    .fixed_links
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&position))
+                {
+                    0.0
+                } else {
+                    scroll_y
+                };
+                let viewport_bottom = scroll_y + viewport.1;
                 let top = link.y.max(scroll_y);
                 let bottom = (link.y + link.height).min(viewport_bottom);
                 (bottom > top).then(|| Link {
@@ -325,6 +687,7 @@ impl RenderDocument {
             pixels,
             links,
             hits,
+            videos,
             title,
             scroll_y,
             content_height: list.content_height,
@@ -374,7 +737,7 @@ fn document_title(nodes: &[Node]) -> Option<String> {
     (!result.is_empty()).then_some(result)
 }
 
-fn page_background(nodes: &[Node], styles: &[Style]) -> u32 {
+fn page_background(nodes: &[Node], styles: &[Style], dark: bool) -> u32 {
     ["html", "body"]
         .iter()
         .find_map(|&tag| {
@@ -384,7 +747,7 @@ fn page_background(nodes: &[Node], styles: &[Style]) -> u32 {
                 .and_then(|index| styles[index].background)
                 .filter(|color| color & 255 != 0)
         })
-        .unwrap_or(0xffffffff)
+        .unwrap_or(if dark { 0x121214ff } else { 0xffffffff })
 }
 
 enum Paint {
@@ -402,6 +765,13 @@ enum Paint {
         height: f64,
         element: usize,
     },
+    Video {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        element: usize,
+    },
     Fill {
         x: f64,
         y: f64,
@@ -409,6 +779,21 @@ enum Paint {
         height: f64,
         color: u32,
     },
+    /// Background, gradient, borders and shadows of one CSS box.
+    Box(boxes::Decor),
+    ClipPush {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        radii: [f64; 4],
+    },
+    ClipPop,
+    OpacityPush(f64),
+    OpacityPop,
+    /// Items between these markers keep their viewport position when the page scrolls.
+    FixedStart,
+    FixedEnd,
     Line {
         x: f64,
         baseline: f64,
@@ -431,6 +816,7 @@ struct InlineHit {
 }
 
 struct Layout<'a> {
+    document: &'a dom::Document,
     nodes: &'a [Node],
     styles: &'a [Style],
     viewport: (f64, f64),
@@ -438,25 +824,52 @@ struct Layout<'a> {
     hrefs: Vec<&'a str>,
     links: Vec<Link>,
     track_hits: bool,
+    dark: bool,
+    /// Set while laying out an inline-level box so an `auto` width shrinks to
+    /// its content.
+    shrink_to_fit: bool,
+    /// Out-of-flow boxes waiting for each open containing block; index 0 is
+    /// the initial containing block.
+    frames: Vec<Vec<position::Pending>>,
+    fixed_links: Vec<(usize, usize)>,
+    /// Bottom margins of a box's last in-flow descendants that collapsed
+    /// through its bottom edge, for the caller to merge with its own.
+    escaped_bottom: Option<Margin>,
+    /// Border-box width of the box most recently laid out by `block_with_link`.
+    last_outer_width: f64,
 }
 
 struct Flow {
     x: f64,
     y: f64,
     width: f64,
-    trailing_margin: Option<f64>,
+    containing_height: Option<f64>,
+    trailing_margin: Option<Margin>,
+    /// The first child's top margin was already merged into this box's own
+    /// when the box was positioned.
+    first_top_included: bool,
     inline: Inline,
     text: TextStyle,
 }
 
 impl Flow {
     fn advance_margin(&mut self) {
-        self.y += self.trailing_margin.take().unwrap_or(0.0);
+        self.y += self.trailing_margin.take().map_or(0.0, Margin::value);
     }
+}
+
+/// Background, border and padding of an inline element, painted behind the
+/// text between its two spacer atoms.
+struct Deco {
+    first: usize,
+    last: usize,
+    style: Style,
+    margin: (f64, f64),
 }
 
 #[derive(Default)]
 struct Inline {
+    decos: Vec<Deco>,
     runs: Vec<Run>,
     space: Option<(TextStyle, Option<usize>, Option<usize>)>,
 }
@@ -466,15 +879,26 @@ struct Run {
     style: TextStyle,
     link: Option<usize>,
     element: Option<usize>,
+    /// Set for inline-level boxes (inline-block, replaced elements, form
+    /// controls): the run is one placeholder character reserving the box.
+    atom: Option<Atom>,
+}
+
+struct Atom {
+    width: f64,
+    ascent: f64,
+    descent: f64,
+    fragment: flex::Fragment,
 }
 
 impl Inline {
     fn push(&mut self, text: &str, style: TextStyle, link: Option<usize>, element: Option<usize>) {
-        if let Some(last) = self
-            .runs
-            .last_mut()
-            .filter(|last| last.style == style && last.link == link && last.element == element)
-        {
+        if let Some(last) = self.runs.last_mut().filter(|last| {
+            last.atom.is_none()
+                && last.style == style
+                && last.link == link
+                && last.element == element
+        }) {
             last.text.push_str(text);
         } else {
             self.runs.push(Run {
@@ -482,8 +906,30 @@ impl Inline {
                 style,
                 link,
                 element,
+                atom: None,
             });
         }
+    }
+
+    fn push_atom(
+        &mut self,
+        atom: Atom,
+        style: TextStyle,
+        link: Option<usize>,
+        element: Option<usize>,
+    ) {
+        if let Some((style, link, element)) = self.space.take() {
+            if !self.runs.is_empty() {
+                self.push(" ", style, link, element);
+            }
+        }
+        self.runs.push(Run {
+            text: "\u{fffc}".to_owned(),
+            style,
+            link,
+            element,
+            atom: Some(atom),
+        });
     }
 
     fn append(
@@ -492,6 +938,80 @@ impl Inline {
         style: TextStyle,
         link: Option<usize>,
         element: Option<usize>,
+    ) {
+        let transformed;
+        let text = match style.transform {
+            TextTransform::None => text,
+            TextTransform::Upper => {
+                transformed = text.to_uppercase();
+                &transformed
+            }
+            TextTransform::Lower => {
+                transformed = text.to_lowercase();
+                &transformed
+            }
+            TextTransform::Capitalize => {
+                let mut previous_letter = false;
+                transformed = text
+                    .chars()
+                    .flat_map(|c| {
+                        let word_start = !previous_letter && c.is_alphanumeric();
+                        previous_letter = c.is_alphanumeric() || c == '\'';
+                        if word_start {
+                            c.to_uppercase().collect::<Vec<_>>()
+                        } else {
+                            vec![c]
+                        }
+                    })
+                    .collect::<String>();
+                &transformed
+            }
+        };
+        match style.white_space {
+            WhiteSpace::Normal => self.append_collapsed(text, style, link, element, " "),
+            WhiteSpace::Nowrap => self.append_collapsed(text, style, link, element, "\u{a0}"),
+            WhiteSpace::PreLine => {
+                for (number, line) in text.split('\n').enumerate() {
+                    if number > 0 {
+                        self.space = None;
+                        self.push("\n", style, link, element);
+                    }
+                    self.append_collapsed(line, style, link, element, " ");
+                }
+            }
+            WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                if let Some((style, link, element)) = self.space.take() {
+                    self.push(" ", style, link, element);
+                }
+                let wrap = style.white_space == WhiteSpace::PreWrap;
+                let mut out = String::with_capacity(text.len());
+                let mut chars = text.chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\r' => {}
+                        '\t' => out.push_str(&"\u{a0}".repeat(8)),
+                        ' ' if wrap && chars.peek() != Some(&' ') && !out.ends_with('\u{a0}') => {
+                            out.push(' ');
+                        }
+                        ' ' => out.push('\u{a0}'),
+                        c => out.push(c),
+                    }
+                }
+                if !out.is_empty() {
+                    self.push(&out, style, link, element);
+                }
+            }
+        }
+    }
+
+    /// Normal white-space processing: runs of white space collapse into one `space`.
+    fn append_collapsed(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        link: Option<usize>,
+        element: Option<usize>,
+        space: &str,
     ) {
         let mut start = None;
         for (index, character) in text.char_indices() {
@@ -504,7 +1024,7 @@ impl Inline {
                 }
             } else if start.is_none() {
                 if let Some((style, link, element)) = self.space.take() {
-                    self.push(" ", style, link, element);
+                    self.push(space, style, link, element);
                 }
                 start = Some(index);
             }
@@ -516,8 +1036,14 @@ impl Inline {
 }
 
 impl<'a> Layout<'a> {
-    fn new(nodes: &'a [Node], styles: &'a [Style], viewport: (f64, f64)) -> Self {
+    fn new(
+        document: &'a dom::Document,
+        nodes: &'a [Node],
+        styles: &'a [Style],
+        viewport: (f64, f64),
+    ) -> Self {
         Self {
+            document,
             nodes,
             styles,
             viewport,
@@ -525,6 +1051,12 @@ impl<'a> Layout<'a> {
             hrefs: Vec::new(),
             links: Vec::new(),
             track_hits: false,
+            dark: false,
+            shrink_to_fit: false,
+            frames: Vec::new(),
+            fixed_links: Vec::new(),
+            escaped_bottom: None,
+            last_outer_width: 0.0,
         }
     }
 
@@ -533,7 +1065,7 @@ impl<'a> Layout<'a> {
     }
 
     fn block(&mut self, index: usize, x: f64, y: f64, available: f64) -> Result<f64, String> {
-        self.block_with_link(index, x, y, available, None)
+        self.block_with_link(index, x, y, available, None, None)
     }
 
     fn block_with_link(
@@ -542,25 +1074,45 @@ impl<'a> Layout<'a> {
         x: f64,
         y: f64,
         available: f64,
+        containing_height: Option<f64>,
         inherited_link: Option<usize>,
     ) -> Result<f64, String> {
         let style = self.styles[index];
-        let resolve = |value| self.length(value, available, style).unwrap_or(0.0);
-        let padding = style.padding.map(|v| resolve(v).max(0.0));
+        let padding = self.insets(index, available).total;
         let [_, right, _, left] = padding;
         let [_, mr, _, ml] = style
             .margin
             .map(|value| self.length(value, available, style));
         let auto_width = available - ml.unwrap_or(0.0) - mr.unwrap_or(0.0) - left - right;
-        let mut preferred_width = self.length(style.width, available, style);
-        if preferred_width.is_none() && self.nodes[index].name() == "button" {
+        let shrink = std::mem::take(&mut self.shrink_to_fit);
+        let (ml, mr) = if shrink {
+            (Some(ml.unwrap_or(0.0)), Some(mr.unwrap_or(0.0)))
+        } else {
+            (ml, mr)
+        };
+        let preferred_width = self.length(style.width, available, style);
+        let preferred_height = self.definite(style.height, containing_height, style);
+        let (extra_width, extra_height) = if style.border_box {
+            (left + right, padding[0] + padding[2])
+        } else {
+            (0.0, 0.0)
+        };
+        let mut preferred_width = preferred_width.map(|w| (w - extra_width).max(0.0));
+        let preferred_height = preferred_height.map(|h| (h - extra_height).max(0.0));
+        if preferred_width.is_none()
+            && (shrink || self.nodes[index].name() == "button" || style.display == Display::Table)
+            && self
+                .preferred_media_size(index, None, None, available)
+                .0
+                .is_none()
+        {
             preferred_width = Some(self.intrinsic_width(index)?.min(auto_width.max(0.0)));
         }
-        let preferred_height = self.definite(style.height, None, style);
         let (preferred_width, preferred_height) =
             self.preferred_media_size(index, preferred_width, preferred_height, available);
         let width = self
             .limits(style.min_width, style.max_width, Some(available), style)
+            .shrink(extra_width)
             .clamp(preferred_width.unwrap_or(auto_width));
         let unused = available - (width + left + right + ml.unwrap_or(0.0) + mr.unwrap_or(0.0));
         let x = x + ml.unwrap_or_else(|| {
@@ -570,15 +1122,30 @@ impl<'a> Layout<'a> {
                 unused.max(0.0)
             }
         });
+        self.last_outer_width = width + left + right;
+        let collapse = self.collapses_through(index);
         let area = flex::BoxArea {
+            collapse,
             x,
             y,
             width,
             height: preferred_height,
             padding,
-            height_limits: self.limits(style.min_height, style.max_height, None, style),
+            height_limits: self
+                .limits(style.min_height, style.max_height, containing_height, style)
+                .shrink(extra_height),
         };
-        self.box_contents(index, area, inherited_link)
+        let paint_start = self.paint.len();
+        let links_start = self.links.len();
+        let end = self.box_contents(index, area, inherited_link)?;
+        self.shift_relative(
+            index,
+            available,
+            containing_height,
+            paint_start,
+            links_start,
+        );
+        Ok(end)
     }
 
     fn flow(&mut self, index: usize, flow: &mut Flow, link: Option<usize>) -> Result<(), String> {
@@ -586,19 +1153,52 @@ impl<'a> Layout<'a> {
         if style.display == Display::None {
             return Ok(());
         }
-        if matches!(style.display, Display::Block | Display::Flex)
-            || matches!(self.nodes[index].name(), "svg" | "canvas" | "button")
+        if position::is_out_of_flow(&style) && !matches!(self.nodes[index].kind, Kind::Text(_)) {
+            let pending = flow.trailing_margin.map_or(0.0, Margin::value);
+            let (x, y) = (flow.x, flow.y + pending);
+            self.defer_absolute(index, x, y, link);
+            return Ok(());
+        }
+        let replaced = is_replaced(self.nodes[index].name());
+        if matches!(
+            style.display,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        ) || (replaced && style.display == Display::Inline)
         {
+            return self.inline_atom(index, flow, link);
+        }
+        if !matches!(style.display, Display::Inline) {
             self.flush(flow)?;
-            let top = self
-                .length(style.margin[0], flow.width, style)
-                .unwrap_or(0.0);
-            flow.y += flow
-                .trailing_margin
-                .take()
-                .map_or(top, |bottom| collapse(bottom, top));
-            flow.y = self.block_with_link(index, flow.x, flow.y, flow.width, link)?;
-            flow.trailing_margin = self.length(style.margin[2], flow.width, style);
+            if self.is_empty_block(index, 0) {
+                // A box without height lets its own margins collapse together
+                // and with the neighbours'.
+                let mut margin = flow.trailing_margin.take().unwrap_or_default();
+                margin.merge(self.empty_margins(index, flow.width, 0));
+                flow.trailing_margin = Some(margin);
+                return Ok(());
+            }
+            let included = std::mem::take(&mut flow.first_top_included);
+            let mut margin = flow.trailing_margin.take().unwrap_or_default();
+            if !included {
+                margin.merge(self.top_chain(index, flow.width));
+            }
+            flow.y += margin.value();
+            flow.y = self.block_with_link(
+                index,
+                flow.x,
+                flow.y,
+                flow.width,
+                flow.containing_height,
+                link,
+            )?;
+            let mut bottom = Margin::of(
+                self.length(style.margin[2], flow.width, style)
+                    .unwrap_or(0.0),
+            );
+            if let Some(escaped) = self.escaped_bottom.take() {
+                bottom.merge(escaped);
+            }
+            flow.trailing_margin = Some(bottom);
             return Ok(());
         }
         let node = &self.nodes[index];
@@ -610,16 +1210,244 @@ impl<'a> Layout<'a> {
         if node.name() == "br" {
             if flow.inline.runs.is_empty() {
                 flow.advance_margin();
-                flow.y += style.text.line_height.unwrap_or(style.text.size * 1.2);
+                flow.y += style
+                    .text
+                    .line_height
+                    .resolve(style.text.size)
+                    .unwrap_or(style.text.size * 1.2);
             } else {
                 self.flush(flow)?;
             }
             return Ok(());
         }
         let link = self.href_for(index, link);
+        let open = self.open_decoration(index, flow, link);
         for &child in &node.children {
             self.flow(child, flow, link)?;
         }
+        if let Some((first, margin)) = open {
+            self.close_decoration(index, flow, link, first, margin);
+        }
+        Ok(())
+    }
+
+    fn spacer(flow: &mut Flow, width: f64, style: TextStyle, link: Option<usize>) {
+        let atom = Atom {
+            width: width.max(0.0),
+            ascent: 0.0,
+            descent: 0.0,
+            fragment: flex::Fragment {
+                paint: Vec::new(),
+                links: Vec::new(),
+            },
+        };
+        flow.inline.push_atom(atom, style, link, None);
+    }
+
+    /// Reserves the left margin, border and padding of an inline element that
+    /// paints a box or has horizontal spacing. Returns the spacer's run index.
+    fn open_decoration(
+        &mut self,
+        index: usize,
+        flow: &mut Flow,
+        link: Option<usize>,
+    ) -> Option<(usize, (f64, f64))> {
+        let style = self.styles[index];
+        let insets = self.insets(index, flow.width).total;
+        let margin = (
+            self.length(style.margin[3], flow.width, style)
+                .unwrap_or(0.0),
+            self.length(style.margin[1], flow.width, style)
+                .unwrap_or(0.0),
+        );
+        let paints = Decor::new(&style, 0.0, 0.0, 1.0, self.viewport).visible();
+        if !paints && insets[1] == 0.0 && insets[3] == 0.0 && margin == (0.0, 0.0) {
+            return None;
+        }
+        Self::spacer(flow, margin.0 + insets[3], style.text, link);
+        Some((flow.inline.runs.len() - 1, margin))
+    }
+
+    fn close_decoration(
+        &mut self,
+        index: usize,
+        flow: &mut Flow,
+        link: Option<usize>,
+        first: usize,
+        margin: (f64, f64),
+    ) {
+        let style = self.styles[index];
+        let insets = self.insets(index, flow.width).total;
+        Self::spacer(flow, margin.1 + insets[1], style.text, link);
+        let last = flow.inline.runs.len() - 1;
+        flow.inline.decos.push(Deco {
+            first,
+            last,
+            style,
+            margin,
+        });
+    }
+
+    /// May the margins of this box's first and last in-flow children collapse
+    /// through its edges (a plain block that does not establish a new
+    /// formatting context)?
+    fn collapses_through(&self, index: usize) -> bool {
+        let style = self.styles[index];
+        let node = &self.nodes[index];
+        matches!(style.display, Display::Block | Display::ListItem)
+            && !style.flow_root
+            && !style.clip
+            && node.parent.is_some()
+            && node.name() != "html"
+            && !is_replaced(node.name())
+    }
+
+    /// First in-flow child that is a block-level box whose top margin
+    /// adjoins this box's top margin.
+    fn first_block_child(&self, index: usize) -> Option<usize> {
+        for &child in &self.nodes[index].children {
+            let style = self.styles[child];
+            if style.display == Display::None
+                || matches!(&self.nodes[child].kind, Kind::Text(text) if text.chars().all(html::html_space))
+                || matches!(
+                    style.position,
+                    css::Position::Absolute | css::Position::Fixed
+                )
+            {
+                continue;
+            }
+            let block = matches!(
+                style.display,
+                Display::Block | Display::Flex | Display::Grid | Display::ListItem | Display::Table
+            ) && !matches!(self.nodes[child].kind, Kind::Text(_));
+            if !block || is_replaced(self.nodes[child].name()) || self.is_empty_block(child, 0) {
+                return None;
+            }
+            return Some(child);
+        }
+        None
+    }
+
+    /// The margins adjoining a block's top edge: its own and those of its
+    /// first descendants that collapse through.
+    fn top_chain(&self, index: usize, width: f64) -> Margin {
+        let style = self.styles[index];
+        let mut margin = Margin::of(self.length(style.margin[0], width, style).unwrap_or(0.0));
+        let mut current = index;
+        for _ in 0..64 {
+            if !self.collapses_through(current) || self.insets(current, width).total[0] != 0.0 {
+                break;
+            }
+            let Some(child) = self.first_block_child(current) else {
+                break;
+            };
+            let child_style = self.styles[child];
+            margin.merge(Margin::of(
+                self.length(child_style.margin[0], width, child_style)
+                    .unwrap_or(0.0),
+            ));
+            current = child;
+        }
+        margin
+    }
+
+    /// A block with nothing in it: no height, border, padding or content.
+    fn is_empty_block(&self, index: usize, depth: usize) -> bool {
+        let style = self.styles[index];
+        let node = &self.nodes[index];
+        if depth > 8
+            || position::is_out_of_flow(&style)
+            || !matches!(style.display, Display::Block | Display::ListItem)
+            || style.flow_root
+            || style.clip
+            || is_replaced(node.name())
+            || !matches!(node.kind, Kind::Element { .. })
+            || !matches!(style.height, Length::Auto | Length::Px(0.0))
+            || !matches!(style.min_height, Length::Auto | Length::Px(0.0))
+            || style.border_widths().iter().any(|w| *w > 0.0)
+            || style
+                .padding
+                .iter()
+                .any(|p| !matches!(p, Length::Px(v) if *v == 0.0))
+            || node.name() == "hr"
+            || style.aspect.is_some()
+        {
+            return false;
+        }
+        node.children.iter().all(|&child| {
+            let child_style = self.styles[child];
+            child_style.display == Display::None
+                || matches!(&self.nodes[child].kind, Kind::Text(text) if text.chars().all(html::html_space))
+                || (!matches!(self.nodes[child].kind, Kind::Text(_))
+                    && self.is_empty_block(child, depth + 1))
+        })
+    }
+
+    fn empty_margins(&self, index: usize, width: f64, depth: usize) -> Margin {
+        let style = self.styles[index];
+        let mut margin = Margin::of(self.length(style.margin[0], width, style).unwrap_or(0.0));
+        margin.merge(Margin::of(
+            self.length(style.margin[2], width, style).unwrap_or(0.0),
+        ));
+        if depth < 8 {
+            for &child in &self.nodes[index].children {
+                if self.styles[child].display != Display::None
+                    && !matches!(self.nodes[child].kind, Kind::Text(_))
+                {
+                    margin.merge(self.empty_margins(child, width, depth + 1));
+                }
+            }
+        }
+        margin
+    }
+
+    /// Lays an inline-level box out on its own and queues it on the line.
+    fn inline_atom(
+        &mut self,
+        index: usize,
+        flow: &mut Flow,
+        link: Option<usize>,
+    ) -> Result<(), String> {
+        if self.paint.len() >= MAX_PAINT_ITEMS {
+            return Err("Document contains too many painted items".into());
+        }
+        let style = self.styles[index];
+        let margin = style
+            .margin
+            .map(|value| self.length(value, flow.width, style).unwrap_or(0.0));
+        let paint_start = self.paint.len();
+        let links_start = self.links.len();
+        self.shrink_to_fit = true;
+        let end = self.block_with_link(index, 0.0, margin[0], flow.width, None, link)?;
+        self.shrink_to_fit = false;
+        let width = self.last_outer_width + margin[1] + margin[3];
+        let fragment = flex::Fragment {
+            paint: self.paint.split_off(paint_start),
+            links: self.links.split_off(links_start),
+        };
+        let height = end + margin[2];
+        let media = matches!(self.nodes[index].name(), "svg" | "canvas" | "video" | "img");
+        let text_baseline = (!media)
+            .then(|| {
+                fragment.paint.iter().rev().find_map(|item| match item {
+                    Paint::Line { baseline, .. } => Some(*baseline),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let ascent = match (style.vertical_align, text_baseline) {
+            (VerticalAlign::Middle, _) => height / 2.0 + style.text.size * 0.25,
+            (_, Some(baseline)) => baseline,
+            (_, None) => height - margin[2],
+        };
+        let atom = Atom {
+            width,
+            ascent: ascent.max(0.0),
+            descent: (height - ascent).max(0.0),
+            fragment,
+        };
+        let element = if self.track_hits { Some(index) } else { None };
+        flow.inline.push_atom(atom, flow.text, link, element);
         Ok(())
     }
 
@@ -629,10 +1457,15 @@ impl<'a> Layout<'a> {
             return Ok(());
         }
         flow.advance_margin();
-        let runs = std::mem::take(&mut flow.inline.runs);
+        let mut runs = std::mem::take(&mut flow.inline.runs);
+        let decos = std::mem::take(&mut flow.inline.decos);
         if flow.width <= 0.0 {
             return Ok(());
         }
+        let starts = run_starts(&runs);
+        let atoms = atom_offsets(&runs);
+        let mut atom_cursor = 0;
+        let strut = font_metrics(flow.text.size, flow.text.flags);
         let (native_runs, spans, elements, length) = text_runs(&runs);
         let text = Paragraph::new(&native_runs)?;
         let mut start = 0;
@@ -642,14 +1475,35 @@ impl<'a> Layout<'a> {
             if self.paint.len() >= MAX_PAINT_ITEMS {
                 return Err("Document contains too many painted items".into());
             }
-            let (line, metrics) = text.break_line(start, length, flow.width)?;
-            let glyph_height = metrics.ascent + metrics.descent;
-            let line_height = flow
+            let line_width =
+                if matches!(flow.text.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+                    1.0e7
+                } else {
+                    flow.width
+                };
+            let (line, metrics) = text.break_line(start, length, line_width)?;
+            let first_atom = atom_cursor;
+            while atom_cursor < atoms.len() && atoms[atom_cursor].0 < metrics.next {
+                atom_cursor += 1;
+            }
+            let has_atoms = atom_cursor > first_atom;
+            let (mut ascent, mut descent) = (metrics.ascent, metrics.descent);
+            if has_atoms {
+                // The parent's strut always contributes to the line box.
+                ascent = ascent.max(strut.0);
+                descent = descent.max(strut.1);
+            }
+            let glyph_height = ascent + descent;
+            let mut line_height = flow
                 .text
                 .line_height
+                .resolve(flow.text.size)
                 .unwrap_or(glyph_height + metrics.leading.max(0.0))
                 .max(1.0);
-            let baseline = flow.y + metrics.ascent + (line_height - glyph_height) / 2.0;
+            if has_atoms {
+                line_height = line_height.max(glyph_height);
+            }
+            let baseline = flow.y + ascent + (line_height - glyph_height) / 2.0;
             let extra_width = (flow.width - metrics.width).max(0.0);
             let x = flow.x
                 + match flow.text.align {
@@ -690,13 +1544,73 @@ impl<'a> Layout<'a> {
                     element_index += 1;
                 }
             }
+            let line_start = start;
             start = metrics.next;
+            for deco in &decos {
+                let (from, to) = (starts[deco.first], starts[deco.last] + 1);
+                if from >= metrics.next || to <= line_start {
+                    continue;
+                }
+                let left = x
+                    + line.offset(from.max(line_start))
+                    + if from >= line_start {
+                        deco.margin.0
+                    } else {
+                        0.0
+                    };
+                let right = x + line.offset(to.min(metrics.next))
+                    - if to <= metrics.next {
+                        deco.margin.1
+                    } else {
+                        0.0
+                    };
+                let insets = self.insets_of(&deco.style, flow.width);
+                let (font_ascent, font_descent) =
+                    font_metrics(deco.style.text.size, deco.style.text.flags);
+                let mut decor = Decor::new(
+                    &deco.style,
+                    left,
+                    baseline - font_ascent - insets[0],
+                    right - left,
+                    self.viewport,
+                );
+                decor.set_height(font_ascent + font_descent + insets[0] + insets[2]);
+                if decor.visible() && self.paint.len() < MAX_PAINT_ITEMS {
+                    self.paint.push(Paint::Box(decor));
+                }
+            }
+            let places: Vec<(f64, usize)> = atoms[first_atom..atom_cursor]
+                .iter()
+                .map(|&(offset, run)| (line.offset(offset), run))
+                .collect();
             self.paint.push(Paint::Line {
                 x,
                 baseline,
                 line,
                 targets,
             });
+            for (offset, run) in places {
+                if let Some(mut atom) = runs[run].atom.take() {
+                    let mut fragment = std::mem::replace(
+                        &mut atom.fragment,
+                        flex::Fragment {
+                            paint: Vec::new(),
+                            links: Vec::new(),
+                        },
+                    );
+                    flex::move_items(
+                        &mut fragment.paint,
+                        &mut fragment.links,
+                        x + offset,
+                        baseline - atom.ascent,
+                    );
+                    if self.paint.len() + fragment.paint.len() > MAX_PAINT_ITEMS {
+                        return Err("Document contains too many painted items".into());
+                    }
+                    self.paint.append(&mut fragment.paint);
+                    self.links.append(&mut fragment.links);
+                }
+            }
             flow.y += line_height;
         }
         Ok(())
@@ -719,8 +1633,30 @@ impl<'a> Layout<'a> {
     }
 }
 
-fn collapse(a: f64, b: f64) -> f64 {
-    a.max(b).max(0.0) + a.min(b).min(0.0)
+/// A set of adjoining vertical margins. They collapse to the largest positive
+/// margin plus the most negative one.
+#[derive(Clone, Copy, Default)]
+struct Margin {
+    positive: f64,
+    negative: f64,
+}
+
+impl Margin {
+    fn of(value: f64) -> Self {
+        Self {
+            positive: value.max(0.0),
+            negative: value.min(0.0),
+        }
+    }
+
+    fn merge(&mut self, other: Margin) {
+        self.positive = self.positive.max(other.positive);
+        self.negative = self.negative.min(other.negative);
+    }
+
+    fn value(self) -> f64 {
+        self.positive + self.negative
+    }
 }
 
 type Span = (usize, usize, usize);
@@ -738,6 +1674,45 @@ fn add_span(spans: &mut Vec<Span>, id: Option<usize>, start: usize, end: usize) 
     }
 }
 
+fn is_replaced(name: &str) -> bool {
+    matches!(
+        name,
+        "svg" | "canvas" | "video" | "button" | "input" | "select" | "textarea" | "img"
+    )
+}
+
+/// UTF-16 offset at which each run starts.
+fn run_starts(runs: &[Run]) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(runs.len() + 1);
+    let mut start = 0;
+    for run in runs {
+        starts.push(start);
+        start += if run.text.is_ascii() {
+            run.text.len()
+        } else {
+            run.text.encode_utf16().count()
+        };
+    }
+    starts.push(start);
+    starts
+}
+
+fn atom_offsets(runs: &[Run]) -> Vec<(usize, usize)> {
+    let mut offsets = Vec::new();
+    let mut start = 0;
+    for (index, run) in runs.iter().enumerate() {
+        if run.atom.is_some() {
+            offsets.push((start, index));
+        }
+        start += if run.text.is_ascii() {
+            run.text.len()
+        } else {
+            run.text.encode_utf16().count()
+        };
+    }
+    offsets
+}
+
 fn text_runs(runs: &[Run]) -> (Vec<NativeRun>, Vec<Span>, Vec<Span>, usize) {
     let mut native = Vec::with_capacity(runs.len());
     let mut spans = Vec::new();
@@ -749,7 +1724,11 @@ fn text_runs(runs: &[Run]) -> (Vec<NativeRun>, Vec<Span>, Vec<Span>, usize) {
             length: run.text.len(),
             size: run.style.size,
             color: run.style.color,
-            flags: run.style.flags,
+            flags: run.style.flags | if run.atom.is_some() { 64 } else { 0 },
+            letter_spacing: run.style.letter_spacing,
+            atom_width: run.atom.as_ref().map_or(0.0, |atom| atom.width),
+            atom_ascent: run.atom.as_ref().map_or(0.0, |atom| atom.ascent),
+            atom_descent: run.atom.as_ref().map_or(0.0, |atom| atom.descent),
         });
         let length = if run.text.is_ascii() {
             run.text.len()
@@ -764,6 +1743,13 @@ fn text_runs(runs: &[Run]) -> (Vec<NativeRun>, Vec<Span>, Vec<Span>, usize) {
     (native, spans, elements, start)
 }
 
+/// Ascent and descent of the font a run with these properties uses.
+fn font_metrics(size: f64, flags: u32) -> (f64, f64) {
+    let mut out = [0.0; 3];
+    unsafe { gust_font_metrics(size, flags, out.as_mut_ptr()) };
+    (out[0], out[1])
+}
+
 #[repr(C)]
 struct NativeRun {
     text: *const u8,
@@ -771,6 +1757,10 @@ struct NativeRun {
     size: f64,
     color: u32,
     flags: u32,
+    letter_spacing: f64,
+    atom_width: f64,
+    atom_ascent: f64,
+    atom_descent: f64,
 }
 
 #[repr(C)]
@@ -799,6 +1789,7 @@ unsafe extern "C" {
     );
     fn gust_canvas_line(canvas: *mut c_void, line: *mut c_void, x: f64, baseline: f64);
     fn gust_text_new(runs: *const NativeRun, count: usize) -> *mut c_void;
+    fn gust_font_metrics(size: f64, flags: u32, out: *mut f64);
     fn gust_text_line(
         text: *mut c_void,
         start: usize,
@@ -915,6 +1906,265 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trusted_html_flows_to_dom_insertion_sinks() {
+        let html = br#"<title>Before</title><div id='target'><b>Old</b></div><script>
+            const policy = trustedTypes.createPolicy('renderer-fixture', {createHTML(value) { return value; }});
+            const target = document.getElementById('target');
+            target.innerHTML = policy.createHTML('<span>New</span>');
+            target.insertAdjacentHTML('beforeend', policy.createHTML('<strong> HTML</strong>'));
+            document.querySelector('title').textContent = target.textContent;
+        </script>"#;
+        let document = RenderDocument::new(html, true).unwrap();
+        assert!(
+            document.script_errors().is_empty(),
+            "{:?}",
+            document.script_errors()
+        );
+        assert_eq!(
+            document.paint(200, 100, 1.0).unwrap().title.as_deref(),
+            Some("New HTML")
+        );
+    }
+
+    #[test]
+    fn deferred_classic_scripts_run_after_parser_blocking_scripts_in_document_order() {
+        let page = br#"
+            <script defer src='first.js'></script>
+            <script src='blocking.js'></script>
+            <script defer>trace += 'inline ';</script>
+            <script defer src='second.js'></script>
+            <script defer async src='async.js'></script>
+            <script defer integrity='sha256-invalid' src='integrity.js'></script>
+            <script type='module' src='module.js'></script>
+            <body id='result'></body>
+        "#;
+        let mut doc = RenderDocument::prepare(page, true).unwrap();
+        assert_eq!(
+            doc.external_scripts().collect::<Vec<_>>(),
+            [(0, "first.js"), (1, "blocking.js"), (3, "second.js")]
+        );
+
+        doc.provide_script(3, "document.body.textContent = trace + 'second';");
+        doc.provide_script(1, "let trace = 'blocking ';");
+        doc.provide_script(0, "trace += 'first ';");
+        doc.run_scripts();
+
+        assert!(doc.script_errors().is_empty(), "{:?}", doc.script_errors());
+        let result = doc.document.by_id("result").unwrap();
+        assert_eq!(
+            doc.document.text_content(result).as_deref(),
+            Some("blocking inline first second")
+        );
+    }
+
+    #[test]
+    fn linked_stylesheets_cascade_in_document_order() {
+        let page = br#"
+            <link rel='stylesheet' href='before.css'>
+            <style>body { background: red }</style>
+            <link rel='StyleSheet' href='after.css'>
+            <link rel='alternate stylesheet' href='alternate.css'>
+            <template><link rel='stylesheet' href='template.css'></template>
+            <body></body>
+        "#;
+        let mut doc = RenderDocument::prepare(page, false).unwrap();
+        let links: Vec<_> = doc.external_stylesheets().collect();
+        let [(before, "before.css"), (after, "after.css")] = links.as_slice() else {
+            panic!("unexpected stylesheet links: {links:?}");
+        };
+        let (before, after) = (*before, *after);
+
+        assert_eq!(
+            &doc.paint(16, 16, 1.0).unwrap().pixels[..4],
+            &[0, 0, 255, 255]
+        );
+        doc.provide_stylesheet(after, "body { background: blue }");
+        doc.provide_stylesheet(before, "body { background: red }");
+        assert_eq!(
+            &doc.paint(16, 16, 1.0).unwrap().pixels[..4],
+            &[255, 0, 0, 255]
+        );
+        doc.provide_stylesheet(after, "");
+        doc.provide_stylesheet(before, "body { background: blue }");
+        assert_eq!(
+            &doc.paint(16, 16, 1.0).unwrap().pixels[..4],
+            &[0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn meta_csp_limits_linked_stylesheets_to_allowed_policies() {
+        for (policy, allowed) in [
+            ("style-src 'none'", false),
+            ("style-src 'self' 'unsafe-inline'; default-src 'none'", true),
+            ("STYLE-SRC-ELEM 'SELF'; style-src 'none'", true),
+            ("style-src-elem; style-src 'self'", false),
+            ("default-src 'self'; style-src-attr 'none'", true),
+            ("default-src https:", false),
+            ("script-src 'none'", true),
+            ("sandbox allow-same-origin; style-src 'self'", true),
+            ("sandbox allow-scripts; style-src 'self'", false),
+            ("style-src 'self'; style-src 'none'", true),
+            ("style-src 'none'; style-src 'self'", false),
+            ("style-src 'self', default-src 'none'", false),
+            ("style-src 'self', script-src 'none'", true),
+            ("style-src 'self' 'unclosed", false),
+            ("", false),
+        ] {
+            let page = format!(
+                r#"<html><head><link rel='stylesheet' href='before.css'>
+                <meta http-equiv='Content-Security-Policy' content="{policy}">
+                <link rel='stylesheet' href='after.css'><script src='main.js'></script>
+                </head></html>"#,
+            );
+            let doc = RenderDocument::prepare(page.as_bytes(), true).unwrap();
+            assert_eq!(
+                doc.external_stylesheets().count(),
+                if allowed { 2 } else { 0 },
+                "{policy}"
+            );
+            assert_eq!(doc.external_scripts().count(), 0);
+            assert!(doc.media_restricted);
+        }
+    }
+
+    #[test]
+    fn meta_csp_requires_all_policies_in_document_head() {
+        let allow = r#"<meta http-equiv='Content-Security-Policy' content="style-src 'self'">"#;
+        let deny = r#"<meta http-equiv='Content-Security-Policy' content="style-src-elem 'none'">"#;
+        let link = "<link rel='stylesheet' href='site.css'>";
+        for page in [
+            format!("<head>{allow}{deny}{link}</head>"),
+            format!("<head>{link}</head><body>{allow}</body>"),
+            format!("<head><template><head>{allow}</head></template>{link}</head>"),
+            format!("<head><meta http-equiv='Content-Security-Policy'>{link}</head>"),
+        ] {
+            let doc = RenderDocument::prepare(page.as_bytes(), false).unwrap();
+            assert_eq!(doc.external_stylesheets().count(), 0, "{page}");
+        }
+    }
+
+    #[test]
+    fn inputs_paint_and_hit_independently_of_page_scripts() {
+        let page = br#"<body style='margin:0'><form>
+            <input id='hidden' type='HIDDEN' value='never paint' style='display:block'>
+            <input id='password' type='password' style='width:100px;height:40px'>
+            <button id='submit'><span id='label'>Go</span></button></form>"#;
+        let mut doc = RenderDocument::new(page, false).unwrap();
+        let password = doc.document.by_id("password").unwrap();
+        let hidden = doc.document.by_id("hidden").unwrap();
+        let submit = doc.document.by_id("submit").unwrap();
+        let label = doc.document.by_id("label").unwrap();
+        assert!(doc.input_is_password(password));
+        assert!(doc.is_editable_input(password));
+        assert!(!doc.is_editable_input(hidden));
+        assert!(doc.form_submission(label, false).is_some());
+        assert!(doc.form_submission(password, false).is_none());
+
+        let empty = doc.paint(200, 100, 1.0).unwrap();
+        let hit = empty
+            .hits
+            .iter()
+            .find(|hit| hit.element == password)
+            .unwrap();
+        assert!(hit.width >= 100.0 && hit.height >= 40.0);
+        assert!(empty.hits.iter().any(|hit| hit.element == submit));
+        assert!(!empty.hits.iter().any(|hit| hit.element == hidden));
+
+        doc.set_input_value(password, "aaaa".into()).unwrap();
+        let first = doc.paint(200, 100, 1.0).unwrap();
+        assert_ne!(first.pixels, empty.pixels);
+        doc.set_input_value(password, "WWWW".into()).unwrap();
+        let second = doc.paint(200, 100, 1.0).unwrap();
+        assert_eq!(first.pixels, second.pixels);
+        assert_eq!(doc.input_value(password), Some("WWWW"));
+    }
+
+    #[test]
+    fn form_submission_preserves_control_order_and_submitter_overrides() {
+        let page = br#"<input form='login' name='locale' value='en'>
+          <form id='login' action='/default' method='get'>
+            <input type='hidden' name='token' value='a&amp;b'>
+            <input id='email' type='email' name='account' required>
+            <input id='password' type='password' name='password' maxlength='4' required>
+            <fieldset disabled><legend><input name='hint' value='allowed'></legend>
+              <input name='ignored' value='disabled'></fieldset>
+            <input name='account' value='alias' readonly>
+            <input name='skip' form='missing'>
+            <input name='remember' type='checkbox' checked>
+            <input name='unchecked' type='checkbox'>
+            <select name='language'><option>English</option><option value='ja' selected>Japanese</option></select>
+            <template><input name='inert' value='ignored'></template>
+            <button id='next' name='next' value='continue' formaction='/session' formmethod='POST'>Next</button>
+            <button id='preview' formmethod='post'>Preview</button>
+            <button id='unsafe'>Unsafe GET</button>
+          </form>
+          <input form='login' name='locale' value='zh'>"#;
+        let mut doc = RenderDocument::new(page, false).unwrap();
+        let email = doc.document.by_id("email").unwrap();
+        let password = doc.document.by_id("password").unwrap();
+        let next = doc.document.by_id("next").unwrap();
+        let preview = doc.document.by_id("preview").unwrap();
+        let unsafe_get = doc.document.by_id("unsafe").unwrap();
+        assert!(doc.form_submission(next, false).is_none());
+        doc.set_input_value(
+            email,
+            " alice@example.test
+ "
+            .into(),
+        )
+        .unwrap();
+        doc.set_input_value(password, "ö🔒xz".into()).unwrap();
+
+        let submission = doc.form_submission(email, true).unwrap();
+        assert_eq!(submission.action, "/session");
+        assert_eq!(submission.method, FormMethod::Post);
+        assert_eq!(
+            submission
+                .fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("locale", "en"),
+                ("token", "a&b"),
+                ("account", "alice@example.test"),
+                ("password", "ö🔒x"),
+                ("hint", "allowed"),
+                ("account", "alias"),
+                ("remember", "on"),
+                ("language", "ja"),
+                ("next", "continue"),
+                ("locale", "zh"),
+            ]
+        );
+        let preview = doc.form_submission(preview, false).unwrap();
+        assert_eq!(preview.action, "/default");
+        assert_eq!(preview.method, FormMethod::Post);
+        assert!(doc.form_submission(unsafe_get, false).is_none());
+        assert!(!preview.fields.iter().any(|(key, _)| key == "next"));
+    }
+
+    #[test]
+    fn forms_respect_meta_policy_and_allow_ordinary_get_forms() {
+        let form = "<form action='/search'><input id='q' name='q' value='test'></form>";
+        let doc = RenderDocument::new(form.as_bytes(), false).unwrap();
+        let q = doc.document.by_id("q").unwrap();
+        let submission = doc.form_submission(q, true).unwrap();
+        assert_eq!(submission.action, "/search");
+        assert_eq!(submission.method, FormMethod::Get);
+        assert_eq!(submission.fields, [("q".into(), "test".into())]);
+
+        let page = format!(
+            "<meta http-equiv='Content-Security-Policy' content=\"default-src 'self'; form-action 'none'\">{form}"
+        );
+        let doc = RenderDocument::new(page.as_bytes(), false).unwrap();
+        assert!(doc
+            .form_submission(doc.document.by_id("q").unwrap(), true)
+            .is_none());
+    }
+
+    #[test]
     fn button_box_paints_and_receives_clicks_outside_text_in_flex() {
         let page = br#"<body style='margin:0'><div style='display:flex;justify-content:end;width:200px'>
         <button id='b' style='width:100px;height:60px;background:red'>OK</button></div><script>
@@ -948,7 +2198,7 @@ mod tests {
 
     #[test]
     fn webgl_canvas_clear_composites_and_keeps_context_across_scripts() {
-        let page = br#"<body style='margin:0;background:#ffffff'><canvas id='c' width='4' height='3' style='width:8px;height:6px'></canvas><script>
+        let page = br#"<body style='margin:0;background:#ffffff'><canvas id='c' width='4' height='3' style='display:block;width:8px;height:6px'></canvas><script>
         let c = document.getElementById('c');
         let gl = c.getContext('webgl');
         gl.clearColor(1, 0, 0, 0.5);
@@ -1065,5 +2315,493 @@ mod tests {
         let document = format!("<title>{}</title>", "字".repeat(300));
         let frame = render(document.as_bytes(), 3, 3, 1.0).unwrap();
         assert_eq!(frame.title.unwrap(), "字".repeat(256));
+    }
+
+    #[test]
+    fn resolves_block_height_percentages_against_definite_parent_content_height() {
+        let page = br#"<body style='margin:0;background:white'>
+        <div style='height:80px;max-height:60px;padding:10px 0'>
+          <div style='height:75%;max-height:50%;background:#333'></div>
+          <div style='height:10%;min-height:25%;background:#999'></div>
+        </div>
+        <div style='min-height:40px'>
+          <div style='height:50%;background:#333'></div>
+        </div></body>"#;
+        let frame = render(page, 100, 130, 1.0).unwrap();
+        let pixel = |y: usize| &frame.pixels[(y * 100 + 50) * 4..][..4];
+        assert_eq!(pixel(9), &[255, 255, 255, 255]);
+        assert_eq!(pixel(10), &[51, 51, 51, 255]);
+        assert_eq!(pixel(39), &[51, 51, 51, 255]);
+        assert_eq!(pixel(40), &[153, 153, 153, 255]);
+        assert_eq!(pixel(54), &[153, 153, 153, 255]);
+        assert_eq!(pixel(55), &[255, 255, 255, 255]);
+        assert_eq!(pixel(80), &[255, 255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod atom_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+
+    fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
+        let offset = (y * 200 + x) * 4;
+        frame.pixels[offset..offset + 4].try_into().unwrap()
+    }
+
+    fn page(body: &str) -> Frame {
+        let html = format!("<body style='margin:0;font:16px/20px Helvetica'>{body}");
+        render(html.as_bytes(), 200, 80, 1.0).unwrap()
+    }
+
+    #[test]
+    fn inline_blocks_share_a_line_and_shrink_to_fit() {
+        let frame = page(
+            "<span style='display:inline-block;width:30px;height:20px;background:red'></span>\
+             <span style='display:inline-block;width:30px;height:20px;background:blue'></span>",
+        );
+        let row = (0..60).find(|&y| pixel(&frame, 10, y) == RED).unwrap();
+        // The second box starts after the first plus one collapsed space.
+        let blue = (0..200)
+            .find(|&x| pixel(&frame, x, row + 5) == BLUE)
+            .unwrap();
+        assert!((30..45).contains(&blue), "{blue}");
+        assert_eq!(pixel(&frame, 100, row + 5), WHITE);
+    }
+
+    #[test]
+    fn inline_block_height_grows_the_line_box() {
+        let frame = page(
+            "<span style='display:inline-block;width:10px;height:50px;background:red'></span>x<div style='width:10px;height:10px;background:blue'></div>",
+        );
+        let below = (0..80).find(|&y| pixel(&frame, 5, y) == BLUE).unwrap();
+        assert!(below >= 50, "{below}");
+    }
+
+    #[test]
+    fn inline_blocks_wrap_to_the_next_line_when_the_row_is_full() {
+        let frame = page(
+            "<span style='display:inline-block;width:120px;height:10px;background:red'></span>\
+             <span style='display:inline-block;width:120px;height:10px;background:blue'></span>",
+        );
+        let red = (0..80).find(|&y| pixel(&frame, 5, y) == RED).unwrap();
+        let blue = (0..80).find(|&y| pixel(&frame, 5, y) == BLUE).unwrap();
+        assert!(blue >= red + 10, "{red} {blue}");
+    }
+
+    #[test]
+    fn replaced_elements_sit_on_the_text_baseline() {
+        let frame =
+            page("A<svg width='10' height='10'><rect width='10' height='10' fill='red'/></svg>B");
+        let top = (0..80)
+            .find(|&y| (10..14).any(|x| pixel(&frame, x, y) == RED))
+            .unwrap();
+        let bottom = (0..80)
+            .rev()
+            .find(|&y| (10..14).any(|x| pixel(&frame, x, y) == RED))
+            .unwrap();
+        assert!((8..=9).contains(&(bottom - top)), "{top} {bottom}");
+        // The glyph baseline of a 20px line with a 16px font is about 15px down.
+        assert!((10..=18).contains(&(bottom + 1)), "{bottom}");
+    }
+
+    #[test]
+    fn inputs_and_buttons_flow_inline_with_their_labels() {
+        let frame = page(
+            "<label>Name <input style='width:50px;height:20px;background:red;border:0'></label>",
+        );
+        let row = (0..80)
+            .find(|&y| (40..100).any(|x| pixel(&frame, x, y) == RED))
+            .unwrap();
+        assert!(row < 20, "{row}");
+        let left = (0..200)
+            .find(|&x| pixel(&frame, x, row + 5) == RED)
+            .unwrap();
+        assert!(left > 30, "{left}");
+    }
+}
+
+#[cfg(test)]
+mod margin_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+
+    fn column(body: &str) -> Vec<[u8; 4]> {
+        let html = format!("<body style='margin:0'>{body}");
+        let frame = render(html.as_bytes(), 40, 200, 1.0).unwrap();
+        (0..200)
+            .map(|y| frame.pixels[(y * 40 + 5) * 4..][..4].try_into().unwrap())
+            .collect()
+    }
+
+    fn first(column: &[[u8; 4]], color: [u8; 4]) -> usize {
+        column.iter().position(|&c| c == color).unwrap()
+    }
+
+    #[test]
+    fn sibling_margins_collapse_to_the_larger_one() {
+        let c = column(
+            "<div style='height:10px;background:red;margin-bottom:20px'></div>\
+             <div style='height:10px;background:blue;margin-top:30px'></div>",
+        );
+        assert_eq!(first(&c, BLUE), 10 + 30);
+    }
+
+    #[test]
+    fn negative_margins_add_to_the_largest_positive_one() {
+        let c = column(
+            "<div style='height:10px;background:red;margin-bottom:20px'></div>\
+             <div style='height:10px;background:blue;margin-top:-5px'></div>",
+        );
+        assert_eq!(first(&c, BLUE), 10 + 15);
+    }
+
+    #[test]
+    fn a_parent_shares_its_first_childs_top_margin() {
+        let c = column(
+            "<div style='background:red;margin-top:10px'>\
+             <div style='margin-top:30px;height:10px;background:blue'></div></div>",
+        );
+        assert_eq!(first(&c, BLUE), 30);
+        assert_eq!(c[0], WHITE);
+    }
+
+    #[test]
+    fn padding_or_a_new_formatting_context_stops_the_collapse() {
+        let c = column(
+            "<div style='background:red;padding-top:1px'>\
+             <div style='margin-top:30px;height:10px;background:blue'></div></div>",
+        );
+        assert_eq!(first(&c, RED), 0);
+        assert_eq!(first(&c, BLUE), 31);
+        let c = column(
+            "<div style='background:red;overflow:hidden'>\
+             <div style='margin-top:30px;height:10px;background:blue'></div></div>",
+        );
+        assert_eq!(first(&c, RED), 0);
+        assert_eq!(first(&c, BLUE), 30);
+    }
+
+    #[test]
+    fn a_parent_shares_its_last_childs_bottom_margin() {
+        let c = column(
+            "<div style='background:red'><div style='height:10px;margin-bottom:30px'></div></div>\
+             <div style='height:10px;background:blue;margin-top:5px'></div>",
+        );
+        assert_eq!(first(&c, RED), 0);
+        assert_eq!(first(&c, BLUE), 10 + 30);
+    }
+
+    #[test]
+    fn empty_blocks_collapse_their_own_margins_through() {
+        let c = column(
+            "<div style='height:10px;background:red'></div>\
+             <div style='margin:30px 0 20px'></div>\
+             <div style='height:10px;background:blue;margin-top:5px'></div>",
+        );
+        assert_eq!(first(&c, BLUE), 10 + 30);
+    }
+
+    #[test]
+    fn body_margin_collapses_with_the_first_heading_margin() {
+        let html = "<style>body{margin:8px} h1{margin:21px 0;font-size:10px;background:blue}</style><h1>x</h1>";
+        let frame = render(html.as_bytes(), 40, 100, 1.0).unwrap();
+        let row = (0..100)
+            .position(|y| frame.pixels[(y * 40 + 20) * 4..][..4] == BLUE)
+            .unwrap();
+        assert_eq!(row, 21);
+    }
+}
+
+#[cfg(test)]
+mod inline_decoration_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+
+    fn frame(body: &str) -> Frame {
+        let html = format!("<body style='margin:0;font:16px/24px Helvetica'>{body}");
+        render(html.as_bytes(), 200, 60, 1.0).unwrap()
+    }
+
+    fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
+        frame.pixels[(y * 200 + x) * 4..][..4].try_into().unwrap()
+    }
+
+    fn extent(frame: &Frame, color: [u8; 4]) -> (usize, usize, usize, usize) {
+        let mut found = (usize::MAX, usize::MAX, 0, 0);
+        for y in 0..60 {
+            for x in 0..200 {
+                if pixel(frame, x, y) == color {
+                    found = (
+                        found.0.min(x),
+                        found.1.min(y),
+                        found.2.max(x),
+                        found.3.max(y),
+                    );
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn inline_backgrounds_cover_the_text_and_its_padding() {
+        let plain = frame("<span>ab</span>");
+        let padded = frame("<span style='background:red;padding:0 10px'>ab</span>");
+        let (left, top, right, bottom) = extent(&padded, RED);
+        // Content area of the font, not the 24px line box.
+        assert!((16..=20).contains(&(bottom - top + 1)), "{top} {bottom}");
+        assert!(top >= 2, "{top}");
+        // Ten pixels of padding on each side widen the painted box.
+        assert!(left < 2 && right >= 20 + 10, "{left} {right}");
+        assert_eq!(extent(&plain, RED).2, 0);
+    }
+
+    #[test]
+    fn inline_padding_and_margin_push_neighbouring_text_aside() {
+        let a = frame("x<b style='margin:0 7px;padding:0 5px'>y</b>z");
+        let b = frame("x<b>y</b>z");
+        let text_right = |f: &Frame| {
+            (0..200)
+                .rev()
+                .find(|&x| (0..60).any(|y| pixel(f, x, y) != WHITE))
+                .unwrap()
+        };
+        assert!((text_right(&a) as i32 - text_right(&b) as i32 - 24).abs() <= 1);
+    }
+
+    #[test]
+    fn inline_borders_and_radius_paint_around_the_text() {
+        let f =
+            frame("<span style='border:2px solid red;border-radius:6px;padding:1px 4px'>hi</span>");
+        let (left, top, right, bottom) = extent(&f, RED);
+        assert!(right > left + 10 && bottom > top + 10);
+        // The rounded corner leaves the very corner pixel unpainted.
+        assert_ne!(pixel(&f, left, top), RED);
+    }
+
+    #[test]
+    fn inline_boxes_split_across_lines_paint_on_each_line() {
+        let f = frame(
+            "<span style='background:red'>aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj</span>",
+        );
+        let (_, top, _, bottom) = extent(&f, RED);
+        assert!(bottom - top > 24, "{top} {bottom}");
+    }
+}
+
+#[cfg(test)]
+mod form_style_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+
+    fn frame(body: &str, dark: bool) -> Frame {
+        let html = format!("<body style='margin:0;font:13px Helvetica'>{body}");
+        let mut document = RenderDocument::new(html.as_bytes(), false).unwrap();
+        document.set_dark(dark);
+        document.paint(240, 120, 1.0).unwrap()
+    }
+
+    fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
+        frame.pixels[(y * 240 + x) * 4..][..4].try_into().unwrap()
+    }
+
+    fn differs(frame: &Frame, x0: usize, y0: usize, x1: usize, y1: usize, from: [u8; 4]) -> usize {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(frame, x, y) != from)
+            .count()
+    }
+
+    #[test]
+    fn text_fields_use_the_custom_rounded_style_not_native_controls() {
+        let f = frame("<input value='Ada'>", false);
+        // A 22px tall box with a one pixel border in a neutral grey.
+        let edge = pixel(&f, 60, 0);
+        assert!((100..200).contains(&edge[0]) && edge[2] < 200, "{edge:?}");
+        assert_ne!(edge, WHITE);
+        assert_eq!(pixel(&f, 60, 21)[3], 255);
+        assert_eq!(pixel(&f, 60, 23), WHITE);
+        // Rounded corners leave the corner pixel lighter than the straight edge.
+        assert!(pixel(&f, 0, 0)[0] > edge[0]);
+        // The value is painted inside.
+        assert!(differs(&f, 7, 4, 30, 18, WHITE) > 10);
+    }
+
+    #[test]
+    fn author_css_wins_over_the_default_control_style() {
+        let f = frame(
+            "<input style='background:red;border:2px solid blue;border-radius:0;width:60px;height:20px'>",
+            false,
+        );
+        assert_eq!(pixel(&f, 30, 10), RED);
+        assert_eq!(pixel(&f, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&f, 1, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel(&f, 62, 10), WHITE);
+    }
+
+    #[test]
+    fn placeholders_are_lighter_than_values_and_disabled_fields_are_dimmed() {
+        let value = frame("<input value='abc'>", false);
+        let placeholder = frame("<input placeholder='abc'>", false);
+        let darkest = |f: &Frame| {
+            (4..18)
+                .flat_map(|y| (6..40).map(move |x| (x, y)))
+                .map(|(x, y)| pixel(f, x, y)[0])
+                .min()
+                .unwrap()
+        };
+        assert!(darkest(&placeholder) > darkest(&value) + 40);
+        let disabled = frame("<input value='abc' disabled>", false);
+        assert_ne!(pixel(&disabled, 80, 10), WHITE);
+    }
+
+    #[test]
+    fn checked_checkboxes_and_radios_paint_the_accent_and_a_white_mark() {
+        let checkbox = frame("<input type=checkbox checked>", false);
+        let blue = pixel(&checkbox, 5, 8);
+        assert!(blue[0] > blue[2], "{blue:?}");
+        let radio = frame("<input type=radio checked>", false);
+        assert_eq!(pixel(&radio, 11, 10), WHITE);
+        assert!(pixel(&radio, 6, 5)[0] > pixel(&radio, 6, 5)[2]);
+        let unchecked = frame("<input type=checkbox>", false);
+        assert_eq!(pixel(&unchecked, 12, 10), WHITE);
+    }
+
+    #[test]
+    fn autofocus_draws_a_focus_ring_and_a_caret() {
+        let plain = frame("<div style='height:3px'></div><input value='x'>", false);
+        let focused = frame(
+            "<div style='height:3px'></div><input value='x' autofocus>",
+            false,
+        );
+        // The ring sits outside the border box, in the accent colour.
+        let ring = pixel(&focused, 60, 2);
+        assert!(ring[0] > ring[2], "{ring:?}");
+        assert_eq!(pixel(&plain, 60, 2), WHITE);
+        assert!(differs(&focused, 6, 6, 16, 20, WHITE) > differs(&plain, 6, 6, 16, 20, WHITE));
+    }
+
+    #[test]
+    fn controls_follow_the_colour_scheme() {
+        let light = frame("<input value='abc'>", false);
+        let dark = frame("<input value='abc'>", true);
+        assert_eq!(pixel(&light, 100, 10), WHITE);
+        let dark_field = pixel(&dark, 100, 10);
+        assert!(dark_field[0] < 80, "{dark_field:?}");
+        // Dark mode text is light.
+        let lightest = (4..18)
+            .flat_map(|y| (6..30).map(move |x| (x, y)))
+            .map(|(x, y)| pixel(&dark, x, y)[0])
+            .max()
+            .unwrap();
+        assert!(lightest > 150);
+    }
+
+    #[test]
+    fn selects_show_the_chosen_option_and_buttons_fit_their_labels() {
+        let select = frame(
+            "<select><option>Short</option><option selected>Much longer label</option></select>",
+            false,
+        );
+        // Label text on the left and the chevron on the right.
+        assert!(differs(&select, 6, 4, 100, 18, WHITE) > 30);
+        let right_edge = (0..240)
+            .rev()
+            .find(|&x| differs(&select, x, 0, x + 1, 22, WHITE) > 0)
+            .unwrap();
+        assert!(right_edge > 110, "{right_edge}");
+        let button = frame("<button>Go</button>", false);
+        let width = (0..240)
+            .rev()
+            .find(|&x| differs(&button, x, 0, x + 1, 22, WHITE) > 0)
+            .unwrap();
+        assert!((30..60).contains(&width), "{width}");
+    }
+
+    #[test]
+    fn textareas_default_to_two_rows_and_show_their_placeholder() {
+        let f = frame("<textarea placeholder='Notes'></textarea>", false);
+        let bottom = (0..120)
+            .rev()
+            .find(|&y| differs(&f, 40, y, 41, y + 1, WHITE) > 0)
+            .unwrap();
+        assert!((30..50).contains(&bottom), "{bottom}");
+        assert!(differs(&f, 6, 4, 60, 20, WHITE) > 10);
+    }
+}
+
+#[cfg(test)]
+mod text_flow_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+
+    fn frame(body: &str) -> Frame {
+        let html = format!("<body style='margin:0;font:16px Helvetica'>{body}");
+        render(html.as_bytes(), 200, 120, 1.0).unwrap()
+    }
+
+    fn rows_with_ink(frame: &Frame) -> Vec<usize> {
+        (0..120)
+            .filter(|&y| (0..200).any(|x| frame.pixels[(y * 200 + x) * 4..][..4] != WHITE))
+            .collect()
+    }
+
+    fn bands(rows: &[usize]) -> usize {
+        rows.windows(2).filter(|w| w[1] != w[0] + 1).count() + usize::from(!rows.is_empty())
+    }
+
+    #[test]
+    fn preformatted_text_keeps_newlines_and_indentation() {
+        let pre = frame("<div style='white-space:pre'>one\n  two\nthree</div>");
+        assert!(bands(&rows_with_ink(&pre)) >= 3);
+        let normal = frame("<div>one\n  two\nthree</div>");
+        assert_eq!(bands(&rows_with_ink(&normal)), 1);
+    }
+
+    #[test]
+    fn nowrap_keeps_a_long_sentence_on_one_line() {
+        let long = "word ".repeat(30);
+        let wrapped = frame(&format!("<div>{long}</div>"));
+        let nowrap = frame(&format!("<div style='white-space:nowrap'>{long}</div>"));
+        assert!(rows_with_ink(&wrapped).len() > rows_with_ink(&nowrap).len() * 2);
+    }
+
+    #[test]
+    fn text_transform_changes_the_painted_glyphs() {
+        let lower = frame("<div>abc</div>");
+        let upper = frame("<div style='text-transform:uppercase'>abc</div>");
+        assert_ne!(lower.pixels, upper.pixels);
+        let again = frame("<div>ABC</div>");
+        assert_eq!(upper.pixels, again.pixels);
+    }
+
+    #[test]
+    fn line_through_draws_a_strike_across_the_text() {
+        let plain = frame("<div>strike</div>");
+        let struck = frame("<div style='text-decoration:line-through'>strike</div>");
+        let ink = |f: &Frame| f.pixels.iter().filter(|&&b| b != 255).count();
+        assert!(
+            ink(&struck) > ink(&plain),
+            "{} {}",
+            ink(&struck),
+            ink(&plain)
+        );
     }
 }

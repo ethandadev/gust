@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -8,8 +8,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::parser::{
-    self, collect_variables, ArrayItem, Binary, Bindings, Declaration, Expr, ExprKind,
-    ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function, Stmt, SwitchCase, Unary,
+    self, collect_variables, has_use_strict_directive, ArrayItem, Binary, Bindings, Declaration,
+    Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function, FunctionKind, Stmt,
+    SwitchCase, Unary,
 };
 use super::{Error, Failure, Host, ObjectId, Value, MAX_SOURCE_BYTES, MAX_STEPS, MAX_STRING_BYTES};
 
@@ -27,6 +28,24 @@ static NEXT_SYMBOL: AtomicU64 = AtomicU64::new(100);
 static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
 
 type EnvironmentId = usize;
+
+#[path = "modules.rs"]
+mod modules;
+pub use modules::DynamicImportRequest;
+use modules::{DynamicImports, ModuleBinding, ModuleRecord};
+
+#[path = "promise.rs"]
+mod promise;
+use promise::{PromiseCallback, PromiseJob, PromiseState};
+
+mod async_function;
+use async_function::AsyncContinuation;
+
+mod binary;
+mod json;
+mod trusted_types;
+pub use trusted_types::TrustedType;
+use trusted_types::{TrustedTypePolicy, TrustedTypes};
 
 unsafe extern "C" {
     fn gust_regex_match(
@@ -79,6 +98,12 @@ pub struct Realm {
     environments: Vec<Environment>,
     objects: Vec<Object>,
     stored_bytes: usize,
+    modules: HashMap<String, ModuleRecord>,
+    dynamic_imports: DynamicImports,
+    promise_prototype: ObjectId,
+    jobs: VecDeque<PromiseJob>,
+    pending_promise_reactions: usize,
+    trusted_types: TrustedTypes,
 }
 
 impl Default for Realm {
@@ -207,6 +232,9 @@ impl Realm {
             );
         }
         for (name, builtin) in [
+            ("Promise", Builtin::Promise),
+            ("JSON", Builtin::Json),
+            ("queueMicrotask", Builtin::QueueMicrotask),
             ("Error", Builtin::Error),
             ("TypeError", Builtin::TypeError),
             ("ReferenceError", Builtin::ReferenceError),
@@ -227,7 +255,8 @@ impl Realm {
             );
         }
         let mut objects: Vec<Object> = Builtin::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .map(|builtin| Object::new(ObjectKind::Builtin(builtin)))
             .collect();
         objects[Builtin::Math as usize].kind = ObjectKind::Math;
@@ -236,6 +265,18 @@ impl Realm {
             index: objects.len(),
         };
         objects.push(Object::new(ObjectKind::Ordinary));
+        let mut json = Object::new(ObjectKind::Ordinary);
+        json.prototype = Some(prototype);
+        json.properties.insert(
+            "parse".into(),
+            Value::Object(ObjectId {
+                realm: id,
+                index: Builtin::JsonParse as usize,
+            }),
+        );
+        json.property_order.push("parse".into());
+        json.non_enumerable.insert("parse".into());
+        objects[Builtin::Json as usize] = json;
         objects[prototype.index].properties.insert(
             "hasOwnProperty".into(),
             Value::Object(ObjectId {
@@ -269,6 +310,7 @@ impl Realm {
         objects[Builtin::Array as usize]
             .properties
             .insert("prototype".into(), Value::Object(array_prototype));
+        binary::initialize(id, &mut global, &mut objects, prototype);
         let mut error_prototype = prototype;
         for (name, builtin) in [
             ("Error", Builtin::Error),
@@ -340,20 +382,38 @@ impl Realm {
                 Value::Symbol(index as u64, Some(format!("Symbol.{name}"))),
             );
         }
+        let promise_prototype = promise::install(id, prototype, &mut objects);
+        let trusted_types = TrustedTypes::install(id, prototype, &mut global, &mut objects);
         Self {
             id,
             environments: vec![global],
             objects,
             stored_bytes: 0,
+            modules: HashMap::new(),
+            dynamic_imports: DynamicImports::default(),
+            promise_prototype,
+            jobs: VecDeque::new(),
+            pending_promise_reactions: 0,
+            trusted_types,
         }
     }
 
     /// Evaluates one classic script in this persistent realm.
     pub fn eval(&mut self, source: &str, host: &mut impl Host) -> Result<Value, Error> {
+        self.eval_with_url(source, "", host)
+    }
+
+    /// Evaluates a classic script with a source URL for resolving dynamic imports.
+    pub fn eval_with_url(
+        &mut self,
+        source: &str,
+        url: &str,
+        host: &mut impl Host,
+    ) -> Result<Value, Error> {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(Error::limit("source size"));
         }
-        let statements = parser::parse(source)?;
+        let statements = parser::parse(source, url)?;
         let mut evaluator = Evaluator::new(self, host);
         let frame = Frame {
             env: 0,
@@ -377,6 +437,22 @@ impl Realm {
         Evaluator::new(self, host).invoke(function, receiver, arguments)
     }
 
+    /// Allocates a plain JavaScript object with the supplied own data properties.
+    pub(crate) fn host_record(&mut self, properties: &[(&str, Value)]) -> Result<Value, Error> {
+        let Value::Object(id) = self.new_object(ObjectKind::Ordinary)? else {
+            unreachable!();
+        };
+        for (key, value) in properties {
+            self.account_for(key, value)?;
+            let object = &mut self.objects[id.index];
+            if !object.properties.contains_key(*key) {
+                object.property_order.push((*key).into());
+            }
+            object.properties.insert((*key).into(), value.clone());
+        }
+        Ok(Value::Object(id))
+    }
+
     fn environment(
         &mut self,
         parent: EnvironmentId,
@@ -391,8 +467,10 @@ impl Realm {
         } else {
             self.environments[parent].variables
         };
-        self.environments
-            .push(Environment::new(Some(parent), variables));
+        let mut environment = Environment::new(Some(parent), variables);
+        environment.module_code = self.environments[parent].module_code;
+        environment.import_meta = self.environments[parent].import_meta;
+        self.environments.push(environment);
         Ok(id)
     }
 
@@ -467,6 +545,10 @@ struct Environment {
     variables: EnvironmentId,
     bindings: HashMap<String, Binding>,
     captured: bool,
+    module_code: bool,
+    module_scope: bool,
+    import_meta: Option<ObjectId>,
+    imports: HashMap<String, ModuleBinding>,
 }
 
 impl Environment {
@@ -476,6 +558,10 @@ impl Environment {
             variables,
             bindings: HashMap::new(),
             captured: false,
+            module_code: false,
+            module_scope: false,
+            import_meta: None,
+            imports: HashMap::new(),
         }
     }
 }
@@ -496,6 +582,7 @@ struct Object {
     non_writable: HashSet<String>,
     accessors: HashMap<String, (Value, Value)>,
     prototype: Option<ObjectId>,
+    module_exports: Option<HashMap<String, ModuleBinding>>,
 }
 
 impl Object {
@@ -511,6 +598,7 @@ impl Object {
             non_writable: HashSet::new(),
             accessors: HashMap::new(),
             prototype: None,
+            module_exports: None,
         }
     }
 }
@@ -548,12 +636,19 @@ enum ObjectKind {
     Array {
         length: u32,
     },
+    ArrayBuffer(Vec<u8>),
+    Uint8Array(binary::ByteView),
     Function(Closure),
     BoundFunction {
         target: Value,
         receiver: Value,
         args: Vec<Value>,
     },
+    TrustedTypeFactory,
+    TrustedTypePolicy(TrustedTypePolicy),
+    TrustedValue(TrustedType, String),
+    Promise(PromiseState),
+    PromiseCallback(PromiseCallback),
     Builtin(Builtin),
 }
 
@@ -613,6 +708,9 @@ enum Builtin {
     ObjectCreate,
     ObjectGetPrototypeOf,
     ObjectSetPrototypeOf,
+    ArrayBuffer,
+    ArrayBufferIsView,
+    Uint8Array,
     Float32Array,
     Symbol,
     SymbolFor,
@@ -640,10 +738,37 @@ enum Builtin {
     MathLog,
     MathMin,
     MathRandom,
+    Promise,
+    PromiseResolve,
+    PromiseReject,
+    PromiseThen,
+    PromiseCatch,
+    PromiseFinally,
+    PromiseAll,
+    PromiseRace,
+    QueueMicrotask,
+    Json,
+    JsonParse,
+    TrustedHtml,
+    TrustedScript,
+    TrustedScriptUrl,
+    TrustedCreatePolicy,
+    TrustedCreateHtml,
+    TrustedCreateScript,
+    TrustedCreateScriptUrl,
+    TrustedIsHtml,
+    TrustedIsScript,
+    TrustedIsScriptUrl,
+    TrustedHtmlToString,
+    TrustedScriptToString,
+    TrustedScriptUrlToString,
+    TrustedGetPropertyType,
+    TrustedGetAttributeType,
+    String,
 }
 
 impl Builtin {
-    const ALL: [Self; 81] = [
+    const ALL: &'static [Self] = &[
         Self::Error,
         Self::TypeError,
         Self::ReferenceError,
@@ -698,6 +823,9 @@ impl Builtin {
         Self::ObjectCreate,
         Self::ObjectGetPrototypeOf,
         Self::ObjectSetPrototypeOf,
+        Self::ArrayBuffer,
+        Self::ArrayBufferIsView,
+        Self::Uint8Array,
         Self::Float32Array,
         Self::Symbol,
         Self::SymbolFor,
@@ -725,6 +853,33 @@ impl Builtin {
         Self::MathLog,
         Self::MathMin,
         Self::MathRandom,
+        Self::Promise,
+        Self::PromiseResolve,
+        Self::PromiseReject,
+        Self::PromiseThen,
+        Self::PromiseCatch,
+        Self::PromiseFinally,
+        Self::PromiseAll,
+        Self::PromiseRace,
+        Self::QueueMicrotask,
+        Self::Json,
+        Self::JsonParse,
+        Self::TrustedHtml,
+        Self::TrustedScript,
+        Self::TrustedScriptUrl,
+        Self::TrustedCreatePolicy,
+        Self::TrustedCreateHtml,
+        Self::TrustedCreateScript,
+        Self::TrustedCreateScriptUrl,
+        Self::TrustedIsHtml,
+        Self::TrustedIsScript,
+        Self::TrustedIsScriptUrl,
+        Self::TrustedHtmlToString,
+        Self::TrustedScriptToString,
+        Self::TrustedScriptUrlToString,
+        Self::TrustedGetPropertyType,
+        Self::TrustedGetAttributeType,
+        Self::String,
     ];
 
     fn for_array(key: &str) -> Option<Self> {
@@ -795,7 +950,7 @@ enum ArrayReceiver {
     Host(u64),
 }
 
-struct Evaluator<'a, H> {
+struct Evaluator<'a, H: ?Sized> {
     realm: &'a mut Realm,
     host: &'a mut H,
     steps: usize,
@@ -803,7 +958,7 @@ struct Evaluator<'a, H> {
     nesting: usize,
 }
 
-impl<'a, H: Host> Evaluator<'a, H> {
+impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
     fn new(realm: &'a mut Realm, host: &'a mut H) -> Self {
         Self {
             realm,
@@ -851,6 +1006,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
         let mut variables = HashSet::new();
         collect_variables(body, &mut variables);
         let mut lexical = HashMap::new();
+        let module_scope = self.realm.environments[frame.env].module_scope;
         for statement in body {
             match statement {
                 Stmt::Declare(mode, names) if *mode != Declaration::Var => {
@@ -872,7 +1028,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         .name
                         .as_deref()
                         .expect("function declaration has a name");
-                    if variable_scope {
+                    if variable_scope && !module_scope {
                         variables.insert(name);
                     } else if lexical.insert(name, Declaration::Let).is_some() {
                         return Err(redeclaration(name));
@@ -1017,28 +1173,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         return Err(error);
                     }
                     result = if let Some((binding, body)) = handler {
-                        let value = match error.kind {
-                            Failure::Thrown(value) => value,
-                            Failure::Runtime(name) => {
-                                let builtin = match name {
-                                    "TypeError" => Builtin::TypeError,
-                                    "ReferenceError" => Builtin::ReferenceError,
-                                    "RangeError" => Builtin::RangeError,
-                                    _ => Builtin::Error,
-                                };
-                                let object = self.call_builtin(builtin, Value::Undefined, &[])?;
-                                if name == "HostError" {
-                                    self.set_property(&object, "name", Value::String(name.into()))?;
-                                }
-                                self.set_property(
-                                    &object,
-                                    "message",
-                                    Value::String(error.message),
-                                )?;
-                                object
-                            }
-                            _ => unreachable!(),
-                        };
+                        let value = self.exception_value(error)?;
                         let env = self.realm.environment(frame.env, false)?;
                         let nested = Frame {
                             env,
@@ -1088,7 +1223,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
             Stmt::For(spec) => return self.for_loop(spec, frame, &[]),
             Stmt::ForOf(spec) => return self.for_of(spec, frame, &[]),
             Stmt::Switch(discriminant, cases) => {
-                return self.switch_statement(discriminant, cases, frame)
+                return self.switch_statement(discriminant, cases, frame);
             }
             Stmt::Return(expr) => Completion::Return(
                 expr.as_ref()
@@ -1223,7 +1358,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         }
                     }
                     Completion::Break(None, value) => {
-                        return Ok(Completion::Normal(value.or(result)))
+                        return Ok(Completion::Normal(value.or(result)));
                     }
                     other => return Ok(other.with_default(result)),
                 }
@@ -1557,6 +1692,15 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 self.read(&reference)
             }
             ExprKind::This => Ok(frame.receiver.clone()),
+            ExprKind::ImportMeta => Ok(Value::Object(
+                self.realm.environments[frame.env]
+                    .import_meta
+                    .expect("module metadata is initialized during linking"),
+            )),
+            ExprKind::DynamicImport(specifier, referrer) => {
+                let specifier = self.expression(specifier, frame);
+                self.dynamic_import(specifier, referrer)
+            }
             ExprKind::Array(items) => self.array_literal(items, frame),
             ExprKind::Object(fields) => {
                 let object = self.realm.new_object(ObjectKind::Ordinary)?;
@@ -1568,15 +1712,11 @@ impl<'a, H: Host> Evaluator<'a, H> {
             }
             ExprKind::Function(function) => self.make_function(function, frame, true),
             ExprKind::Unary(op, operand) => self.unary(*op, operand, frame),
+            ExprKind::Await(_) => unreachable!("await must be evaluated by an async continuation"),
             ExprKind::Binary(op, left, right) => {
                 let left = self.expression(left, frame)?;
-                match op {
-                    Binary::And if !left.is_truthy() => return Ok(left),
-                    Binary::Or if left.is_truthy() => return Ok(left),
-                    Binary::Nullish if !matches!(left, Value::Null | Value::Undefined) => {
-                        return Ok(left)
-                    }
-                    _ => {}
+                if short_circuits(*op, &left) {
+                    return Ok(left);
                 }
                 let right = self.expression(right, frame)?;
                 if matches!(op, Binary::In) {
@@ -1591,6 +1731,9 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 let reference = self.reference(left, frame)?;
                 let value = if let Some(operator) = operator {
                     let old = self.read(&reference)?;
+                    if short_circuits(*operator, &old) {
+                        return Ok(old);
+                    }
                     let right = self.expression(right, frame)?;
                     binary(*operator, old, right)?
                 } else {
@@ -1747,6 +1890,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                     object.kind,
                     ObjectKind::Function(_)
                         | ObjectKind::BoundFunction { .. }
+                        | ObjectKind::PromiseCallback(_)
                         | ObjectKind::Builtin(_)
                 ) {
                     "function"
@@ -1778,10 +1922,14 @@ impl<'a, H: Host> Evaluator<'a, H> {
 
     fn read(&mut self, reference: &Reference<'_>) -> Result<Value, Error> {
         match reference {
-            Reference::Binding(env, name) => self.realm.environments[*env].bindings[*name]
-                .value
-                .clone()
-                .ok_or_else(|| Error::reference(format_args!("{name} used before initialization"))),
+            Reference::Binding(env, name) => {
+                let scope = &self.realm.environments[*env];
+                if let Some((target_env, target_name)) = scope.imports.get(*name) {
+                    self.read_local_binding(*target_env, target_name)
+                } else {
+                    self.read_local_binding(*env, name)
+                }
+            }
             Reference::Unbound(name) => self
                 .host
                 .get_global(name)
@@ -1792,10 +1940,23 @@ impl<'a, H: Host> Evaluator<'a, H> {
         }
     }
 
+    fn read_local_binding(&self, env: EnvironmentId, name: &str) -> Result<Value, Error> {
+        self.realm.environments[env].bindings[name]
+            .value
+            .clone()
+            .ok_or_else(|| Error::reference(format_args!("{name} used before initialization")))
+    }
+
     fn write(&mut self, reference: &Reference<'_>, value: Value) -> Result<(), Error> {
         match reference {
             Reference::Binding(env, name) => {
-                let binding = &self.realm.environments[*env].bindings[*name];
+                let scope = &self.realm.environments[*env];
+                if scope.imports.contains_key(*name) {
+                    return Err(Error::type_error(format_args!(
+                        "cannot assign to import {name}"
+                    )));
+                }
+                let binding = &scope.bindings[*name];
                 if binding.value.is_none() {
                     return Err(Error::reference(format_args!(
                         "{name} used before initialization"
@@ -1826,6 +1987,11 @@ impl<'a, H: Host> Evaluator<'a, H> {
             }
             _ => return Err(Error::type_error("prototype must be an object or null")),
         };
+        if self.realm.objects[index].module_exports.is_some() && proto.is_some() {
+            return Err(Error::type_error(
+                "cannot change the prototype of a module namespace",
+            ));
+        }
         let mut cursor = proto;
         while let Some(current) = cursor {
             if current == *id {
@@ -1860,6 +2026,14 @@ impl<'a, H: Host> Evaluator<'a, H> {
     }
 
     fn construct(&mut self, function: Value, args: &[Value]) -> Result<Value, Error> {
+        if let Value::HostFunction(id) = function {
+            return check_size(
+                self.host
+                    .construct(id, args)
+                    .map_err(Error::host)?
+                    .ok_or_else(|| Error::type_error("value is not a constructor"))?,
+            );
+        }
         let Value::Object(id) = function else {
             return Err(Error::type_error("value is not a constructor"));
         };
@@ -1879,6 +2053,10 @@ impl<'a, H: Host> Evaluator<'a, H> {
             return self.construct(target, &combined);
         }
         match &self.realm.objects[index].kind {
+            ObjectKind::Builtin(builtin @ (Builtin::ArrayBuffer | Builtin::Uint8Array)) => {
+                return self.construct_buffer(*builtin, args);
+            }
+            ObjectKind::Builtin(Builtin::Promise) => return self.construct_promise(args),
             ObjectKind::Builtin(
                 Builtin::Object
                 | Builtin::Float32Array
@@ -1896,7 +2074,9 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 | Builtin::URIError
                 | Builtin::EvalError,
             ) => return self.invoke(Value::Object(id), Value::Undefined, args),
-            ObjectKind::Function(closure) if !closure.function.arrow => {}
+            ObjectKind::Function(closure)
+                if closure.function.kind == FunctionKind::Ordinary
+                    && !closure.function.asynchronous => {}
             _ => return Err(Error::type_error("value is not a constructor")),
         }
         let prototype = self.get_property(&Value::Object(id), "prototype")?;
@@ -1936,7 +2116,10 @@ impl<'a, H: Host> Evaluator<'a, H> {
         let index = self.realm.check_object(id)?;
         if !matches!(
             self.realm.objects[index].kind,
-            ObjectKind::Function(_) | ObjectKind::BoundFunction { .. } | ObjectKind::Builtin(_)
+            ObjectKind::Function(_)
+                | ObjectKind::BoundFunction { .. }
+                | ObjectKind::PromiseCallback(_)
+                | ObjectKind::Builtin(_)
         ) {
             return Err(Error::type_error(
                 "right operand of instanceof is not callable",
@@ -2001,6 +2184,9 @@ impl<'a, H: Host> Evaluator<'a, H> {
             return Err(Error::type_error("cannot assign symbol property"));
         };
         let index = self.realm.check_object(*id)?;
+        if self.realm.objects[index].module_exports.is_some() {
+            return Err(Error::type_error("cannot assign to a module namespace"));
+        }
         if self.realm.objects[index].symbols.len() + self.realm.objects[index].properties.len()
             >= MAX_PROPERTIES
             && !self.realm.objects[index].symbols.contains_key(symbol)
@@ -2052,6 +2238,16 @@ impl<'a, H: Host> Evaluator<'a, H> {
             }
         }
     }
+    fn global_object_binding(&self, object: u64, key: &str) -> Option<&Binding> {
+        if !self.host.is_global_object(object) {
+            return None;
+        }
+        self.realm.environments[0]
+            .bindings
+            .get(key)
+            .filter(|binding| binding.mode == Declaration::Var || key == "trustedTypes")
+    }
+
     fn get_property(&mut self, base: &Value, key: &str) -> Result<Value, Error> {
         match base {
             Value::Float32Array(data) => {
@@ -2066,6 +2262,9 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 })
             }
             Value::HostObject(id) => {
+                if let Some(binding) = self.global_object_binding(*id, key) {
+                    return Ok(binding.value.clone().unwrap_or(Value::Undefined));
+                }
                 let value = self
                     .host
                     .get(*id, key)
@@ -2078,6 +2277,11 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 }
                 Ok(value)
             }
+            Value::HostFunction(id) => self
+                .host
+                .get_function(*id, key)
+                .map_err(Error::host)
+                .and_then(check_size),
             Value::Null | Value::Undefined => Err(Error::type_error(format_args!(
                 "cannot read {key} from {base}"
             ))),
@@ -2116,6 +2320,20 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 let mut index = self.realm.check_object(*id)?;
                 loop {
                     let object = &self.realm.objects[index];
+                    if let ObjectKind::Uint8Array(view) = object.kind {
+                        if binary::is_numeric_key(key) {
+                            return Ok(binary::view_index(view, key)
+                                .map_or(Value::Undefined, |i| {
+                                    Value::Number(f64::from(self.realm.byte_view(view)[i]))
+                                }));
+                        }
+                    }
+                    if let Some(exports) = &object.module_exports {
+                        return match exports.get(key) {
+                            Some((env, name)) => self.read_local_binding(*env, name),
+                            None => Ok(Value::Undefined),
+                        };
+                    }
                     if let Some((getter, _)) = object.accessors.get(key) {
                         let getter = getter.clone();
                         return if getter == Value::Undefined {
@@ -2185,6 +2403,19 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         (ObjectKind::Builtin(Builtin::Date), "now") => {
                             self.realm.builtin(Builtin::DateNow)
                         }
+                        (ObjectKind::Builtin(Builtin::ArrayBuffer), "isView") => {
+                            self.realm.builtin(Builtin::ArrayBufferIsView)
+                        }
+                        (ObjectKind::ArrayBuffer(bytes), "byteLength") => {
+                            Value::Number(bytes.len() as f64)
+                        }
+                        (ObjectKind::Uint8Array(view), "length" | "byteLength") => {
+                            Value::Number(view.length as f64)
+                        }
+                        (ObjectKind::Uint8Array(view), "byteOffset") => {
+                            Value::Number(view.offset as f64)
+                        }
+                        (ObjectKind::Uint8Array(view), "buffer") => Value::Object(view.buffer),
                         (ObjectKind::Builtin(Builtin::Array), "isArray") => {
                             self.realm.builtin(Builtin::ArrayIsArray)
                         }
@@ -2271,17 +2502,19 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         (
                             ObjectKind::Function(_)
                             | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::PromiseCallback(_)
                             | ObjectKind::Builtin(_),
                             "bind",
                         ) => self.realm.builtin(Builtin::FunctionBind),
                         (
                             ObjectKind::Function(_)
                             | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::PromiseCallback(_)
                             | ObjectKind::Builtin(_),
                             "call",
                         ) => self.realm.builtin(Builtin::FunctionCall),
                         (ObjectKind::Function(closure), "length") => {
-                            Value::Number(closure.function.params.len() as f64)
+                            Value::Number(closure.function.length() as f64)
                         }
                         (ObjectKind::Function(closure), "name") => {
                             Value::String(closure.function.name.clone().unwrap_or_default())
@@ -2316,6 +2549,11 @@ impl<'a, H: Host> Evaluator<'a, H> {
             Value::Object(id) => {
                 let index = self.realm.check_object(*id)?;
                 let object = &mut self.realm.objects[index];
+                if let ObjectKind::Uint8Array(view) = object.kind {
+                    if binary::view_index(view, key).is_some() {
+                        return Ok(false);
+                    }
+                }
                 if object.non_configurable.contains(key) {
                     return Ok(false);
                 }
@@ -2339,7 +2577,12 @@ impl<'a, H: Host> Evaluator<'a, H> {
 
     fn has_property(&mut self, base: &Value, key: &str) -> Result<bool, Error> {
         match base {
-            Value::HostObject(id) => self.host.has_property(*id, key).map_err(Error::host),
+            Value::HostObject(id) => {
+                if self.global_object_binding(*id, key).is_some() {
+                    return Ok(true);
+                }
+                self.host.has_property(*id, key).map_err(Error::host)
+            }
             Value::Float32Array(data) => Ok(matches!(key, "length" | "byteLength" | "byteOffset")
                 || array_index(key).is_some_and(|i| (i as usize) < data.borrow().len())),
             Value::Object(id) => {
@@ -2350,6 +2593,12 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         || match &object.kind {
                             ObjectKind::Array { .. } => {
                                 key == "length" || Builtin::for_array(key).is_some()
+                            }
+                            ObjectKind::ArrayBuffer(_) => key == "byteLength",
+                            ObjectKind::Builtin(Builtin::ArrayBuffer) => key == "isView",
+                            ObjectKind::Uint8Array(view) => {
+                                matches!(key, "buffer" | "byteLength" | "byteOffset" | "length")
+                                    || binary::view_index(*view, key).is_some()
                             }
                             ObjectKind::Function(_) => matches!(key, "length" | "name"),
                             ObjectKind::Regex { .. } => matches!(key, "source" | "flags"),
@@ -2381,9 +2630,34 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 }
                 Ok(())
             }
-            Value::HostObject(id) => self.host.set(*id, key, value).map_err(Error::host),
+            Value::HostObject(id) => {
+                if let Some(binding) = self.global_object_binding(*id, key) {
+                    return if binding.mode == Declaration::Const {
+                        Err(Error::type_error(format_args!("{key} is read-only")))
+                    } else {
+                        self.initialize(0, key, value)
+                    };
+                }
+                let value = match self.host.trusted_property_sink(*id, key) {
+                    Some(kind) => self.trusted_sink_value(value, kind, key)?,
+                    None => value,
+                };
+                self.host.set(*id, key, value).map_err(Error::host)
+            }
             Value::Object(id) => {
                 let index = self.realm.check_object(*id)?;
+                if self.realm.objects[index].module_exports.is_some() {
+                    return Err(Error::type_error("cannot assign to a module namespace"));
+                }
+                match self.realm.objects[index].kind {
+                    ObjectKind::ArrayBuffer(_) if key == "byteLength" => return Ok(()),
+                    ObjectKind::Uint8Array(view) => {
+                        if self.set_byte_view_property(view, key, &value)? {
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
                 let mut current = Some(*id);
                 while let Some(proto) = current {
                     let obj = &self.realm.objects[self.realm.check_object(proto)?];
@@ -2463,17 +2737,18 @@ impl<'a, H: Host> Evaluator<'a, H> {
         expression: bool,
     ) -> Result<Value, Error> {
         let mut environment = frame.env;
-        if expression && function.name.is_some() {
+        let binds_name = expression && function.kind == FunctionKind::Ordinary;
+        if binds_name && function.name.is_some() {
             environment = self.realm.environment(frame.env, false)?;
         }
         self.realm.capture(environment);
         let closure = Closure {
             function: Rc::clone(function),
             environment,
-            bound_receiver: function.arrow.then(|| frame.receiver.clone()),
+            bound_receiver: (function.kind == FunctionKind::Arrow).then(|| frame.receiver.clone()),
         };
         let value = self.realm.new_object(ObjectKind::Function(closure))?;
-        if !function.arrow {
+        if function.kind == FunctionKind::Ordinary && !function.asynchronous {
             let prototype = self.realm.new_object(ObjectKind::Ordinary)?;
             self.set_property(&prototype, "constructor", value.clone())?;
             let Value::Object(proto_id) = prototype else {
@@ -2490,7 +2765,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 .non_enumerable
                 .insert("prototype".into());
         }
-        if expression {
+        if binds_name {
             if let Some(name) = &function.name {
                 self.define(environment, name, Declaration::Const, Some(value.clone()))?;
             }
@@ -2501,6 +2776,29 @@ impl<'a, H: Host> Evaluator<'a, H> {
     fn invoke(&mut self, function: Value, receiver: Value, args: &[Value]) -> Result<Value, Error> {
         self.step()?;
         if let Value::HostFunction(id) = function {
+            if let Some((index, kind)) = self.host.trusted_call_sink(id, &receiver, args) {
+                if let Some(value) = args.get(index) {
+                    let mut checked = args.to_vec();
+                    checked[index] = self.trusted_sink_value(value.clone(), kind, "method")?;
+                    return self
+                        .host
+                        .call(id, receiver, &checked)
+                        .map_err(Error::host)
+                        .and_then(check_size);
+                }
+                if self.host.require_trusted_types() {
+                    return Err(Error::type_error("Trusted Types sink argument required"));
+                }
+            }
+            if let Some(index) = self.host.buffer_source_argument(id) {
+                let value = args.get(index).unwrap_or(&Value::Undefined);
+                let bytes = self.realm.buffer_source(value)?;
+                return self
+                    .host
+                    .call_with_buffer_source(id, receiver, args, bytes)
+                    .map_err(Error::host)
+                    .and_then(check_size);
+            }
             return self
                 .host
                 .call(id, receiver, args)
@@ -2528,6 +2826,10 @@ impl<'a, H: Host> Evaluator<'a, H> {
         }
         let closure = match &self.realm.objects[index].kind {
             ObjectKind::Builtin(builtin) => return self.call_builtin(*builtin, receiver, args),
+            ObjectKind::PromiseCallback(callback) => {
+                let callback = callback.clone();
+                return self.nested(|this| this.call_promise_callback(&callback, args));
+            }
             ObjectKind::Function(closure) => closure.clone(),
             _ => return Err(Error::type_error("value is not callable")),
         };
@@ -2535,7 +2837,11 @@ impl<'a, H: Host> Evaluator<'a, H> {
             return Err(Error::limit("call depth"));
         }
         self.calls += 1;
-        let result = self.call_function(closure, receiver, args);
+        let result = if closure.function.asynchronous {
+            self.call_async(closure, receiver, args)
+        } else {
+            self.call_function(closure, receiver, args)
+        };
         self.calls -= 1;
         result
     }
@@ -2546,17 +2852,31 @@ impl<'a, H: Host> Evaluator<'a, H> {
         receiver: Value,
         args: &[Value],
     ) -> Result<Value, Error> {
-        let env = self.realm.environment(closure.environment, true)?;
-        for (index, name) in closure.function.params.iter().enumerate() {
-            let value = args.get(index).cloned().unwrap_or(Value::Undefined);
-            self.define(env, name, Declaration::Var, Some(value))?;
+        let frame = self.function_frame(&closure, receiver, args)?;
+        match self.statements(&closure.function.body, &frame)? {
+            Completion::Return(value) => Ok(value),
+            _ => Ok(Value::Undefined),
         }
-        if !closure.function.arrow
+    }
+
+    fn function_frame(
+        &mut self,
+        closure: &Closure,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Frame, Error> {
+        let env = self.realm.environment(closure.environment, true)?;
+        let simple = closure.function.length() == closure.function.params.len();
+        for (index, (name, _)) in closure.function.params.iter().enumerate() {
+            let value = simple.then(|| args.get(index).cloned().unwrap_or(Value::Undefined));
+            self.define(env, name, Declaration::Var, value)?;
+        }
+        if closure.function.kind != FunctionKind::Arrow
             && !closure
                 .function
                 .params
                 .iter()
-                .any(|name| name == "arguments")
+                .any(|(name, _)| name == "arguments")
         {
             let arguments = self.realm.new_object(ObjectKind::Ordinary)?;
             for (index, value) in args.iter().enumerate() {
@@ -2570,11 +2890,12 @@ impl<'a, H: Host> Evaluator<'a, H> {
             self.realm.objects[object_index]
                 .non_enumerable
                 .insert("length".into());
-            let strict = closure.function.body.iter().take_while(|stmt| matches!(stmt, Stmt::Expr(Expr { kind: ExprKind::Literal(Value::String(_)), .. }))).any(|stmt| matches!(stmt, Stmt::Expr(Expr { kind: ExprKind::Literal(Value::String(text)), .. }) if text == "use strict"));
+            let strict = self.realm.environments[env].module_code
+                || has_use_strict_directive(&closure.function.body);
             let mut mapped = HashMap::new();
-            if !strict {
+            if simple && !strict {
                 let mut seen = HashSet::new();
-                for (index, name) in closure.function.params.iter().enumerate().rev() {
+                for (index, (name, _)) in closure.function.params.iter().enumerate().rev() {
                     if seen.insert(name) && index < args.len() {
                         mapped.insert(index.to_string(), name.clone());
                     }
@@ -2584,15 +2905,35 @@ impl<'a, H: Host> Evaluator<'a, H> {
             self.realm.capture(env);
             self.define(env, "arguments", Declaration::Var, Some(Value::Object(id)))?;
         }
-        let frame = Frame {
+        let mut frame = Frame {
             env,
-            receiver: closure.bound_receiver.unwrap_or(receiver),
+            receiver: closure.bound_receiver.clone().unwrap_or(receiver),
         };
-        self.prepare_scope(&closure.function.body, &frame, true)?;
-        match self.statements(&closure.function.body, &frame)? {
-            Completion::Return(value) => Ok(value),
-            _ => Ok(Value::Undefined),
+        if !simple {
+            for (index, (name, initializer)) in closure.function.params.iter().enumerate() {
+                let mut value = args.get(index).cloned().unwrap_or(Value::Undefined);
+                if matches!(value, Value::Undefined) {
+                    if let Some(initializer) = initializer {
+                        value = self.expression(initializer, &frame)?;
+                    }
+                }
+                self.initialize(env, name, value)?;
+            }
+
+            // Functions created by defaults retain the parameter scope and cannot see
+            // body declarations. Copies initialize body var bindings that shadow it.
+            frame.env = self.realm.environment(env, true)?;
+            let mut variables = HashSet::new();
+            collect_variables(&closure.function.body, &mut variables);
+            for name in variables {
+                if self.realm.environments[env].bindings.contains_key(name) {
+                    let value = self.read_local_binding(env, name)?;
+                    self.define(frame.env, name, Declaration::Var, Some(value))?;
+                }
+            }
         }
+        self.prepare_scope(&closure.function.body, &frame, true)?;
+        Ok(frame)
     }
 
     fn push_array(&mut self, receiver: Value, args: &[Value]) -> Result<Value, Error> {
@@ -2669,6 +3010,17 @@ impl<'a, H: Host> Evaluator<'a, H> {
             }
             Value::Object(id) => {
                 let object = &self.realm.objects[self.realm.check_object(id)?];
+                if let ObjectKind::Uint8Array(view) = object.kind {
+                    if view.length > MAX_PROPERTIES {
+                        return Err(Error::limit("iterable items"));
+                    }
+                    return Ok(self
+                        .realm
+                        .byte_view(view)
+                        .iter()
+                        .map(|byte| Value::Number(f64::from(*byte)))
+                        .collect());
+                }
                 if let ObjectKind::Set { values } = &object.kind {
                     return Ok(values.iter().flatten().cloned().collect());
                 }
@@ -2722,6 +3074,57 @@ impl<'a, H: Host> Evaluator<'a, H> {
         args: &[Value],
     ) -> Result<Value, Error> {
         match builtin {
+            Builtin::String => Ok(Value::String(match args.first() {
+                Some(symbol @ Value::Symbol(..)) => symbol.to_js_string(),
+                Some(value) => self.string_conversion(value.clone())?,
+                None => String::new(),
+            })),
+            Builtin::TrustedHtml
+            | Builtin::TrustedScript
+            | Builtin::TrustedScriptUrl
+            | Builtin::TrustedCreatePolicy
+            | Builtin::TrustedCreateHtml
+            | Builtin::TrustedCreateScript
+            | Builtin::TrustedCreateScriptUrl
+            | Builtin::TrustedIsHtml
+            | Builtin::TrustedIsScript
+            | Builtin::TrustedIsScriptUrl
+            | Builtin::TrustedHtmlToString
+            | Builtin::TrustedScriptToString
+            | Builtin::TrustedScriptUrlToString
+            | Builtin::TrustedGetPropertyType
+            | Builtin::TrustedGetAttributeType => {
+                self.nested(|this| this.call_trusted_builtin(builtin, receiver, args))
+            }
+            Builtin::ArrayBuffer | Builtin::Uint8Array => {
+                Err(Error::type_error("binary data constructors require new"))
+            }
+            Builtin::ArrayBufferIsView => {
+                let is_view = match args.first() {
+                    Some(Value::Float32Array(_)) => true,
+                    Some(Value::Object(id)) => matches!(
+                        self.realm.objects[self.realm.check_object(*id)?].kind,
+                        ObjectKind::Uint8Array(_)
+                    ),
+                    _ => false,
+                };
+                Ok(Value::Bool(is_view))
+            }
+            Builtin::Json => Err(Error::type_error("JSON is not callable")),
+            Builtin::JsonParse => self
+                .realm
+                .parse_json(args.first().cloned().unwrap_or(Value::Undefined)),
+            Builtin::Promise
+            | Builtin::PromiseResolve
+            | Builtin::PromiseReject
+            | Builtin::PromiseThen
+            | Builtin::PromiseCatch
+            | Builtin::PromiseFinally
+            | Builtin::PromiseAll
+            | Builtin::PromiseRace
+            | Builtin::QueueMicrotask => {
+                self.nested(|this| this.call_promise_builtin(builtin, receiver, args))
+            }
             Builtin::Pop => {
                 let (_, length) = self.array_receiver(&receiver)?;
                 if length == 0 {
@@ -3212,6 +3615,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         self.realm.objects[self.realm.check_object(id)?].kind,
                         ObjectKind::Function(_)
                             | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::PromiseCallback(_)
                             | ObjectKind::Builtin(_)
                     ),
                     _ => false,
@@ -3359,6 +3763,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                         self.realm.objects[self.realm.check_object(*id)?].kind,
                         ObjectKind::Function(_)
                             | ObjectKind::BoundFunction { .. }
+                            | ObjectKind::PromiseCallback(_)
                             | ObjectKind::Builtin(_)
                     ),
                     _ => false,
@@ -3387,7 +3792,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                     Value::Null | Value::Undefined => {
                         return Err(Error::type_error(
                             "cannot convert null or undefined to object",
-                        ))
+                        ));
                     }
                     Value::Object(id) => {
                         let object = &self.realm.objects[self.realm.check_object(*id)?];
@@ -3400,6 +3805,8 @@ impl<'a, H: Host> Evaluator<'a, H> {
                                     && key == "length"
                                 || matches!(object.kind, ObjectKind::Function(_))
                                     && matches!(key.as_str(), "length" | "name")
+                                || matches!(object.kind, ObjectKind::Uint8Array(view)
+                                    if binary::view_index(view, &key).is_some())
                         }
                     }
                     Value::String(text) => {
@@ -3535,7 +3942,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                     Value::Null | Value::Undefined => {
                         return Err(Error::type_error(
                             "cannot convert null or undefined to object",
-                        ))
+                        ));
                     }
                     Value::Object(id) => {
                         let object = &self.realm.objects[self.realm.check_object(*id)?];
@@ -3546,7 +3953,14 @@ impl<'a, H: Host> Evaluator<'a, H> {
                                 .map(|(_, value)| (Some(value.clone()), None, true, true, true))
                         } else {
                             let name = key.to_js_string();
-                            if let Some(value) = object.properties.get(&name) {
+                            if let Some(binding) = object
+                                .module_exports
+                                .as_ref()
+                                .and_then(|exports| exports.get(&name))
+                            {
+                                let value = self.read_local_binding(binding.0, &binding.1)?;
+                                Some((Some(value), None, true, true, false))
+                            } else if let Some(value) = object.properties.get(&name) {
                                 let accessor = object.accessors.get(&name).cloned();
                                 Some((
                                     if accessor.is_some() {
@@ -3572,7 +3986,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                             } else if let ObjectKind::Function(closure) = &object.kind {
                                 match name.as_str() {
                                     "length" => Some((
-                                        Some(Value::Number(closure.function.params.len() as f64)),
+                                        Some(Value::Number(closure.function.length() as f64)),
                                         None,
                                         false,
                                         false,
@@ -3701,6 +4115,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                             self.realm.objects[self.realm.check_object(*id)?].kind,
                             ObjectKind::Function(_)
                                 | ObjectKind::BoundFunction { .. }
+                                | ObjectKind::PromiseCallback(_)
                                 | ObjectKind::Builtin(_)
                         ) {
                             return Err(Error::type_error("accessor must be callable"));
@@ -3710,6 +4125,32 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 let index = self.realm.check_object(*target)?;
                 let object = &self.realm.objects[index];
                 let exists = object.properties.contains_key(&key);
+                if let Some(exports) = &object.module_exports {
+                    let binding = exports
+                        .get(&key)
+                        .ok_or_else(|| Error::type_error("module namespace cannot be extended"))?;
+                    if has_get
+                        || has_set
+                        || configurable == Some(true)
+                        || enumerable == Some(false)
+                        || writable == Some(false)
+                    {
+                        return Err(Error::type_error(
+                            "cannot reconfigure module namespace export",
+                        ));
+                    }
+                    if let Some(value) = &value {
+                        let current = self.read_local_binding(binding.0, &binding.1)?;
+                        if !same_value_zero(value, &current)
+                            || different_zero_signs(value, &current)
+                        {
+                            return Err(Error::type_error(
+                                "cannot redefine module namespace export",
+                            ));
+                        }
+                    }
+                    return Ok(Value::Object(*target));
+                }
                 if object.non_configurable.contains(&key) {
                     return Err(Error::type_error(
                         "cannot redefine non-configurable property",
@@ -3800,7 +4241,7 @@ impl<'a, H: Host> Evaluator<'a, H> {
                 let description = match args.first() {
                     None | Some(Value::Undefined) => None,
                     Some(Value::Symbol(..)) => {
-                        return Err(Error::type_error("cannot convert symbol to string"))
+                        return Err(Error::type_error("cannot convert symbol to string"));
                     }
                     Some(value) => Some(value.to_js_string()),
                 };
@@ -3963,7 +4404,11 @@ impl<'a, H: Host> Evaluator<'a, H> {
                     .filter_map(|key| array_index(key).map(|index| (index, key.clone())))
                     .collect();
                 indices.sort_by_key(|(index, _)| *index);
-                let mut keys: Vec<_> = indices.into_iter().map(|(_, key)| key).collect();
+                let mut keys = match object.kind {
+                    ObjectKind::Uint8Array(view) => binary::view_keys(view)?,
+                    _ => Vec::new(),
+                };
+                keys.extend(indices.into_iter().map(|(_, key)| key));
                 if matches!(object.kind, ObjectKind::Array { .. }) {
                     keys.push("length".into());
                 }
@@ -3998,7 +4443,11 @@ impl<'a, H: Host> Evaluator<'a, H> {
                     .filter_map(|key| array_index(key).map(|index| (index, key.clone())))
                     .collect();
                 indices.sort_by_key(|(index, _)| *index);
-                let mut keys: Vec<_> = indices.into_iter().map(|(_, key)| key).collect();
+                let mut keys = match object.kind {
+                    ObjectKind::Uint8Array(view) => binary::view_keys(view)?,
+                    _ => Vec::new(),
+                };
+                keys.extend(indices.into_iter().map(|(_, key)| key));
                 keys.extend(
                     object
                         .property_order
@@ -4228,6 +4677,11 @@ fn check_size(value: Value) -> Result<Value, Error> {
     }
 }
 
+fn different_zero_signs(left: &Value, right: &Value) -> bool {
+    matches!((left, right), (Value::Number(left), Value::Number(right))
+        if *left == 0.0 && *right == 0.0 && left.is_sign_negative() != right.is_sign_negative())
+}
+
 fn same_value_zero(left: &Value, right: &Value) -> bool {
     matches!((left, right), (Value::Number(a), Value::Number(b)) if a.is_nan() && b.is_nan())
         || strict_equal(left, right)
@@ -4237,6 +4691,15 @@ fn strict_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Float32Array(a), Value::Float32Array(b)) => Rc::ptr_eq(a, b),
         _ => left == right,
+    }
+}
+
+fn short_circuits(op: Binary, left: &Value) -> bool {
+    match op {
+        Binary::And => !left.is_truthy(),
+        Binary::Or => left.is_truthy(),
+        Binary::Nullish => !matches!(left, Value::Null | Value::Undefined),
+        _ => false,
     }
 }
 
@@ -4309,4 +4772,78 @@ fn compare(left: &Value, right: &Value) -> Option<Ordering> {
         return Some(left.encode_utf16().cmp(right.encode_utf16()));
     }
     left.number().partial_cmp(&right.number())
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+
+    fn eval(source: &str) -> Value {
+        Realm::new().eval(source, &mut ()).expect("evaluate script")
+    }
+
+    #[test]
+    fn defaults_use_undefined_and_initialize_left_to_right() {
+        assert_eq!(
+            eval(
+                r#"
+                let order = '';
+                function f(a, b = (order += 'b', a + 1), c = (order += 'c', b + 1)) {
+                    return [a, b, c];
+                }
+                const arrow = (a = (x => x + 1)(2), b = a + 1) => a + b;
+                const values = f(3, undefined, null);
+                const other = f(1);
+                values[0] === 3 && values[1] === 4 && values[2] === null &&
+                    other[2] === 3 && order === 'bbc' && arrow() === 7 &&
+                    f.length === 1 && arrow.length === 0 &&
+                    Object.getOwnPropertyDescriptor(f, 'length').value === 1
+                "#,
+            ),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn defaults_use_the_parameter_scope_and_unmapped_arguments() {
+        assert_eq!(
+            eval(
+                r#"
+                let outer = 5;
+                function example(a = 1, readA = () => a, outerValue = outer, count = arguments.length) {
+                    var a = 17;
+                    var outer = 21;
+                    return [a, readA(), outerValue, count, arguments[0]];
+                }
+                let first = example();
+                let second = example(8);
+                let tdz = false;
+                try { ((a = b, b = 1) => a)(); } catch (e) { tdz = e.name === 'ReferenceError'; }
+                first[0] === 17 && first[1] === 1 && first[2] === 5 &&
+                    first[3] === 0 && first[4] === undefined &&
+                    second[0] === 17 && second[1] === 8 && second[3] === 1 && second[4] === 8 && tdz
+                "#,
+            ),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn invalid_non_simple_parameters_are_rejected_before_execution() {
+        for source in [
+            "function f(a, a = 1) {}",
+            "function f(a = 1) { 'use strict'; }",
+            "(a = 1) => { let a; }",
+            "async (a = await (1)) => a",
+            "({a} = {}) => a",
+            "(...a) => a",
+        ] {
+            let error = Realm::new().eval(source, &mut ()).unwrap_err();
+            assert!(matches!(error.kind, Failure::Syntax), "{source}: {error}");
+        }
+        assert_eq!(
+            eval(r#"function f(a = 1) { 'use\x20strict'; return a; } f()"#),
+            Value::Number(1.0)
+        );
+    }
 }

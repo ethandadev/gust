@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body { margin: 0; font: 14px sans-serif; }
+.rel { position: relative; margin: 20px; width: 300px; height: 200px; background: #eee; }
+.abs { position: absolute; top: 10px; right: 10px; width: 100px; height: 50px; background: #f66; }
+.abs2 { position: absolute; left: 10px; bottom: 10px; width: 120px; height: 40px; background: #6a6; z-index: 2; }
+.abs3 { position: absolute; left: 20px; bottom: 20px; width: 120px; height: 40px; background: #66f; z-index: 1; }
+.shift { position: relative; top: 5px; left: 10px; background: #ff9; width: 100px; }
+.fixed { position: fixed; right: 0; bottom: 0; width: 120px; height: 30px; background: #333; color: #fff; }
+.clip { overflow: hidden; width: 100px; height: 40px; background: #cde; margin: 20px; }
+.clip div { width: 200px; height: 100px; background: #f90; }
+</style></head><body>
+<div class="rel"><div class="abs">abs</div><div class="abs2">z2</div><div class="abs3">z1</div></div>
+<div class="shift">relative shift</div>
+<div class="clip"><div>clipped</div></div>
+<div class="fixed">fixed</div>
+</body></html>

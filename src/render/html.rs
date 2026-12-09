@@ -1,7 +1,7 @@
 pub(super) const MAX_NODES: usize = 100_000;
 pub(super) const MAX_DEPTH: usize = 128;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Kind {
     Root,
     Element {
@@ -11,7 +11,7 @@ pub enum Kind {
     Text(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Node {
     pub kind: Kind,
     pub children: Vec<usize>,

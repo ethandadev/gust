@@ -1,0 +1,51 @@
+{
+  "wpt_revision": "8a337612f8df25e899a88d9af66bac36e347d22a",
+  "note": "Minimum acceptable results; scripts/wpt_runner.py --check-baseline fails on any decrease.",
+  "groups": {
+    "url": {
+      "files_passing": 0,
+      "subtests_passed": 0,
+      "subtests_total": 1058
+    },
+    "dom/nodes": {
+      "files_passing": 14,
+      "subtests_passed": 76,
+      "subtests_total": 1796
+    },
+    "dom/events": {
+      "files_passing": 0,
+      "subtests_passed": 2,
+      "subtests_total": 204
+    },
+    "dom/collections": {
+      "files_passing": 0,
+      "subtests_passed": 0,
+      "subtests_total": 45
+    },
+    "dom/lists": {
+      "files_passing": 0,
+      "subtests_passed": 0,
+      "subtests_total": 14
+    },
+    "dom/traversal": {
+      "files_passing": 0,
+      "subtests_passed": 1,
+      "subtests_total": 39
+    },
+    "dom/ranges": {
+      "files_passing": 0,
+      "subtests_passed": 0,
+      "subtests_total": 762
+    },
+    "css/selectors": {
+      "files_passing": 1,
+      "subtests_passed": 1,
+      "subtests_total": 266
+    },
+    "encoding": {
+      "files_passing": 0,
+      "subtests_passed": 0,
+      "subtests_total": 622
+    }
+  }
+}
