@@ -1056,9 +1056,9 @@ static NSString *ByteString(int64_t bytes) {
 static NSString *EtaString(double seconds) {
     if (seconds < 0) return nil;
     long total = (long)ceil(seconds);
-    if (total < 60) return [NSString stringWithFormat:@"%ld sec left", MAX(1L, total)];
-    if (total < 3600) return [NSString stringWithFormat:@"%ld min left", (total + 30) / 60];
-    return [NSString stringWithFormat:@"%ld hr %ld min left", total / 3600, ((total % 3600) + 30) / 60];
+    if (total < 60) return [NSString stringWithFormat:@"%lds left", MAX(1L, total)];
+    if (total < 3600) return [NSString stringWithFormat:@"%ldm left", (total + 30) / 60];
+    return [NSString stringWithFormat:@"%ldh %ldm left", total / 3600, ((total % 3600) + 30) / 60];
 }
 
 static NSString *EntryDisplayName(GustDownloadEntry *item) {
@@ -1334,7 +1334,7 @@ static NSImage *IconForEntry(GustDownloadEntry *item, NSString **key) {
 @end
 
 static const CGFloat kDownloadRowHeight = 56;
-static const CGFloat kDownloadPanelWidth = 340;
+static const CGFloat kDownloadPanelWidth = 380;
 static const CGFloat kDownloadHeaderHeight = 44;
 
 static void DispatchDownloadAction(GustDownloadsController *controller, GustDownloadEntry *item, NSString *action) {
@@ -1366,7 +1366,26 @@ static void DispatchDownloadAction(GustDownloadsController *controller, GustDown
     }
 }
 
+// The popover is its own window, and it is key while open. Cmd-J has to work from here too,
+// otherwise it would only open the popover and never close it.
+@interface GustDownloadsRootView : NSView
+@property(nonatomic, copy) void (^onToggle)(void);
+@end
+@implementation GustDownloadsRootView
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags mask = NSEventModifierFlagCommand | NSEventModifierFlagShift |
+                                NSEventModifierFlagControl | NSEventModifierFlagOption;
+    if (event.type == NSEventTypeKeyDown && (event.modifierFlags & mask) == NSEventModifierFlagCommand &&
+        [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"j"] && self.onToggle) {
+        self.onToggle();
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
 @interface GustDownloadsPanel : NSViewController <GustDownloadRowDelegate>
+@property(nonatomic, copy) void (^onToggle)(void);
 @property(nonatomic, weak) GustDownloadsController *controller;
 - (void)reload;
 - (CGFloat)preferredHeight;
@@ -1379,9 +1398,11 @@ static void DispatchDownloadAction(GustDownloadsController *controller, GustDown
     NSView *_list;
     NSTextField *_empty;
     NSMutableArray<GustDownloadRow *> *_rows;
+    BOOL _scrolledToTop;
 }
 - (void)loadView {
-    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kDownloadPanelWidth, 200)];
+    GustDownloadsRootView *root = [[GustDownloadsRootView alloc] initWithFrame:NSMakeRect(0, 0, kDownloadPanelWidth, 200)];
+    root.onToggle = self.onToggle;
     _rows = [NSMutableArray array];
     _title = [NSTextField labelWithString:@"Downloads"];
     _title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
@@ -1441,6 +1462,7 @@ static void DispatchDownloadAction(GustDownloadsController *controller, GustDown
         [ordered addObject:row];
     }
     for (GustDownloadRow *row in _rows) if (![ordered containsObject:row]) [row removeFromSuperview];
+    if (ordered.count != _rows.count) _scrolledToTop = NO;
     _rows = ordered;
     _empty.hidden = items.count > 0;
     _scroll.hidden = items.count == 0;
@@ -1461,12 +1483,18 @@ static void DispatchDownloadAction(GustDownloadsController *controller, GustDown
     _separator.frame = NSMakeRect(0, top - kDownloadHeaderHeight, bounds.size.width, 1);
     _scroll.frame = NSMakeRect(0, 0, bounds.size.width, top - kDownloadHeaderHeight);
     _empty.frame = NSMakeRect(16, (top - kDownloadHeaderHeight) / 2 - 8, bounds.size.width - 32, 18);
-    CGFloat y = 4;
+    // Newest first, from the top: the list view is not flipped, so lay rows out downward from its top.
+    CGFloat height = MAX(_rows.count * kDownloadRowHeight + 8, _scroll.bounds.size.height);
+    _list.frame = NSMakeRect(0, 0, bounds.size.width, height);
+    CGFloat y = height - 4;
     for (GustDownloadRow *row in _rows) {
+        y -= kDownloadRowHeight;
         row.frame = NSMakeRect(0, y, bounds.size.width, kDownloadRowHeight);
-        y += kDownloadRowHeight;
     }
-    _list.frame = NSMakeRect(0, 0, bounds.size.width, MAX(y + 4, _scroll.bounds.size.height));
+    if (!_scrolledToTop) {
+        _scrolledToTop = YES;
+        [_list scrollPoint:NSMakePoint(0, height)];
+    }
 }
 - (void)downloadRow:(GustDownloadRow *)row perform:(NSString *)action {
     DispatchDownloadAction(self.controller, row.item, action);
@@ -2349,6 +2377,10 @@ static NSString *DisplayTitle(GustChromeTabItem *item, BOOL *placeholder) {
     NSString *characters = event.charactersIgnoringModifiers;
     if (flags == NSEventModifierFlagCommand && characters.length == 1) {
         unichar c = [characters characterAtIndex:0];
+        if (c == 'j' || c == 'J') {  // Cmd-J; the app menu owns Cmd-Shift-J
+            [self toggleDownloadsPanel];
+            return YES;
+        }
         if (c >= '1' && c <= '9') {
             if (count) {
                 NSUInteger index = c == '9' ? count - 1 : (NSUInteger)(c - '1');
@@ -2456,6 +2488,8 @@ static NSString *DisplayTitle(GustChromeTabItem *item, BOOL *placeholder) {
     if (!_downloadsPopover) {
         _downloadsPanel = [[GustDownloadsPanel alloc] init];
         _downloadsPanel.controller = _downloads;
+        __weak GustChromeView *weakSelf = self;
+        _downloadsPanel.onToggle = ^{ [weakSelf toggleDownloadsPanel]; };
         _downloadsPopover = [[NSPopover alloc] init];
         _downloadsPopover.behavior = NSPopoverBehaviorTransient;
         _downloadsPopover.animates = !ReduceMotion();

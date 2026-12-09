@@ -1327,9 +1327,8 @@ static NSMenu *AddSubmenu(NSMenu *main, NSString *title) {
 
     NSMenu *window = AddSubmenu(main, @"Window");
     AddItem(window, @"Downloads", @selector(toggleDownloads:), @"j", cmd | shift, self);
-    // Chrome's other shortcut for the same thing. Hidden so the menu lists the action once.
-    NSMenuItem *downloadsAlias = AddItem(window, @"Downloads", @selector(toggleDownloads:), @"j", cmd, self);
-    downloadsAlias.hidden = YES;
+    // Cmd-J, the other shortcut for the same action, is handled by the chrome view and the popover
+    // (a hidden menu item would not fire), so the menu lists the action once.
     [window addItem:NSMenuItem.separatorItem];
     AddItem(window, @"Minimize", @selector(performMiniaturize:), @"m", cmd, nil);
     AddItem(window, @"Zoom", @selector(performZoom:), @"", 0, nil);
@@ -1381,7 +1380,9 @@ static GustDownloadEntryState EntryStateForItem(GustDownloadItem *item) {
 // Copies what the backend knows onto the chrome's model. Terminal states and progress go through
 // the controller afterwards so its observers (the button ring, the rows, the toasts) hear about them.
 static void SyncEntry(GustDownloadEntry *entry, GustDownloadItem *item) {
-    entry.filename = item.filename ?: @"";
+    // The manager clears the name when it discards a partial file (cancel). Keep the one the row
+    // already showed instead of falling back to the last piece of the URL.
+    if (item.filename.length || !entry.filename.length) entry.filename = item.filename ?: @"";
     entry.sourceURL = [NSURL URLWithString:item.URLString];
     entry.fileURL = item.destinationPath.length ? [NSURL fileURLWithPath:item.destinationPath] : nil;
     entry.dangerous = item.dangerous;
