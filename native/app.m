@@ -84,6 +84,31 @@ static NSString *stringFromBytes(const uint8_t *bytes, size_t len) {
 @implementation GustPixels
 @end
 
+// The first page request starts before AppKit finishes launching, so the network round
+// trips overlap process and window setup. navigate: adopts the result only for the same URL.
+@interface GustEarlyLoad : NSObject
+@property(copy) NSString *url;
+@property(strong) GustPage *page;
+@property(strong) dispatch_semaphore_t done;
+@end
+@implementation GustEarlyLoad
++ (instancetype)startWithURL:(NSString *)url {
+    GustEarlyLoad *load = [[GustEarlyLoad alloc] init];
+    load.url = url;
+    load.page = [[GustPage alloc] init];
+    load.done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        gust_rust_load(url.UTF8String, (__bridge void *)load.page);
+        dispatch_semaphore_signal(load.done);
+    });
+    return load;
+}
+- (GustPage *)wait {
+    dispatch_semaphore_wait(self.done, DISPATCH_TIME_FOREVER);
+    return self.page;
+}
+@end
+
 @interface GustScriptResponse : NSObject
 @property(copy) NSString *source;
 @property(copy) NSString *error;
@@ -464,6 +489,7 @@ static NSImage *imageFromPixels(NSData *data, size_t width, size_t height, doubl
 @property uint64_t paintedClickStart;
 @property BOOL timing;
 @property(copy) NSString *snapshotPath;
+@property(strong) GustEarlyLoad *earlyLoad;
 @end
 
 @implementation GustBrowser
@@ -611,9 +637,19 @@ static NSImage *imageFromPixels(NSData *data, size_t width, size_t height, doubl
     self.window.title = @"Gust";
     self.status.stringValue = @"Loading…";
 
+    GustEarlyLoad *early = self.earlyLoad;
+    self.earlyLoad = nil;
+    if (![early.url isEqualToString:url]) {
+        early = nil;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        GustPage *page = [[GustPage alloc] init];
-        gust_rust_load(url.UTF8String, (__bridge void *)page);
+        GustPage *page;
+        if (early) {
+            page = [early wait];
+        } else {
+            page = [[GustPage alloc] init];
+            gust_rust_load(url.UTF8String, (__bridge void *)page);
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (navigation != self.navigation) {
                 return;
@@ -933,6 +969,9 @@ void gust_run_browser(const char *url, uint64_t setupNS) {
         GustBrowser *browser = [[GustBrowser alloc] init];
         browser.initialURL = [NSString stringWithUTF8String:url];
         browser.launchStart = launchStart;
+        if ([browser.initialURL.lowercaseString hasPrefix:@"https://"]) {
+            browser.earlyLoad = [GustEarlyLoad startWithURL:browser.initialURL];
+        }
         NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
         browser.timing = [environment[@"GUST_TIMING"] isEqualToString:@"1"];
         browser.snapshotPath = environment[@"GUST_SNAPSHOT_PATH"];
