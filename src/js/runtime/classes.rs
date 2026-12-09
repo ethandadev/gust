@@ -246,6 +246,10 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
                         | Builtin::Uint8Array
                         | Builtin::Float32Array
                         | Builtin::Date
+                        | Builtin::Number
+                        | Builtin::Boolean
+                        | Builtin::String
+                        | Builtin::FunctionConstructor
                 ),
                 _ => false,
             },

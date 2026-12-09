@@ -12,7 +12,10 @@ use super::parser::{
     declarator_names, Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function,
     FunctionKind, Pattern, Stmt, SwitchCase, Unary,
 };
-use super::{Error, Failure, Host, ObjectId, Value, MAX_SOURCE_BYTES, MAX_STEPS, MAX_STRING_BYTES};
+use super::{
+    number_string, Error, Failure, Host, ObjectId, Value, MAX_SOURCE_BYTES, MAX_STEPS,
+    MAX_STRING_BYTES,
+};
 
 const MAX_ENVIRONMENTS: usize = 262_144;
 const MAX_OBJECTS: usize = 262_144;
@@ -35,6 +38,7 @@ type EnvironmentId = usize;
 mod modules;
 pub use modules::DynamicImportRequest;
 use modules::{DynamicImports, ModuleBinding, ModuleRecord};
+use native::Native;
 
 #[path = "promise.rs"]
 mod promise;
@@ -46,7 +50,10 @@ use async_function::AsyncContinuation;
 mod binary;
 mod classes;
 mod json;
+mod library;
+mod native;
 mod objects;
+mod stdlib;
 mod trusted_types;
 pub use trusted_types::TrustedType;
 use trusted_types::{TrustedTypePolicy, TrustedTypes};
@@ -104,6 +111,11 @@ pub struct Realm {
     stored_bytes: usize,
     /// Counts environments that became reachable from closures or continuations.
     capture_epoch: u64,
+    function_prototype: Option<ObjectId>,
+    string_prototype: Option<ObjectId>,
+    number_prototype: Option<ObjectId>,
+    boolean_prototype: Option<ObjectId>,
+    symbol_prototype: Option<ObjectId>,
     modules: HashMap<String, ModuleRecord>,
     dynamic_imports: DynamicImports,
     promise_prototype: ObjectId,
@@ -390,19 +402,26 @@ impl Realm {
         }
         let promise_prototype = promise::install(id, prototype, &mut objects);
         let trusted_types = TrustedTypes::install(id, prototype, &mut global, &mut objects);
-        Self {
+        let mut realm = Self {
             id,
             environments: vec![global],
             objects,
             stored_bytes: 0,
             capture_epoch: 0,
+            function_prototype: None,
+            string_prototype: None,
+            number_prototype: None,
+            boolean_prototype: None,
+            symbol_prototype: None,
             modules: HashMap::new(),
             dynamic_imports: DynamicImports::default(),
             promise_prototype,
             jobs: VecDeque::new(),
             pending_promise_reactions: 0,
             trusted_types,
-        }
+        };
+        realm.install_natives();
+        realm
     }
 
     /// Evaluates one classic script in this persistent realm.
@@ -505,11 +524,22 @@ impl Realm {
             index: self.objects.len(),
         };
         let is_array = matches!(kind, ObjectKind::Array { .. });
+        let callable = matches!(
+            kind,
+            ObjectKind::Function(_)
+                | ObjectKind::BoundFunction { .. }
+                | ObjectKind::PromiseCallback(_)
+                | ObjectKind::Native(_)
+        );
         let mut object = Object::new(kind);
-        object.prototype = Some(ObjectId {
-            realm: self.id,
-            index: Builtin::ALL.len() + usize::from(is_array),
-        });
+        object.prototype = if callable && self.function_prototype.is_some() {
+            self.function_prototype
+        } else {
+            Some(ObjectId {
+                realm: self.id,
+                index: Builtin::ALL.len() + usize::from(is_array),
+            })
+        };
         self.objects.push(object);
         Ok(Value::Object(id))
     }
@@ -574,6 +604,7 @@ impl Environment {
     }
 }
 
+#[derive(Clone)]
 struct Binding {
     value: Option<Value>,
     mode: Declaration,
@@ -591,6 +622,7 @@ struct Object {
     accessors: HashMap<String, (Value, Value)>,
     prototype: Option<ObjectId>,
     module_exports: Option<HashMap<String, ModuleBinding>>,
+    extensible: bool,
 }
 
 impl Object {
@@ -607,6 +639,7 @@ impl Object {
             accessors: HashMap::new(),
             prototype: None,
             module_exports: None,
+            extensible: true,
         }
     }
 }
@@ -658,6 +691,11 @@ enum ObjectKind {
     Promise(PromiseState),
     PromiseCallback(PromiseCallback),
     Builtin(Builtin),
+    Native(Native),
+    /// The object `globalThis` evaluates to; it reflects the global bindings.
+    GlobalObject,
+    /// A Number, String, Boolean or Symbol wrapper object.
+    Primitive(Value),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -773,6 +811,9 @@ enum Builtin {
     TrustedGetPropertyType,
     TrustedGetAttributeType,
     String,
+    Number,
+    Boolean,
+    FunctionConstructor,
 }
 
 impl Builtin {
@@ -888,6 +929,9 @@ impl Builtin {
         Self::TrustedGetPropertyType,
         Self::TrustedGetAttributeType,
         Self::String,
+        Self::Number,
+        Self::Boolean,
+        Self::FunctionConstructor,
     ];
 
     fn for_array(key: &str) -> Option<Self> {
@@ -1767,7 +1811,8 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             ExprKind::Template(parts, tail) => {
                 let mut output = String::new();
                 for (text, expr) in parts {
-                    let value = self.expression(expr, frame)?.to_js_string();
+                    let value = self.expression(expr, frame)?;
+                    let value = self.to_text(&value)?;
                     if output
                         .len()
                         .saturating_add(text.len())
@@ -1834,6 +1879,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 if matches!(op, Binary::Instanceof) {
                     return self.instanceof(left, right);
                 }
+                let (left, right) = self.coerce_operands(*op, left, right)?;
                 binary(*op, left, right)
             }
             ExprKind::Assign(operator, left, right) => {
@@ -1844,6 +1890,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         return Ok(old);
                     }
                     let right = self.expression(right, frame)?;
+                    let (old, right) = self.coerce_operands(*operator, old, right)?;
                     binary(*operator, old, right)?
                 } else {
                     self.expression(right, frame)?
@@ -1859,7 +1906,8 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             ExprKind::Spread(_) => Err(Error::syntax_detail("unexpected spread element")),
             ExprKind::Update(step, prefix, operand) => {
                 let reference = self.reference(operand, frame)?;
-                let before = self.read(&reference)?.number();
+                let before = self.read(&reference)?;
+                let before = self.to_number(&before)?;
                 let after = before + f64::from(*step);
                 self.write(&reference, Value::Number(after))?;
                 Ok(Value::Number(if *prefix { after } else { before }))
@@ -1980,9 +2028,12 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         };
         Ok(match op {
             Unary::Not => Value::Bool(!value.is_truthy()),
-            Unary::Plus => Value::Number(value.number()),
-            Unary::Minus => Value::Number(-value.number()),
-            Unary::BitNot => Value::Number(f64::from(!(to_uint32(value.number()) as i32))),
+            Unary::Plus => Value::Number(self.to_number(&value)?),
+            Unary::Minus => Value::Number(-self.to_number(&value)?),
+            Unary::BitNot => {
+                let number = self.to_number(&value)?;
+                Value::Number(f64::from(!(to_uint32(number) as i32)))
+            }
             Unary::Typeof => Value::String(self.type_name(&value)?.into()),
             Unary::Void => Value::Undefined,
             Unary::Delete => unreachable!(),
@@ -2006,6 +2057,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         | ObjectKind::BoundFunction { .. }
                         | ObjectKind::PromiseCallback(_)
                         | ObjectKind::Builtin(_)
+                        | ObjectKind::Native(_)
                 ) {
                     "function"
                 } else {
@@ -2190,6 +2242,15 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 let result = self.construct_promise(args)?;
                 return self.adopt_new_target(result, &function, &new_target);
             }
+            ObjectKind::Builtin(builtin @ (Builtin::Number | Builtin::Boolean | Builtin::String)) => {
+                let primitive = self.call_builtin(*builtin, Value::Undefined, args)?;
+                let wrapper = self.realm.new_object(ObjectKind::Primitive(primitive))?;
+                let prototype = self.get_property(&new_target, "prototype")?;
+                if matches!(prototype, Value::Object(_)) {
+                    self.set_prototype(&wrapper, &prototype)?;
+                }
+                return Ok(wrapper);
+            }
             ObjectKind::Builtin(
                 Builtin::Object
                 | Builtin::Float32Array
@@ -2275,6 +2336,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 | ObjectKind::BoundFunction { .. }
                 | ObjectKind::PromiseCallback(_)
                 | ObjectKind::Builtin(_)
+                | ObjectKind::Native(_)
         ) {
             return Err(Error::type_error(
                 "right operand of instanceof is not callable",
@@ -2441,36 +2503,24 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 "cannot read {key} from {base}"
             ))),
             Value::String(text) => {
-                if key == "toLowerCase" {
-                    return Ok(self.realm.builtin(Builtin::StringToLowerCase));
-                }
-                if key == "toUpperCase" {
-                    return Ok(self.realm.builtin(Builtin::StringToUpperCase));
-                }
                 if key == "length" {
                     return Ok(Value::Number(text.encode_utf16().count() as f64));
                 }
-                if key == "trim" {
-                    return Ok(self.realm.builtin(Builtin::StringTrim));
+                if let Some(index) = array_index(key) {
+                    if let Some(unit) = text.encode_utf16().nth(index as usize) {
+                        return Ok(Value::String(
+                            char::from_u32(u32::from(unit)).map_or_else(
+                                || String::from('\u{fffd}'),
+                                |ch| ch.to_string(),
+                            ),
+                        ));
+                    }
                 }
-                if key == "indexOf" {
-                    return Ok(self.realm.builtin(Builtin::StringIndexOf));
-                }
-                if key == "slice" {
-                    return Ok(self.realm.builtin(Builtin::StringSlice));
-                }
-                if key == "split" {
-                    return Ok(self.realm.builtin(Builtin::Split));
-                }
-                let unit =
-                    array_index(key).and_then(|index| text.encode_utf16().nth(index as usize));
-                Ok(unit
-                    .and_then(|unit| char::from_u32(u32::from(unit)))
-                    .map_or(Value::Undefined, |ch| Value::String(ch.to_string())))
+                self.primitive_property(self.realm.string_prototype, base, key)
             }
-            Value::Number(_) if key == "toString" => {
-                Ok(self.realm.builtin(Builtin::NumberToString))
-            }
+            Value::Number(_) => self.primitive_property(self.realm.number_prototype, base, key),
+            Value::Bool(_) => self.primitive_property(self.realm.boolean_prototype, base, key),
+            Value::Symbol(..) => self.primitive_property(self.realm.symbol_prototype, base, key),
             Value::Object(id) => {
                 let mut index = self.realm.check_object(*id)?;
                 loop {
@@ -2508,7 +2558,19 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                     if let Some(value) = object.properties.get(key) {
                         return Ok(value.clone());
                     }
+                    if matches!(object.kind, ObjectKind::GlobalObject) {
+                        if let Some(binding) = self.realm.environments[0]
+                            .bindings
+                            .get(key)
+                            .filter(|binding| binding.mode == Declaration::Var)
+                        {
+                            return Ok(binding.value.clone().unwrap_or(Value::Undefined));
+                        }
+                    }
                     let special = match (&object.kind, key) {
+                        (ObjectKind::Primitive(Value::String(text)), "length") => {
+                            Value::Number(text.encode_utf16().count() as f64)
+                        }
                         (ObjectKind::Regex { .. }, "test") => {
                             self.realm.builtin(Builtin::RegExpTest)
                         }
@@ -2652,20 +2714,20 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         (ObjectKind::Array { length }, "length") => {
                             Value::Number(f64::from(*length))
                         }
-                        (ObjectKind::Array { .. }, _) => Builtin::for_array(key)
-                            .map_or(Value::Undefined, |builtin| self.realm.builtin(builtin)),
                         (
                             ObjectKind::Function(_)
                             | ObjectKind::BoundFunction { .. }
                             | ObjectKind::PromiseCallback(_)
-                            | ObjectKind::Builtin(_),
+                            | ObjectKind::Builtin(_)
+                            | ObjectKind::Native(_),
                             "bind",
                         ) => self.realm.builtin(Builtin::FunctionBind),
                         (
                             ObjectKind::Function(_)
                             | ObjectKind::BoundFunction { .. }
                             | ObjectKind::PromiseCallback(_)
-                            | ObjectKind::Builtin(_),
+                            | ObjectKind::Builtin(_)
+                            | ObjectKind::Native(_),
                             "call",
                         ) => self.realm.builtin(Builtin::FunctionCall),
                         (ObjectKind::Function(closure), "length") => {
@@ -2685,7 +2747,90 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                     }
                 }
             }
-            _ => Ok(Value::Undefined),
+        }
+    }
+
+    /// Applies ToPrimitive/ToNumeric to operands of the binary operators.
+    fn coerce_operands(
+        &mut self,
+        op: Binary,
+        left: Value,
+        right: Value,
+    ) -> Result<(Value, Value), Error> {
+        let is_object = |value: &Value| matches!(value, Value::Object(_));
+        match op {
+            Binary::And
+            | Binary::Or
+            | Binary::Nullish
+            | Binary::StrictEqual
+            | Binary::StrictNotEqual
+            | Binary::In
+            | Binary::Instanceof => Ok((left, right)),
+            Binary::Equal | Binary::NotEqual => {
+                let object_vs_primitive = |a: &Value, b: &Value| {
+                    is_object(a) && !is_object(b) && !matches!(b, Value::Null | Value::Undefined)
+                };
+                if object_vs_primitive(&left, &right) {
+                    let left = self.to_primitive(&left, native::Hint::Default)?;
+                    Ok((left, right))
+                } else if object_vs_primitive(&right, &left) {
+                    let right = self.to_primitive(&right, native::Hint::Default)?;
+                    Ok((left, right))
+                } else {
+                    Ok((left, right))
+                }
+            }
+            Binary::Add => {
+                let left = self.to_primitive(&left, native::Hint::Default)?;
+                let right = self.to_primitive(&right, native::Hint::Default)?;
+                if matches!(left, Value::Symbol(..)) || matches!(right, Value::Symbol(..)) {
+                    return Err(Error::type_error("cannot convert a symbol to a string or number"));
+                }
+                Ok((left, right))
+            }
+            Binary::Less | Binary::LessEqual | Binary::Greater | Binary::GreaterEqual => {
+                let left = self.to_primitive(&left, native::Hint::Number)?;
+                let right = self.to_primitive(&right, native::Hint::Number)?;
+                if matches!(left, Value::Symbol(..)) || matches!(right, Value::Symbol(..)) {
+                    return Err(Error::type_error("cannot convert a symbol to a number"));
+                }
+                Ok((left, right))
+            }
+            _ => {
+                let left = Value::Number(self.to_number(&left)?);
+                let right = Value::Number(self.to_number(&right)?);
+                Ok((left, right))
+            }
+        }
+    }
+
+    fn primitive_property(
+        &mut self,
+        prototype: Option<ObjectId>,
+        receiver: &Value,
+        key: &str,
+    ) -> Result<Value, Error> {
+        let Some(prototype) = prototype else {
+            return Ok(Value::Undefined);
+        };
+        let mut current = self.realm.check_object(prototype)?;
+        loop {
+            let object = &self.realm.objects[current];
+            if let Some((getter, _)) = object.accessors.get(key) {
+                let getter = getter.clone();
+                return if getter == Value::Undefined {
+                    Ok(Value::Undefined)
+                } else {
+                    self.invoke(getter, receiver.clone(), &[])
+                };
+            }
+            if let Some(value) = object.properties.get(key) {
+                return Ok(value.clone());
+            }
+            match object.prototype {
+                Some(next) => current = self.realm.check_object(next)?,
+                None => return Ok(Value::Undefined),
+            }
         }
     }
 
@@ -2745,6 +2890,8 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 loop {
                     let object = &self.realm.objects[index];
                     let found = object.properties.contains_key(key)
+                        || (matches!(object.kind, ObjectKind::GlobalObject)
+                            && self.realm.environments[0].bindings.contains_key(key))
                         || match &object.kind {
                             ObjectKind::Array { .. } => {
                                 key == "length" || Builtin::for_array(key).is_some()
@@ -2804,6 +2951,15 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 if self.realm.objects[index].module_exports.is_some() {
                     return Err(Error::type_error("cannot assign to a module namespace"));
                 }
+                if matches!(self.realm.objects[index].kind, ObjectKind::GlobalObject) {
+                    if let Some(binding) = self.realm.environments[0].bindings.get(key) {
+                        return if binding.mode == Declaration::Const {
+                            Err(Error::type_error(format_args!("{key} is read-only")))
+                        } else {
+                            self.initialize(0, key, value)
+                        };
+                    }
+                }
                 match self.realm.objects[index].kind {
                     ObjectKind::ArrayBuffer(_) if key == "byteLength" => return Ok(()),
                     ObjectKind::Uint8Array(view) => {
@@ -2839,6 +2995,11 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 };
                 if let Some((env, name)) = mapping {
                     self.initialize(env, &name, value.clone())?;
+                }
+                if !self.realm.objects[index].extensible
+                    && !self.realm.objects[index].properties.contains_key(key)
+                {
+                    return Ok(());
                 }
                 let object = &mut self.realm.objects[index];
                 if key == "length" {
@@ -2983,6 +3144,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         }
         let closure = match &self.realm.objects[index].kind {
             ObjectKind::Builtin(builtin) => return self.call_builtin(*builtin, receiver, args),
+            ObjectKind::Native(native) => return self.call_native(*native, receiver, args),
             ObjectKind::PromiseCallback(callback) => {
                 let callback = callback.clone();
                 return self.nested(|this| this.call_promise_callback(&callback, args));
@@ -3283,6 +3445,14 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         args: &[Value],
     ) -> Result<Value, Error> {
         match builtin {
+            Builtin::Number => match args.first() {
+                None => Ok(Value::Number(0.0)),
+                Some(value) => Ok(Value::Number(self.to_number(value)?)),
+            },
+            Builtin::Boolean => Ok(Value::Bool(args.first().is_some_and(Value::is_truthy))),
+            Builtin::FunctionConstructor => Err(Error::type_error(
+                "the Function constructor is not supported",
+            )),
             Builtin::String => Ok(Value::String(match args.first() {
                 Some(symbol @ Value::Symbol(..)) => symbol.to_js_string(),
                 Some(value) => self.string_conversion(value.clone())?,
@@ -3826,6 +3996,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                             | ObjectKind::BoundFunction { .. }
                             | ObjectKind::PromiseCallback(_)
                             | ObjectKind::Builtin(_)
+                            | ObjectKind::Native(_)
                     ),
                     _ => false,
                 };
@@ -3974,6 +4145,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                             | ObjectKind::BoundFunction { .. }
                             | ObjectKind::PromiseCallback(_)
                             | ObjectKind::Builtin(_)
+                            | ObjectKind::Native(_)
                     ),
                     _ => false,
                 };
@@ -4326,6 +4498,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                                 | ObjectKind::BoundFunction { .. }
                                 | ObjectKind::PromiseCallback(_)
                                 | ObjectKind::Builtin(_)
+                                | ObjectKind::Native(_)
                         ) {
                             return Err(Error::type_error("accessor must be callable"));
                         }

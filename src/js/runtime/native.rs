@@ -1,0 +1,625 @@
+//! Native standard-library functions: the table, installation and conversions.
+
+use super::*;
+
+macro_rules! natives {
+    ($($variant:ident($path:literal, $arity:literal),)*) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub(super) enum Native {
+            $($variant,)*
+        }
+
+        impl Native {
+            pub(super) const ALL: &'static [(Native, &'static str, u8)] =
+                &[$((Native::$variant, $path, $arity),)*];
+        }
+    };
+}
+
+natives! {
+    // Object
+    ObjectValues("Object.values", 1),
+    ObjectEntries("Object.entries", 1),
+    ObjectFromEntries("Object.fromEntries", 1),
+    ObjectFreeze("Object.freeze", 1),
+    ObjectIsFrozen("Object.isFrozen", 1),
+    ObjectSeal("Object.seal", 1),
+    ObjectIsSealed("Object.isSealed", 1),
+    ObjectPreventExtensions("Object.preventExtensions", 1),
+    ObjectIsExtensible("Object.isExtensible", 1),
+    ObjectIs("Object.is", 2),
+    ObjectDefineProperties("Object.defineProperties", 2),
+    ObjectHasOwn("Object.hasOwn", 2),
+    ObjectGetOwnPropertyDescriptors("Object.getOwnPropertyDescriptors", 1),
+    ObjectProtoIsPrototypeOf("Object.prototype.isPrototypeOf", 1),
+    ObjectProtoPropertyIsEnumerable("Object.prototype.propertyIsEnumerable", 1),
+    ObjectProtoToString("Object.prototype.toString", 0),
+    ObjectProtoToLocaleString("Object.prototype.toLocaleString", 0),
+    ObjectProtoValueOf("Object.prototype.valueOf", 0),
+    FunctionApply("Function.prototype.apply", 2),
+    FunctionToString("Function.prototype.toString", 0),
+    // Array
+    ArrayJoin("Array.prototype.join", 1),
+    ArraySlice("Array.prototype.slice", 2),
+    ArraySplice("Array.prototype.splice", 2),
+    ArrayIndexOf("Array.prototype.indexOf", 1),
+    ArrayLastIndexOf("Array.prototype.lastIndexOf", 1),
+    ArrayReverse("Array.prototype.reverse", 0),
+    ArraySort("Array.prototype.sort", 1),
+    ArrayShift("Array.prototype.shift", 0),
+    ArrayUnshift("Array.prototype.unshift", 1),
+    ArrayFill("Array.prototype.fill", 1),
+    ArrayToString("Array.prototype.toString", 0),
+    ArrayOf("Array.of", 0),
+    ArrayFrom("Array.from", 1),
+    ArrayPush("Array.prototype.push", 1),
+    ArrayPop("Array.prototype.pop", 0),
+    ArrayConcat("Array.prototype.concat", 1),
+    ArrayForEach("Array.prototype.forEach", 1),
+    ArrayMap("Array.prototype.map", 1),
+    ArrayFilter("Array.prototype.filter", 1),
+    ArraySome("Array.prototype.some", 1),
+    ArrayEvery("Array.prototype.every", 1),
+    ArrayFind("Array.prototype.find", 1),
+    ArrayFindIndex("Array.prototype.findIndex", 1),
+    ArrayFindLast("Array.prototype.findLast", 1),
+    ArrayFindLastIndex("Array.prototype.findLastIndex", 1),
+    ArrayReduce("Array.prototype.reduce", 1),
+    ArrayReduceRight("Array.prototype.reduceRight", 1),
+    ArrayIncludes("Array.prototype.includes", 1),
+    ArrayAt("Array.prototype.at", 1),
+    ArrayFlat("Array.prototype.flat", 0),
+    ArrayFlatMap("Array.prototype.flatMap", 1),
+    ArrayCopyWithin("Array.prototype.copyWithin", 2),
+    // String
+    StringCharAt("String.prototype.charAt", 1),
+    StringCharCodeAt("String.prototype.charCodeAt", 1),
+    StringCodePointAt("String.prototype.codePointAt", 1),
+    StringLastIndexOf("String.prototype.lastIndexOf", 1),
+    StringSubstring("String.prototype.substring", 2),
+    StringSubstr("String.prototype.substr", 2),
+    StringTrimStart("String.prototype.trimStart", 0),
+    StringTrimEnd("String.prototype.trimEnd", 0),
+    StringStartsWith("String.prototype.startsWith", 1),
+    StringEndsWith("String.prototype.endsWith", 1),
+    StringIncludes("String.prototype.includes", 1),
+    StringRepeat("String.prototype.repeat", 1),
+    StringPadStart("String.prototype.padStart", 1),
+    StringPadEnd("String.prototype.padEnd", 1),
+    StringConcat("String.prototype.concat", 1),
+    StringLocaleCompare("String.prototype.localeCompare", 1),
+    StringNormalize("String.prototype.normalize", 0),
+    StringAt("String.prototype.at", 1),
+    StringReplace("String.prototype.replace", 2),
+    StringReplaceAll("String.prototype.replaceAll", 2),
+    StringToString("String.prototype.toString", 0),
+    StringValueOf("String.prototype.valueOf", 0),
+    StringToLocaleUpperCase("String.prototype.toLocaleUpperCase", 0),
+    StringToLocaleLowerCase("String.prototype.toLocaleLowerCase", 0),
+    StringFromCharCode("String.fromCharCode", 1),
+    StringFromCodePoint("String.fromCodePoint", 1),
+    // Number and Boolean
+    NumberIsInteger("Number.isInteger", 1),
+    NumberIsFinite("Number.isFinite", 1),
+    NumberIsNaN("Number.isNaN", 1),
+    NumberIsSafeInteger("Number.isSafeInteger", 1),
+    NumberProtoToFixed("Number.prototype.toFixed", 1),
+    NumberProtoToPrecision("Number.prototype.toPrecision", 1),
+    NumberProtoToExponential("Number.prototype.toExponential", 1),
+    NumberProtoValueOf("Number.prototype.valueOf", 0),
+    NumberProtoToLocaleString("Number.prototype.toLocaleString", 0),
+    BooleanProtoToString("Boolean.prototype.toString", 0),
+    BooleanProtoValueOf("Boolean.prototype.valueOf", 0),
+    SymbolProtoToString("Symbol.prototype.toString", 0),
+    SymbolProtoValueOf("Symbol.prototype.valueOf", 0),
+    // Globals
+    ParseInt("parseInt", 2),
+    ParseFloat("parseFloat", 1),
+    IsNaN("isNaN", 1),
+    IsFinite("isFinite", 1),
+    EncodeUriComponent("encodeURIComponent", 1),
+    DecodeUriComponent("decodeURIComponent", 1),
+    EncodeUri("encodeURI", 1),
+    DecodeUri("decodeURI", 1),
+    Escape("escape", 1),
+    Unescape("unescape", 1),
+    // Math
+    MathAbs("Math.abs", 1),
+    MathCeil("Math.ceil", 1),
+    MathRound("Math.round", 1),
+    MathTrunc("Math.trunc", 1),
+    MathSign("Math.sign", 1),
+    MathSqrt("Math.sqrt", 1),
+    MathCbrt("Math.cbrt", 1),
+    MathPow("Math.pow", 2),
+    MathExp("Math.exp", 1),
+    MathExpm1("Math.expm1", 1),
+    MathLog2("Math.log2", 1),
+    MathLog10("Math.log10", 1),
+    MathLog1p("Math.log1p", 1),
+    MathSin("Math.sin", 1),
+    MathCos("Math.cos", 1),
+    MathTan("Math.tan", 1),
+    MathAsin("Math.asin", 1),
+    MathAcos("Math.acos", 1),
+    MathAtan("Math.atan", 1),
+    MathAtan2("Math.atan2", 2),
+    MathSinh("Math.sinh", 1),
+    MathCosh("Math.cosh", 1),
+    MathTanh("Math.tanh", 1),
+    MathAsinh("Math.asinh", 1),
+    MathAcosh("Math.acosh", 1),
+    MathAtanh("Math.atanh", 1),
+    MathMax("Math.max", 2),
+    MathHypot("Math.hypot", 2),
+    MathFround("Math.fround", 1),
+    MathImul("Math.imul", 2),
+    // JSON
+    JsonStringify("JSON.stringify", 3),
+    // Reflect
+    ReflectApply("Reflect.apply", 3),
+    ReflectConstruct("Reflect.construct", 2),
+    ReflectDefineProperty("Reflect.defineProperty", 3),
+    ReflectDeleteProperty("Reflect.deleteProperty", 2),
+    ReflectGet("Reflect.get", 2),
+    ReflectGetOwnPropertyDescriptor("Reflect.getOwnPropertyDescriptor", 2),
+    ReflectGetPrototypeOf("Reflect.getPrototypeOf", 1),
+    ReflectHas("Reflect.has", 2),
+    ReflectIsExtensible("Reflect.isExtensible", 1),
+    ReflectOwnKeys("Reflect.ownKeys", 1),
+    ReflectPreventExtensions("Reflect.preventExtensions", 1),
+    ReflectSet("Reflect.set", 3),
+    ReflectSetPrototypeOf("Reflect.setPrototypeOf", 2),
+    // Hooks used by the JavaScript prelude
+    InternalIsCallable("%isCallable", 1),
+    InternalNewArray("%newArray", 0),
+}
+
+impl Native {
+    pub(super) fn name(self, path: &str) -> &str {
+        path.rsplit('.').next().unwrap_or(path)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hint {
+    Default,
+    Number,
+    String,
+}
+
+impl Realm {
+    /// Creates the native function objects and wires them into prototypes and globals.
+    pub(super) fn install_natives(&mut self) {
+        let realm = self.id;
+        let object_prototype = ObjectId {
+            realm,
+            index: Builtin::ALL.len(),
+        };
+        let function_prototype = self.push_plain_object(Some(object_prototype));
+        self.function_prototype = Some(function_prototype);
+        for index in 0..Builtin::ALL.len() {
+            if matches!(self.objects[index].kind, ObjectKind::Builtin(_)) {
+                self.objects[index].prototype = Some(function_prototype);
+            }
+        }
+        // Constructors that need a `prototype` object of their own.
+        let mut roots: HashMap<&'static str, ObjectId> = HashMap::new();
+        for (name, builtin) in [
+            ("Object", Builtin::Object),
+            ("Array", Builtin::Array),
+            ("String", Builtin::String),
+            ("Number", Builtin::Number),
+            ("Boolean", Builtin::Boolean),
+            ("Symbol", Builtin::Symbol),
+            ("Function", Builtin::FunctionConstructor),
+            ("Map", Builtin::MapConstructor),
+            ("Set", Builtin::Set),
+            ("Date", Builtin::Date),
+            ("RegExp", Builtin::RegExp),
+        ] {
+            let id = ObjectId {
+                realm,
+                index: builtin as usize,
+            };
+            roots.insert(name, id);
+            self.global_binding(name, Value::Object(id));
+            let has_prototype = self.objects[id.index].properties.contains_key("prototype");
+            if !has_prototype {
+                let prototype = if builtin == Builtin::FunctionConstructor {
+                    function_prototype
+                } else {
+                    self.push_plain_object(Some(object_prototype))
+                };
+                self.objects[id.index]
+                    .properties
+                    .insert("prototype".into(), Value::Object(prototype));
+                self.objects[id.index].non_enumerable.insert("prototype".into());
+                self.objects[id.index].non_writable.insert("prototype".into());
+                self.objects[id.index].non_configurable.insert("prototype".into());
+                let constructor = &mut self.objects[prototype.index];
+                constructor
+                    .properties
+                    .insert("constructor".into(), Value::Object(id));
+                constructor.property_order.push("constructor".into());
+                constructor.non_enumerable.insert("constructor".into());
+            }
+        }
+        let prototype_of = |realm: &Realm, name: &str| -> ObjectId {
+            match realm.objects[roots[name].index].properties.get("prototype") {
+                Some(Value::Object(id)) => *id,
+                _ => unreachable!("prototype installed above"),
+            }
+        };
+        self.string_prototype = Some(prototype_of(self, "String"));
+        self.number_prototype = Some(prototype_of(self, "Number"));
+        self.boolean_prototype = Some(prototype_of(self, "Boolean"));
+        self.symbol_prototype = Some(prototype_of(self, "Symbol"));
+        roots.insert("Object.prototype", object_prototype);
+        // Namespace objects.
+        let reflect = self.push_plain_object(Some(object_prototype));
+        self.global_binding("Reflect", Value::Object(reflect));
+        roots.insert("Reflect", reflect);
+        roots.insert("Math", ObjectId { realm, index: Builtin::Math as usize });
+        roots.insert("JSON", ObjectId { realm, index: Builtin::Json as usize });
+        let global_this = self.push_plain_object(Some(object_prototype));
+        self.objects[global_this.index].kind = ObjectKind::GlobalObject;
+        self.global_binding("globalThis", Value::Object(global_this));
+
+        for (native, path, arity) in Native::ALL {
+            let object = self.push_object(
+                ObjectKind::Native(*native),
+                Some(function_prototype),
+            );
+            let name = native.name(path);
+            {
+                let function = &mut self.objects[object.index];
+                for (key, value) in [
+                    ("name", Value::String(name.to_owned())),
+                    ("length", Value::Number(f64::from(*arity))),
+                ] {
+                    function.properties.insert(key.into(), value);
+                    function.property_order.push(key.into());
+                    function.non_enumerable.insert(key.into());
+                    function.non_writable.insert(key.into());
+                }
+            }
+            let (owner, property) = match path.rsplit_once('.') {
+                None => {
+                    self.global_binding(path, Value::Object(object));
+                    continue;
+                }
+                Some(split) => split,
+            };
+            // Resolve "A.prototype" style owners through the registered roots.
+            let target = if let Some(base) = owner.strip_suffix(".prototype") {
+                match roots.get(base) {
+                    Some(root) => match self.objects[root.index].properties.get("prototype") {
+                        Some(Value::Object(prototype)) => *prototype,
+                        _ => continue,
+                    },
+                    None => continue,
+                }
+            } else {
+                match roots.get(owner) {
+                    Some(root) => *root,
+                    None => continue,
+                }
+            };
+            let target = &mut self.objects[target.index];
+            if !target.properties.contains_key(property) {
+                target.property_order.push(property.into());
+            }
+            target
+                .properties
+                .insert(property.into(), Value::Object(object));
+            target.non_enumerable.insert(property.into());
+        }
+        // Number and Math constants.
+        let number = roots["Number"];
+        for (key, value) in [
+            ("MAX_SAFE_INTEGER", 9007199254740991.0),
+            ("MIN_SAFE_INTEGER", -9007199254740991.0),
+            ("EPSILON", f64::EPSILON),
+            ("MAX_VALUE", f64::MAX),
+            ("MIN_VALUE", 5e-324),
+            ("POSITIVE_INFINITY", f64::INFINITY),
+            ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+            ("NaN", f64::NAN),
+        ] {
+            self.define_constant(number, key, Value::Number(value));
+        }
+        let math = roots["Math"];
+        for (key, value) in [
+            ("PI", std::f64::consts::PI),
+            ("E", std::f64::consts::E),
+            ("LN10", std::f64::consts::LN_10),
+            ("LOG2E", std::f64::consts::LOG2_E),
+            ("LOG10E", std::f64::consts::LOG10_E),
+            ("SQRT2", std::f64::consts::SQRT_2),
+            ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+        ] {
+            self.define_constant(math, key, Value::Number(value));
+        }
+        // Aliases shared between constructors and globals.
+        for (alias, source) in [
+            ("Number.parseInt", "parseInt"),
+            ("Number.parseFloat", "parseFloat"),
+        ] {
+            let (owner, key) = alias.split_once('.').expect("alias path");
+            if let Some(Binding {
+                value: Some(value), ..
+            }) = self.environments[0].bindings.get(source).cloned()
+            {
+                self.define_constant(roots[owner], key, value);
+            }
+        }
+        // Older builtin implementations exposed as ordinary properties.
+        let aliases: &[(&str, &str, Builtin)] = &[
+            ("String.prototype", "slice", Builtin::StringSlice),
+            ("String.prototype", "trim", Builtin::StringTrim),
+            ("String.prototype", "indexOf", Builtin::StringIndexOf),
+            ("String.prototype", "toLowerCase", Builtin::StringToLowerCase),
+            ("String.prototype", "toUpperCase", Builtin::StringToUpperCase),
+            ("String.prototype", "split", Builtin::Split),
+            ("Number.prototype", "toString", Builtin::NumberToString),
+            ("Function.prototype", "call", Builtin::FunctionCall),
+            ("Function.prototype", "bind", Builtin::FunctionBind),
+            ("Object", "keys", Builtin::ObjectKeys),
+            ("Object", "assign", Builtin::ObjectAssign),
+            ("Object", "create", Builtin::ObjectCreate),
+            ("Object", "getPrototypeOf", Builtin::ObjectGetPrototypeOf),
+            ("Object", "setPrototypeOf", Builtin::ObjectSetPrototypeOf),
+            ("Object", "defineProperty", Builtin::ObjectDefineProperty),
+            ("Object", "getOwnPropertyNames", Builtin::ObjectGetOwnPropertyNames),
+            ("Object", "getOwnPropertyDescriptor", Builtin::ObjectGetOwnPropertyDescriptor),
+            ("Object", "getOwnPropertySymbols", Builtin::ObjectGetOwnPropertySymbols),
+            ("Array", "isArray", Builtin::ArrayIsArray),
+            ("Symbol", "for", Builtin::SymbolFor),
+            ("Symbol", "keyFor", Builtin::SymbolKeyFor),
+            ("Math", "floor", Builtin::MathFloor),
+            ("Math", "log", Builtin::MathLog),
+            ("Math", "min", Builtin::MathMin),
+            ("Math", "clz32", Builtin::MathClz32),
+            ("Math", "random", Builtin::MathRandom),
+            ("Date", "now", Builtin::DateNow),
+        ];
+        for (owner, key, builtin) in aliases {
+            let target = match owner.strip_suffix(".prototype") {
+                Some(base) => match self.objects[roots[base].index].properties.get("prototype") {
+                    Some(Value::Object(prototype)) => *prototype,
+                    _ => continue,
+                },
+                None => roots[owner],
+            };
+            let value = Value::Object(ObjectId {
+                realm,
+                index: *builtin as usize,
+            });
+            let object = &mut self.objects[target.index];
+            if !object.properties.contains_key(*key) {
+                object.property_order.push((*key).into());
+            }
+            object.properties.insert((*key).into(), value);
+            object.non_enumerable.insert((*key).into());
+        }
+    }
+
+    fn define_constant(&mut self, target: ObjectId, key: &str, value: Value) {
+        let object = &mut self.objects[target.index];
+        if !object.properties.contains_key(key) {
+            object.property_order.push(key.into());
+        }
+        object.properties.insert(key.into(), value);
+        object.non_enumerable.insert(key.into());
+        object.non_writable.insert(key.into());
+        object.non_configurable.insert(key.into());
+    }
+
+    fn global_binding(&mut self, name: &str, value: Value) {
+        self.environments[0].bindings.insert(
+            name.into(),
+            Binding {
+                value: Some(value),
+                mode: Declaration::Var,
+            },
+        );
+    }
+
+    fn push_plain_object(&mut self, prototype: Option<ObjectId>) -> ObjectId {
+        self.push_object(ObjectKind::Ordinary, prototype)
+    }
+
+    fn push_object(&mut self, kind: ObjectKind, prototype: Option<ObjectId>) -> ObjectId {
+        let id = ObjectId {
+            realm: self.id,
+            index: self.objects.len(),
+        };
+        let mut object = Object::new(kind);
+        object.prototype = prototype;
+        self.objects.push(object);
+        id
+    }
+}
+
+impl<H: Host + ?Sized> Evaluator<'_, H> {
+    pub(super) fn to_primitive(&mut self, value: &Value, hint: Hint) -> Result<Value, Error> {
+        if !matches!(value, Value::Object(_)) {
+            return Ok(value.clone());
+        }
+        let exotic = self.get_key(value, &Value::Symbol(10, None))?;
+        if !matches!(exotic, Value::Undefined | Value::Null) {
+            let name = match hint {
+                Hint::Default => "default",
+                Hint::Number => "number",
+                Hint::String => "string",
+            };
+            let result = self.invoke(exotic, value.clone(), &[Value::String(name.into())])?;
+            if matches!(result, Value::Object(_) | Value::HostObject(_)) {
+                return Err(Error::type_error("Symbol.toPrimitive must return a primitive"));
+            }
+            return Ok(result);
+        }
+        let order: [&str; 2] = if hint == Hint::String {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
+        };
+        for name in order {
+            let method = self.get_property(value, name)?;
+            if self.type_name(&method)? == "function" {
+                let result = self.invoke(method, value.clone(), &[])?;
+                if !matches!(result, Value::Object(_) | Value::HostObject(_)) {
+                    return Ok(result);
+                }
+            }
+        }
+        Err(Error::type_error("cannot convert object to primitive value"))
+    }
+
+    pub(super) fn to_number(&mut self, value: &Value) -> Result<f64, Error> {
+        match value {
+            Value::Symbol(..) => Err(Error::type_error("cannot convert a symbol to a number")),
+            Value::Object(_) => {
+                let primitive = self.to_primitive(value, Hint::Number)?;
+                self.to_number(&primitive)
+            }
+            other => Ok(other.number()),
+        }
+    }
+
+    pub(super) fn to_text(&mut self, value: &Value) -> Result<String, Error> {
+        match value {
+            Value::String(text) => Ok(text.clone()),
+            other => self.string_conversion(other.clone()),
+        }
+    }
+
+    pub(super) fn to_integer(&mut self, value: &Value) -> Result<f64, Error> {
+        let number = self.to_number(value)?;
+        Ok(if number.is_nan() { 0.0 } else { number.trunc() })
+    }
+
+    /// Resolves a relative index argument against a length, defaulting when undefined.
+    pub(super) fn relative_index(
+        &mut self,
+        value: Option<&Value>,
+        length: f64,
+        default: f64,
+    ) -> Result<f64, Error> {
+        match value {
+            None | Some(Value::Undefined) => Ok(default),
+            Some(value) => {
+                let relative = self.to_integer(value)?;
+                Ok(if relative < 0.0 {
+                    (length + relative).max(0.0)
+                } else {
+                    relative.min(length)
+                })
+            }
+        }
+    }
+
+    pub(super) fn is_callable(&self, value: &Value) -> bool {
+        self.type_name(value).is_ok_and(|name| name == "function")
+    }
+
+    /// ToPropertyKey: symbols stay symbols, everything else becomes a string.
+    pub(super) fn to_property_key(&mut self, value: &Value) -> Result<Value, Error> {
+        match value {
+            Value::Symbol(..) => Ok(value.clone()),
+            Value::Object(_) | Value::HostObject(_) => {
+                let primitive = self.to_primitive(value, Hint::String)?;
+                self.to_property_key(&primitive)
+            }
+            other => Ok(Value::String(other.to_js_string())),
+        }
+    }
+
+    pub(super) fn length_of(&mut self, value: &Value) -> Result<u64, Error> {
+        if let Value::Object(id) = value {
+            if let ObjectKind::Array { length } = self.realm.objects[self.realm.check_object(*id)?].kind {
+                return Ok(u64::from(length));
+            }
+        }
+        let length = self.get_property(value, "length")?;
+        let number = self.to_integer(&length)?;
+        Ok(number.clamp(0.0, 9007199254740991.0) as u64)
+    }
+
+    pub(super) fn get_index(&mut self, value: &Value, index: u64) -> Result<Value, Error> {
+        if let Value::Object(id) = value {
+            let object = &self.realm.objects[self.realm.check_object(*id)?];
+            if matches!(object.kind, ObjectKind::Array { .. }) {
+                if let Some(found) = object.properties.get(&index.to_string()) {
+                    if !object.accessors.contains_key(&index.to_string()) {
+                        return Ok(found.clone());
+                    }
+                }
+            }
+        }
+        self.get_property(value, &index.to_string())
+    }
+
+    pub(super) fn has_index(&mut self, value: &Value, index: u64) -> Result<bool, Error> {
+        match value {
+            Value::Object(_) | Value::HostObject(_) | Value::Float32Array(_) => {
+                self.has_property(value, &index.to_string())
+            }
+            Value::String(text) => Ok(index < text.encode_utf16().count() as u64),
+            _ => Ok(false),
+        }
+    }
+
+    pub(super) fn set_index(&mut self, value: &Value, index: u64, item: Value) -> Result<(), Error> {
+        self.set_property(value, &index.to_string(), item)
+    }
+
+    pub(super) fn new_array(&mut self, items: Vec<Value>) -> Result<Value, Error> {
+        if items.len() > MAX_PROPERTIES {
+            return Err(Error::limit("array length"));
+        }
+        let array = self.realm.new_object(ObjectKind::Array {
+            length: items.len() as u32,
+        })?;
+        let Value::Object(id) = &array else {
+            unreachable!()
+        };
+        let mut bytes = 0usize;
+        for item in &items {
+            if let Value::String(text) = item {
+                bytes = bytes.saturating_add(text.len());
+            }
+        }
+        if self.realm.stored_bytes.saturating_add(bytes) > MAX_STORAGE_BYTES {
+            return Err(Error::limit("storage size"));
+        }
+        self.realm.stored_bytes += bytes;
+        let object = &mut self.realm.objects[id.index];
+        for (index, item) in items.into_iter().enumerate() {
+            let key = index.to_string();
+            object.property_order.push(key.clone());
+            object.properties.insert(key, item);
+        }
+        Ok(array)
+    }
+
+    /// Reads the elements of an array-like into a vector, bounded by the property limit.
+    pub(super) fn list_from_array_like(&mut self, value: &Value) -> Result<Vec<Value>, Error> {
+        if matches!(value, Value::Undefined | Value::Null) {
+            return Ok(Vec::new());
+        }
+        if !matches!(value, Value::Object(_) | Value::HostObject(_)) {
+            return Err(Error::type_error("argument list must be an object"));
+        }
+        let length = self.length_of(value)?;
+        if length as usize > MAX_PROPERTIES {
+            return Err(Error::limit("call arguments"));
+        }
+        let mut items = Vec::with_capacity(length as usize);
+        for index in 0..length {
+            items.push(self.get_index(value, index)?);
+        }
+        Ok(items)
+    }
+}

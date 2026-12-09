@@ -767,7 +767,7 @@ fn object_define_property_descriptors() {
 
 #[test]
 fn own_property_names_include_nonenumerable_and_order_indices() {
-    assert_eq!(evaluate("let o={b:1,'3':2,'1':3}; Object.defineProperty(o,'hidden',{value:4}); let names=Object.getOwnPropertyNames(o); names.length===4 && names[0]==='1' && names[1]==='3' && names[2]==='b' && names[3]==='hidden' && Object.keys(o).length===3 && Object.getOwnPropertyNames([1]).join===undefined"), Value::Bool(true));
+    assert_eq!(evaluate("let o={b:1,'3':2,'1':3}; Object.defineProperty(o,'hidden',{value:4}); let names=Object.getOwnPropertyNames(o); names.length===4 && names[0]==='1' && names[1]==='3' && names[2]==='b' && names[3]==='hidden' && Object.keys(o).length===3 && typeof Object.getOwnPropertyNames([1]).join===\"function\""), Value::Bool(true));
     assert_eq!(evaluate("let a=Object.getOwnPropertyNames([1,2]); a.length===3 && a[0]==='0' && a[1]==='1' && a[2]==='length'"), Value::Bool(true));
 }
 
@@ -1322,5 +1322,86 @@ fn new_expressions_bind_only_their_own_argument_list() {
             "#
         ),
         Value::Bool(true)
+    );
+}
+
+#[test]
+fn standard_array_methods_work_generically() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var a = [3, 1, 2];
+            var parts = [
+                a.join('-'), a.slice(1).join(), [1, 2, 3, 4].splice(1, 2).join(),
+                a.indexOf(2), a.lastIndexOf(3), [1, 2, 3].reverse().join(''),
+                [3, 1, 10, 2].sort().join(), [3, 1, 10, 2].sort(function (x, y) { return x - y; }).join(),
+                [1, [2, [3]]].flat(Infinity).join(), [1, 2].flatMap(function (x) { return [x, x]; }).join(),
+                [1, 2, 3].reduceRight(function (p, c) { return p + c; }, ''),
+                Array.from('abc').join(), Array.from({ length: 2, 0: 'x', 1: 'y' }).join(),
+                Array.of(7, 8).join(), [1, 2, 3].at(-1), [1, 2, 3].findLast(function (x) { return x < 3; }),
+                [NaN].includes(NaN), [1, 2, 3].fill(0, 1).join(), [1, 2, 3, 4, 5].copyWithin(0, 3).join(),
+                Array.prototype.map.call('ab', function (c) { return c + c; }).join(),
+                Array.prototype.push.call({ length: 1 }, 'z'), [1, 2].concat([3], 4).join()
+            ];
+            var b = [1, 2, 3]; b.shift(); b.unshift(9, 8); b.length = 4;
+            parts.push(b.join(), [].concat.length);
+            parts.join('|')
+            "#
+        ),
+        Value::String("3-1-2|1,2|2,3|2|0|321|1,10,2,3|1,2,3,10|1,2,3|1,1,2,2|321|a,b,c|x,y|7,8|3|2|true|1,0,0|4,5,3,4,5|aa,bb|2|1,2,3,4|9,8,2,3|1".into())
+    );
+}
+
+#[test]
+fn standard_string_number_and_math_functions_work() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var out = ['abc'.charAt(1), 'abc'.charCodeAt(2), 'abc'.substring(2, 0), 'abcdef'.substr(-3, 2),
+                'x'.padStart(3, 'ab'), 'x'.padEnd(3), 'ab'.repeat(2), ' a '.trimStart() + '|', 'abc'.startsWith('b', 1),
+                'abc'.endsWith('b', 2), 'abc'.includes('c'), 'abcabc'.lastIndexOf('b'), 'a-b-c'.replace('-', '+'),
+                'a-b-c'.replaceAll('-', '$&$&'), 'abc'.replace('b', function (m, i) { return i; }), 'abc'.at(-1),
+                String.fromCharCode(72, 105), String.fromCodePoint(128512).length, 'abc'.concat(1, 2),
+                (255).toString(16), (1.005).toFixed(2), (0).toFixed(1), (1234.5678).toExponential(2), (0.00001234).toPrecision(2),
+                (123456).toPrecision(2), parseInt('  42px'), parseInt('0x1f'), parseInt('z', 36), parseFloat('3.14abc'),
+                parseFloat('.5e1'), isNaN('x'), isFinite('12'), Number.isInteger(5), Number.isSafeInteger(2 ** 53),
+                Number('12') + Number(), Boolean(''), new Number(5) + 1, typeof new String('x'), new Boolean(false) ? 't' : 'f',
+                Math.max(1, 3, 2), Math.min(), Math.round(2.5), Math.round(-2.5), Math.sign(-3), Math.trunc(-4.7), Math.hypot(3, 4),
+                Math.atan2(1, 1).toFixed(3), Math.cbrt(27), Math.imul(65536, 65536), Math.fround(5.5), Math.PI > 3.14,
+                Number.MAX_SAFE_INTEGER, Number.EPSILON > 0, encodeURIComponent('a b&c/é'), decodeURIComponent('a%20b%C3%A9'),
+                encodeURI('a b/c?d'), escape('a b'), unescape('%u0041%42')];
+            out.join('|')
+            "#
+        ),
+        Value::String("b|99|ab|de|abx|x  |abab|a ||true|true|true|4|a+b-c|a--b--c|a1c|c|Hi|2|abc12|ff|1.00|0.0|1.23e+3|0.000012|1.2e+5|42|31|35|3.14|5|true|true|true|false|12|false|6|object|t|3|Infinity|3|-2|-1|-4|5|0.785|3|0|5.5|true|9007199254740991|true|a%20b%26c%2F%C3%A9|a bé|a%20b/c?d|a%20b|AB".into())
+    );
+}
+
+#[test]
+fn object_statics_reflect_and_json_stringify_work() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var o = { a: 1, b: [1, { c: 2 }], d: undefined, e: function () {}, f: null };
+            var frozen = Object.freeze({ x: 1 });
+            frozen.x = 2; frozen.y = 3;
+            var r = [
+                JSON.stringify(o), JSON.stringify([undefined, function () {}]), JSON.stringify('a"b\n'),
+                JSON.stringify({ a: 1, b: [1] }, null, 2), JSON.stringify({ a: 1, b: 2 }, ['b']),
+                JSON.stringify({ a: 1, b: 2 }, function (k, v) { return k === 'a' ? undefined : v; }),
+                JSON.stringify({ toJSON: function () { return 5; } }), JSON.stringify(undefined),
+                Object.values({ a: 1, b: 2 }).join(), Object.entries({ a: 1 }).join(), Object.fromEntries([['a', 1]]).a,
+                frozen.x, frozen.y, Object.isFrozen(frozen), Object.isExtensible(frozen), Object.is(NaN, NaN), Object.is(0, -0),
+                Object.hasOwn({ q: 1 }, 'q'), Reflect.has({ z: 1 }, 'z'), Reflect.ownKeys({ a: 1, [Symbol.iterator]: 2 }).length,
+                Reflect.apply(Math.max, null, [1, 5]), Reflect.construct(Array, [2]).length === 2,
+                Reflect.getPrototypeOf([]) === Array.prototype, Reflect.defineProperty({}, 'x', { value: 1 }),
+                Object.prototype.toString.call([]), Object.prototype.toString.call(null), Object.prototype.toString.call(function () {}),
+                (function () { return Object.prototype.toString.call(arguments); })(), typeof globalThis, globalThis === globalThis.globalThis,
+                Function.prototype.apply.call(Math.max, null, [4, 9]), Object.getPrototypeOf(function () {}) === Function.prototype
+            ];
+            r.join('|')
+            "#
+        ),
+        Value::String("{\"a\":1,\"b\":[1,{\"c\":2}],\"f\":null}|[null,null]|\"a\\\"b\\n\"|{\n  \"a\": 1,\n  \"b\": [\n    1\n  ]\n}|{\"b\":2}|{\"b\":2}|5||1,2|a,1|1|1||true|false|true|false|true|true|2|5|true|true|true|[object Array]|[object Null]|[object Function]|[object Arguments]|object|true|9|true".into())
     );
 }
