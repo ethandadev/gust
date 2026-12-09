@@ -805,16 +805,6 @@ impl Realm {
         object.non_configurable.insert(key.into());
     }
 
-    pub(super) fn global_binding(&mut self, name: &str, value: Value) {
-        self.environments[0].bindings.insert(
-            name.into(),
-            Binding {
-                value: Some(value),
-                mode: Declaration::Var,
-            },
-        );
-    }
-
     fn push_plain_object(&mut self, prototype: Option<ObjectId>) -> ObjectId {
         self.push_object(ObjectKind::Ordinary, prototype)
     }

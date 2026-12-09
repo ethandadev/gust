@@ -140,9 +140,22 @@ pub trait Host {
     fn has_instance(&mut self, _constructor: u64, _value: &Value) -> Result<Option<bool>, String> {
         Ok(None)
     }
-    /// Identifies an opaque host object that also exposes the realm's global bindings.
+    /// Identifies an opaque host object that is (a view of) the global object: reads of
+    /// the realm's global variables and functions through it succeed, and a write of a name
+    /// that the host does not own (see `has_property`) creates a global in the realm.
     fn is_global_object(&self, _object: u64) -> bool {
         false
+    }
+
+    /// The host's own global object, usually a `window` host object.
+    ///
+    /// When this returns a value, `globalThis`, top-level `this`, the default receiver of
+    /// sloppy-mode calls and the receiver of indirect `eval` are that value, so
+    /// `window === globalThis` and `this === window`. The value must be a host object for which
+    /// `is_global_object` is also true. Writing a property of it that `has_property` does not
+    /// report creates an ordinary global variable that bare identifiers then resolve.
+    fn global_object(&self) -> Option<Value> {
+        None
     }
 
     fn get_global(&mut self, _name: &str) -> Result<Option<Value>, String> {

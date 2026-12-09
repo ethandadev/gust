@@ -49,6 +49,7 @@ mod binary;
 mod classes;
 pub(crate) mod coroutine;
 mod date;
+mod global;
 mod iterators;
 mod json;
 mod library;
@@ -394,6 +395,7 @@ impl Realm {
             trusted_types,
         };
         realm.install_natives();
+        realm.migrate_global_bindings();
         realm.run_prelude();
         realm
     }
@@ -404,7 +406,14 @@ impl Realm {
         if let Err(error) = self.eval(PRELUDE, &mut ()) {
             panic!("standard library prelude failed: {error:?}");
         }
-        self.environments[0].bindings.remove("__gustDefineGlobal");
+        if let Some(global) = self.global_object {
+            let object = &mut self.objects[global.index];
+            object.properties.remove("__gustDefineGlobal");
+            object
+                .property_order
+                .retain(|name| name != "__gustDefineGlobal");
+            object.non_enumerable.remove("__gustDefineGlobal");
+        }
     }
 
     /// Evaluates one classic script in this persistent realm.
@@ -436,10 +445,7 @@ impl Realm {
         evaluator.strict = has_use_strict_directive(&statements);
         let frame = Frame {
             env: 0,
-            receiver: evaluator
-                .realm
-                .global_object
-                .map_or(Value::Undefined, Value::Object),
+            receiver: evaluator.global_this(),
         };
         evaluator.prepare_scope(&statements, &frame, true)?;
         Ok(evaluator.statements(&statements, &frame)?.value())
@@ -1160,6 +1166,9 @@ impl<'a> Evaluator<'a> {
             if variables.contains(name) || scope.bindings.contains_key(*name) {
                 return Err(redeclaration(name));
             }
+            if frame.env == 0 && variable_scope {
+                self.check_global_restricted(name)?;
+            }
         }
         if variable_scope {
             for name in &variables {
@@ -1203,6 +1212,10 @@ impl<'a> Evaluator<'a> {
         mode: Declaration,
         value: Option<Value>,
     ) -> Result<(), Error> {
+        if env == 0 && mode == Declaration::Var {
+            // Global variables are properties of the global object.
+            return self.declare_global_var(name);
+        }
         self.realm
             .account_for(name, value.as_ref().unwrap_or(&Value::Undefined))?;
         self.realm.environments[env]
@@ -1212,6 +1225,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn initialize(&mut self, env: EnvironmentId, name: &str, value: Value) -> Result<(), Error> {
+        if env == 0 && !self.realm.environments[0].bindings.contains_key(name) {
+            return self.initialize_global(name, value);
+        }
         self.realm.account_for("", &value)?;
         let binding = self.realm.environments[env]
             .bindings
@@ -2161,7 +2177,10 @@ impl<'a> Evaluator<'a> {
                     let reference = self.reference(operand, frame)?;
                     let deleted = match reference {
                         Reference::Binding(..) => false,
-                        Reference::Unbound(..) => true,
+                        Reference::Unbound(name) => {
+                            let global = Value::Object(self.engine_global());
+                            self.delete_property(&global, name)?
+                        }
                         Reference::Property(base, key) => self.delete_key(&base, &key)?,
                     };
                     if !deleted && self.strict {
@@ -2179,10 +2198,7 @@ impl<'a> Evaluator<'a> {
         }
         let value = if let (Unary::Typeof, ExprKind::Variable(name)) = (op, &operand.kind) {
             if self.binding_scope(frame.env, name).is_none() {
-                self.host
-                    .get_global(name)
-                    .map_err(Error::host)?
-                    .unwrap_or(Value::Undefined)
+                self.resolve_global(name)?.unwrap_or(Value::Undefined)
             } else {
                 self.expression(operand, frame)?
             }
@@ -2262,11 +2278,8 @@ impl<'a> Evaluator<'a> {
                 }
             }
             Reference::Unbound(name) => self
-                .host
-                .get_global(name)
-                .map_err(Error::host)?
-                .ok_or_else(|| Error::reference(format_args!("{name} is not defined")))
-                .and_then(check_size),
+                .resolve_global(name)?
+                .ok_or_else(|| Error::reference(format_args!("{name} is not defined"))),
             Reference::Property(base, key) => self.get_key(base, key),
         }
     }
@@ -2299,11 +2312,10 @@ impl<'a> Evaluator<'a> {
                 self.initialize(*env, name, value)
             }
             Reference::Unbound(name) => {
-                if self.strict {
+                if self.strict && self.resolve_global(name)?.is_none() {
                     return Err(Error::reference(format_args!("{name} is not defined")));
                 }
-                self.define(0, name, Declaration::Var, Some(Value::Undefined))?;
-                self.initialize(0, name, value)
+                self.assign_global(name, value)
             }
             Reference::Property(base, key) => match self.set_key(base, key, value) {
                 Err(Error {
@@ -2641,16 +2653,6 @@ impl<'a> Evaluator<'a> {
             .filter_map(|symbol| self.realm.symbol_keys.get(&symbol).cloned())
             .collect())
     }
-    fn global_object_binding(&self, object: u64, key: &str) -> Option<&Binding> {
-        if !self.host.is_global_object(object) {
-            return None;
-        }
-        self.realm.environments[0]
-            .bindings
-            .get(key)
-            .filter(|binding| binding.mode == Declaration::Var || key == "trustedTypes")
-    }
-
     fn get_property(&mut self, base: &Value, key: &str) -> Result<Value, Error> {
         match base {
             Value::Float32Array(data) => {
@@ -2665,14 +2667,23 @@ impl<'a> Evaluator<'a> {
                 })
             }
             Value::HostObject(id) => {
-                if let Some(binding) = self.global_object_binding(*id, key) {
-                    return Ok(binding.value.clone().unwrap_or(Value::Undefined));
+                if self.host.is_global_object(*id) {
+                    if let Some(value) = self.global_own(key)? {
+                        return Ok(value);
+                    }
                 }
                 let value = self
                     .host
                     .get(*id, key)
                     .map_err(Error::host)
                     .and_then(check_size)?;
+                if value == Value::Undefined && self.host.is_global_object(*id) {
+                    // Inherited properties of the global object (`Object.prototype`).
+                    let global = Value::Object(self.engine_global());
+                    if self.has_property(&global, key)? {
+                        return self.get_property(&global, key);
+                    }
+                }
                 if value == Value::Undefined && self.host.uses_array_methods(*id) {
                     if let Some(builtin) = Builtin::for_array(key) {
                         return Ok(self.realm.builtin(builtin));
@@ -2746,15 +2757,6 @@ impl<'a> Evaluator<'a> {
                     }
                     if let Some(value) = object.properties.get(key) {
                         return Ok(value.clone());
-                    }
-                    if matches!(object.kind, ObjectKind::GlobalObject) {
-                        if let Some(binding) = self.realm.environments[0]
-                            .bindings
-                            .get(key)
-                            .filter(|binding| binding.mode == Declaration::Var)
-                        {
-                            return Ok(binding.value.clone().unwrap_or(Value::Undefined));
-                        }
                     }
                     let special = match (&object.kind, key) {
                         (ObjectKind::Primitive(Value::String(text)), "length") => {
@@ -3008,7 +3010,7 @@ impl<'a> Evaluator<'a> {
         })?;
         let frame = Frame {
             env: 0,
-            receiver: Value::Undefined,
+            receiver: self.global_this(),
         };
         self.prepare_scope(&statements, &frame, true)?;
         Ok(self.statements(&statements, &frame)?.value())
@@ -3017,10 +3019,7 @@ impl<'a> Evaluator<'a> {
     /// Coerces the receiver of a sloppy-mode function call.
     fn sloppy_this(&mut self, receiver: Value) -> Result<Value, Error> {
         match receiver {
-            Value::Undefined | Value::Null => Ok(self
-                .realm
-                .global_object
-                .map_or(Value::Undefined, Value::Object)),
+            Value::Undefined | Value::Null => Ok(self.global_this()),
             Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Symbol(..) => {
                 let wrapper = self
                     .realm
@@ -3073,7 +3072,18 @@ impl<'a> Evaluator<'a> {
             Value::Null | Value::Undefined => Err(Error::type_error(
                 "cannot delete a property of null or undefined",
             )),
-            Value::HostObject(id) => self.host.delete(*id, key).map_err(Error::host),
+            Value::HostObject(id) => {
+                if self.host.is_global_object(*id) {
+                    let global = self.engine_global();
+                    if self.realm.objects[global.index]
+                        .properties
+                        .contains_key(key)
+                    {
+                        return self.delete_property(&Value::Object(global), key);
+                    }
+                }
+                self.host.delete(*id, key).map_err(Error::host)
+            }
             Value::Float32Array(data) => {
                 Ok(array_index(key).is_none_or(|index| (index as usize) >= data.borrow().len()))
             }
@@ -3117,8 +3127,11 @@ impl<'a> Evaluator<'a> {
     fn has_property(&mut self, base: &Value, key: &str) -> Result<bool, Error> {
         match base {
             Value::HostObject(id) => {
-                if self.global_object_binding(*id, key).is_some() {
-                    return Ok(true);
+                if self.host.is_global_object(*id) {
+                    let global = Value::Object(self.engine_global());
+                    if self.has_property(&global, key)? {
+                        return Ok(true);
+                    }
                 }
                 self.host.has_property(*id, key).map_err(Error::host)
             }
@@ -3134,8 +3147,6 @@ impl<'a> Evaluator<'a> {
                 loop {
                     let object = &self.realm.objects[index];
                     let found = object.properties.contains_key(key)
-                        || (matches!(object.kind, ObjectKind::GlobalObject)
-                            && self.realm.environments[0].bindings.contains_key(key))
                         || match &object.kind {
                             ObjectKind::Array { .. } => {
                                 key == "length" || Builtin::for_array(key).is_some()
@@ -3177,12 +3188,18 @@ impl<'a> Evaluator<'a> {
                 Ok(())
             }
             Value::HostObject(id) => {
-                if let Some(binding) = self.global_object_binding(*id, key) {
-                    return if binding.mode == Declaration::Const {
-                        Err(Error::type_error(format_args!("{key} is read-only")))
-                    } else {
-                        self.initialize(0, key, value)
-                    };
+                if self.host.is_global_object(*id) {
+                    let global = self.engine_global();
+                    let owned = self.realm.objects[global.index]
+                        .properties
+                        .contains_key(key);
+                    let created = !owned
+                        && self.host.global_object().is_some()
+                        && matches!(self.host.has_property(*id, key), Ok(false));
+                    if owned || created {
+                        // A script-created (or builtin) global: the realm owns it.
+                        return self.set_property(&Value::Object(global), key, value);
+                    }
                 }
                 let value = match self.host.trusted_property_sink(*id, key) {
                     Some(kind) => self.trusted_sink_value(value, kind, key)?,
@@ -3199,15 +3216,6 @@ impl<'a> Evaluator<'a> {
                 }
                 if self.realm.objects[index].module_exports.is_some() {
                     return Err(Error::type_error("cannot assign to a module namespace"));
-                }
-                if matches!(self.realm.objects[index].kind, ObjectKind::GlobalObject) {
-                    if let Some(binding) = self.realm.environments[0].bindings.get(key) {
-                        return if binding.mode == Declaration::Const {
-                            Err(Error::type_error(format_args!("{key} is read-only")))
-                        } else {
-                            self.initialize(0, key, value)
-                        };
-                    }
                 }
                 match self.realm.objects[index].kind {
                     ObjectKind::ArrayBuffer(_) if key == "byteLength" => return Ok(()),
@@ -4509,6 +4517,13 @@ impl<'a> Evaluator<'a> {
                                 || matches!(object.kind, ObjectKind::Uint8Array(view)
                                     if binary::view_index(view, &key).is_some())
                         }
+                    }
+                    Value::HostObject(id) => {
+                        let global = self.host.is_global_object(*id)
+                            && self.realm.objects[self.engine_global().index]
+                                .properties
+                                .contains_key(&key_name);
+                        global || self.host.has_property(*id, &key_name).unwrap_or(false)
                     }
                     Value::String(text) => {
                         if matches!(key, Value::Symbol(..)) {
