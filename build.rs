@@ -34,6 +34,7 @@ fn main() {
         "native/downloads.m",
         "native/regex.m",
         "native/text.m",
+        "native/boxes.m",
         "native/vector.m",
         "native/metal.m",
         "native/webgl.m",

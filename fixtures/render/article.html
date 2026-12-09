@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Article</title><style>
+:root { --accent: #0a58ca; --gap: 16px; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.6 -apple-system, sans-serif; color: #212529; background: #fff; }
+header { background: #212529; color: #fff; padding: 0 var(--gap); }
+header nav { display: flex; gap: 20px; max-width: 760px; margin: 0 auto; height: 56px; align-items: center; }
+header a { color: #fff; text-decoration: none; }
+header .brand { font-weight: bold; margin-right: auto; }
+main { max-width: 760px; margin: 0 auto; padding: var(--gap); }
+h1 { font-size: 2.2rem; line-height: 1.2; margin: 24px 0 8px; }
+.meta { color: #6c757d; font-size: 14px; margin-bottom: 24px; }
+p { margin: 0 0 1em; }
+a { color: var(--accent); }
+.card { border: 1px solid #dee2e6; border-radius: 8px; padding: calc(var(--gap) + 4px); margin: 24px 0; background: #f8f9fa; }
+.card h2 { margin: 0 0 8px; font-size: 1.25rem; }
+blockquote { margin: 1em 0; padding: 0.5em 1em; border-left: 4px solid var(--accent); color: #495057; }
+code { background: #f1f3f5; padding: 2px 4px; border-radius: 3px; font-size: 0.9em; }
+@media (max-width: 600px) { main { padding: 8px; } }
+@media (min-width: 700px) { .meta { color: #c00; } }
+footer { border-top: 1px solid #dee2e6; margin-top: 32px; padding: 16px; text-align: center; color: #6c757d; font-size: 13px; }
+</style></head><body>
+<header><nav><a class="brand" href="#">Gust</a><a href="#">Docs</a><a href="#">Blog</a><a href="#">About</a></nav></header>
+<main>
+<h1>Rendering the web, one box at a time</h1>
+<div class="meta">Posted by <b>Ada</b> on 1 May</div>
+<p>A browser engine turns <code>HTML</code> and <code>CSS</code> into pixels. This paragraph is long enough to wrap onto a second line so we can compare line breaking and <a href="#">inline links</a> in both engines for sanity.</p>
+<blockquote>Margins collapse, boxes nest, and lines break where they must.</blockquote>
+<div class="card"><h2>A card</h2><p>Cards have borders, radius, and padding computed with calc and custom properties.</p></div>
+<p>Final paragraph.</p>
+</main>
+<footer>Footer text &copy; 2026</footer>
+</body></html>

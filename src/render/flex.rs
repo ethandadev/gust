@@ -1,18 +1,29 @@
 use std::ops::Range;
 
-use super::css::{Align, Display, FlexDirection, Justify, Length, Style, TextAlign, TextStyle};
+use super::boxes::Decor;
+use super::css::{
+    Align, Display, FlexDirection, Justify, Length, Position, Style, TextAlign, TextStyle,
+};
 use super::forms::{input_kind, is_submitter, InputKind};
 use super::{html, svg, text_runs, video, Flow, Inline, Kind, Layout, Link, Paint, Paragraph, Run};
 
 #[derive(Clone, Copy)]
 pub(super) struct SizeLimits {
-    min: f64,
-    max: f64,
+    pub(super) min: f64,
+    pub(super) max: f64,
 }
 
 impl SizeLimits {
     pub(super) fn clamp(self, value: f64) -> f64 {
         value.clamp(self.min, self.max)
+    }
+
+    /// Converts border-box limits to content-box limits.
+    pub(super) fn shrink(self, extra: f64) -> Self {
+        Self {
+            min: (self.min - extra).max(0.0),
+            max: self.max - extra,
+        }
     }
 }
 
@@ -23,6 +34,9 @@ pub(super) struct BoxArea {
     pub height: Option<f64>,
     pub padding: [f64; 4],
     pub height_limits: SizeLimits,
+    /// Margins of the first and last in-flow children may collapse through
+    /// this box's edges.
+    pub collapse: bool,
 }
 
 struct Item {
@@ -42,9 +56,9 @@ struct Item {
     natural: Option<Fragment>,
 }
 
-struct Fragment {
-    paint: Vec<Paint>,
-    links: Vec<Link>,
+pub(super) struct Fragment {
+    pub(super) paint: Vec<Paint>,
+    pub(super) links: Vec<Link>,
 }
 
 struct RowItem {
@@ -69,13 +83,53 @@ impl Layout<'_> {
                 .and_then(|size| size.parse::<u32>().ok());
             let intrinsic = match kind {
                 InputKind::Checkable => style.text.size,
-                InputKind::Submit => style.text.size * 5.0,
+                InputKind::Submit => {
+                    let label = self.nodes[index].attribute("value").unwrap_or("Submit");
+                    let mut inline = Inline::default();
+                    inline.append(label, style.text, None, None);
+                    measure_width(&inline).unwrap_or(style.text.size * 5.0)
+                }
                 _ => f64::from(columns.unwrap_or(20).clamp(1, 1000)) * style.text.size * 0.55,
             };
             return (
                 Some(width.unwrap_or(intrinsic.min(available_width))),
-                Some(height.unwrap_or(style.text.line_height.unwrap_or(style.text.size * 1.2))),
+                Some(
+                    height.unwrap_or(
+                        style
+                            .text
+                            .line_height
+                            .resolve(style.text.size)
+                            .unwrap_or(style.text.size * 1.2),
+                    ),
+                ),
             );
+        }
+        if self.nodes[index].name() == "textarea" {
+            let style = self.styles[index];
+            let rows = self.nodes[index]
+                .attribute("rows")
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(2)
+                .clamp(1, 200);
+            let line = style
+                .text
+                .line_height
+                .resolve(style.text.size)
+                .unwrap_or(style.text.size * 1.25);
+            return (width, Some(height.unwrap_or(f64::from(rows) * line)));
+        }
+        if self.nodes[index].name() == "select" {
+            let labels = self.select_labels(index);
+            let style = self.styles[index];
+            let widest = labels
+                .iter()
+                .filter_map(|label| {
+                    let mut inline = Inline::default();
+                    inline.append(label, style.text, None, None);
+                    measure_width(&inline).ok()
+                })
+                .fold(0.0_f64, f64::max);
+            return (Some(width.unwrap_or(widest.max(20.0))), height);
         }
         if matches!(self.nodes[index].name(), "canvas" | "video") {
             let node = &self.nodes[index];
@@ -128,6 +182,7 @@ impl Layout<'_> {
         let style = self.styles[index];
         let [top, right, bottom, left] = area.padding;
         let node = &self.nodes[index];
+        let box_start = self.paint.len();
         let input = input_kind(node);
         if (input.is_some() || node.name() == "button")
             && self.paint.len() > super::MAX_PAINT_ITEMS.saturating_sub(7)
@@ -148,28 +203,73 @@ impl Layout<'_> {
                 });
                 position
             });
-        let fill = style
-            .background
-            .filter(|color| color & 255 != 0)
-            .map(|color| {
-                let index = self.paint.len();
-                self.paint.push(Paint::Fill {
-                    x: area.x,
-                    y: area.y,
-                    width: area.width + left + right,
-                    height: 0.0,
-                    color,
-                });
-                index
+        if self.paint.len() >= super::MAX_PAINT_ITEMS.saturating_sub(4) {
+            return Err("Document contains too many painted items".into());
+        }
+        // SVG roots apply their own opacity while building the graphic.
+        let alpha = (style.opacity < 1.0 && node.name() != "svg").then_some(style.opacity.max(0.0));
+        if let Some(alpha) = alpha {
+            self.paint.push(Paint::OpacityPush(alpha));
+        }
+        let decor = Decor::new(
+            &style,
+            area.x,
+            area.y,
+            area.width + left + right,
+            self.viewport,
+        );
+        let decor = decor.visible().then(|| {
+            let index = self.paint.len();
+            self.paint.push(Paint::Box(decor));
+            index
+        });
+        let clip = style.clip.then(|| {
+            let index = self.paint.len();
+            let [bt, br, bb, bl] = style.border_widths();
+            self.paint.push(Paint::ClipPush {
+                x: area.x + bl,
+                y: area.y + bt,
+                width: (area.width + left + right - bl - br).max(0.0),
+                height: 0.0,
+                radii: [0.0; 4],
             });
+            (index, bt + bb)
+        });
 
+        let framed = style.position != Position::Static || node.parent.is_none();
+        let content_start = self.paint.len();
+        if framed {
+            self.frames.push(Vec::new());
+        }
         let link = self.href_for(index, inherited_link);
         let x = area.x + left;
         let y = area.y + top;
         let height = area.height.map(|height| area.height_limits.clamp(height));
+        let mut escaped = None;
         let content_height = if let Some(kind) = input {
             let height = height.unwrap_or(style.text.size * 1.2);
             self.paint_input(index, kind, x, y, area.width, height)?;
+            height
+        } else if node.name() == "textarea"
+            && node.attribute("placeholder").is_some()
+            && node.children.iter().all(
+                |&c| matches!(&self.nodes[c].kind, Kind::Text(t) if t.chars().all(html::html_space)),
+            )
+        {
+            let line = style
+                .text
+                .line_height
+                .resolve(style.text.size)
+                .unwrap_or(style.text.size * 1.25);
+            let height = height.unwrap_or(line * 2.0);
+            let mut text_style = style.text;
+            text_style.color = style.placeholder.unwrap_or(0x757580ff);
+            let placeholder = node.attribute("placeholder").unwrap_or_default().to_owned();
+            self.paint_wrapped(&placeholder, text_style, x, y, area.width, line, height)?;
+            height
+        } else if node.name() == "select" {
+            let height = height.unwrap_or(style.text.size * 1.2);
+            self.paint_select(index, x, y, area.width, height, [top, right, bottom, left])?;
             height
         } else if self.nodes[index].name() == "canvas" {
             let height = height.unwrap_or(150.0);
@@ -198,7 +298,11 @@ impl Layout<'_> {
                 self.link(x, x + area.width, y, height, link);
             }
             height
-        } else if style.display == Display::Flex {
+        } else if matches!(style.display, Display::Table | Display::InlineTable) {
+            self.table(index, x, y, area.width, height, link)?
+        } else if matches!(style.display, Display::Grid | Display::InlineGrid) {
+            self.grid(index, x, y, area.width, height, link)?
+        } else if matches!(style.display, Display::Flex | Display::InlineFlex) {
             self.flex(index, x, y, area.width, height, link)?
         } else {
             let mut flow = Flow {
@@ -207,9 +311,13 @@ impl Layout<'_> {
                 width: area.width,
                 containing_height: height,
                 trailing_margin: None,
+                first_top_included: false,
                 inline: Inline::default(),
                 text: style.text,
             };
+            let collapse_top =
+                area.collapse && top == 0.0 && self.first_block_child(index).is_some();
+            flow.first_top_included = collapse_top;
             if matches!(self.nodes[index].kind, Kind::Text(_)) {
                 self.flow(index, &mut flow, link)?;
             } else {
@@ -218,34 +326,66 @@ impl Layout<'_> {
                 }
             }
             self.flush(&mut flow)?;
-            flow.advance_margin();
+            if area.collapse
+                && bottom == 0.0
+                && area.height.is_none()
+                && area.height_limits.min <= 0.0
+            {
+                escaped = flow.trailing_margin.take();
+            } else {
+                flow.advance_margin();
+            }
             flow.y - y
         };
+        self.escaped_bottom = escaped;
         let end = y + height.unwrap_or_else(|| area.height_limits.clamp(content_height)) + bottom;
         if let Some(Paint::Hit { height, .. }) = hit.map(|index| &mut self.paint[index]) {
             *height = (end - area.y).max(0.0);
         }
-        if let Some(Paint::Fill { height, .. }) = fill.map(|index| &mut self.paint[index]) {
-            *height = (end - area.y).max(0.0);
+        let mut radii = [0.0; 4];
+        if let Some(Paint::Box(decor)) = decor.map(|index| &mut self.paint[index]) {
+            decor.set_height(end - area.y);
+            radii = decor.radii;
         }
-        if input.is_some() || node.name() == "button" {
-            let outer_width = area.width + left + right;
-            let outer_height = end - area.y;
-            let border = 1.0_f64.min(outer_width).min(outer_height).max(0.0);
-            for (x, y, width, height) in [
-                (area.x, area.y, outer_width, border),
-                (area.x, end - border, outer_width, border),
-                (area.x, area.y, border, outer_height),
-                (area.x + outer_width - border, area.y, border, outer_height),
-            ] {
-                self.paint.push(Paint::Fill {
-                    x,
-                    y,
-                    width,
-                    height,
-                    color: 0x767676ff,
-                });
+        if let Some((index, borders)) = clip {
+            if let Paint::ClipPush {
+                height,
+                radii: clip_radii,
+                ..
+            } = &mut self.paint[index]
+            {
+                *height = (end - area.y - borders).max(0.0);
+                *clip_radii = radii;
             }
+        }
+        // Splicing below shifts indices, so every height is final by now.
+        if framed {
+            let pending = self.frames.pop().unwrap_or_default();
+            let [bt, br, bb, bl] = style.border_widths();
+            let block = if node.parent.is_none() {
+                (0.0, 0.0, self.viewport.0, self.viewport.1)
+            } else {
+                (
+                    area.x + bl,
+                    area.y + bt,
+                    (area.width + left + right - bl - br).max(0.0),
+                    (end - area.y - bt - bb).max(0.0),
+                )
+            };
+            // Without its own stacking context, negative layers go behind this
+            // box's background as well.
+            let context = style.z_index.is_some() || style.opacity < 1.0 || node.parent.is_none();
+            self.finish_frame(
+                pending,
+                block,
+                if context { content_start } else { box_start },
+            )?;
+        }
+        if clip.is_some() {
+            self.paint.push(Paint::ClipPop);
+        }
+        if alpha.is_some() {
+            self.paint.push(Paint::OpacityPop);
         }
         Ok(end)
     }
@@ -288,13 +428,13 @@ impl Layout<'_> {
 
         if width.min(height) >= 24.0 {
             let run = Run {
+                atom: None,
                 text: "▶".into(),
                 style: TextStyle {
                     size: 20.0,
-                    line_height: None,
                     color: 0xffffffff,
-                    flags: 0,
                     align: TextAlign::Center,
+                    ..TextStyle::default()
                 },
                 link: None,
                 element: None,
@@ -327,19 +467,18 @@ impl Layout<'_> {
         let node = &self.nodes[index];
         let value = self.document.input_value(index).unwrap_or_default();
         let mut style = self.styles[index].text;
-        let text: String = if kind == InputKind::Checkable {
+        if kind == InputKind::Checkable {
             if node.attribute("checked").is_some() {
-                "✓"
-            } else {
-                ""
+                self.paint_check_mark(index, x, y, width, height)?;
             }
-            .into()
-        } else if kind == InputKind::Password && !value.is_empty() {
+            return Ok(());
+        }
+        let text: String = if kind == InputKind::Password && !value.is_empty() {
             value.chars().take(1024).map(|_| '•').collect()
         } else if kind == InputKind::Submit && node.attribute("value").is_none() {
             "Submit".into()
         } else if value.is_empty() {
-            style.color = 0x666666ff;
+            style.color = self.styles[index].placeholder.unwrap_or(0x757580ff);
             node.attribute("placeholder")
                 .unwrap_or_default()
                 .chars()
@@ -348,10 +487,17 @@ impl Layout<'_> {
         } else {
             value.chars().take(1024).collect()
         };
+        let focused = node.attribute("autofocus").is_some()
+            && node.attribute("disabled").is_none()
+            && matches!(kind, InputKind::Text | InputKind::Password);
         if text.is_empty() {
+            if focused {
+                self.paint_caret(x, y, height, style.size, self.styles[index].text.color, 0.0);
+            }
             return Ok(());
         }
         let run = Run {
+            atom: None,
             text,
             style,
             link: None,
@@ -361,9 +507,232 @@ impl Layout<'_> {
         let text = Paragraph::new(&runs)?;
         let (line, metrics) = text.break_line(0, length, width)?;
         let baseline = y + (height + metrics.ascent - metrics.descent) / 2.0;
+        let shift = match style.align {
+            TextAlign::Start => 0.0,
+            TextAlign::Center => ((width - metrics.width) / 2.0).max(0.0),
+            TextAlign::End => (width - metrics.width).max(0.0),
+        };
+        let text_width = metrics.width;
+        self.paint.push(Paint::Line {
+            x: x + shift,
+            baseline,
+            line,
+            targets: Vec::new(),
+        });
+        if focused && !value.is_empty() {
+            let caret = self.styles[index].text.color;
+            self.paint_caret(
+                x + shift,
+                y,
+                height,
+                style.size,
+                caret,
+                text_width.min(width),
+            );
+        }
+        Ok(())
+    }
+
+    /// A one pixel text caret after `offset` pixels of text.
+    fn paint_caret(&mut self, x: f64, y: f64, height: f64, size: f64, color: u32, offset: f64) {
+        let caret = (size * 1.2).min(height);
+        self.paint.push(Paint::Fill {
+            x: x + offset,
+            y: y + (height - caret) / 2.0,
+            width: 1.0,
+            height: caret,
+            color,
+        });
+    }
+
+    /// The tick of a checked checkbox, or the dot of a checked radio button.
+    fn paint_check_mark(
+        &mut self,
+        index: usize,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        let node = &self.nodes[index];
+        let white = 0xffffffff;
+        if node
+            .attribute("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+        {
+            let mut dot = self.styles[index];
+            dot.background = Some(white);
+            for border in &mut dot.border {
+                border.style = super::css::BorderStyle::None;
+            }
+            dot.shadow = [None; 2];
+            dot.gradient = None;
+            dot.radius = [Length::Percent(50.0); 4];
+            let size = width.min(height) * 0.4;
+            let mut decor = Decor::new(
+                &dot,
+                x + (width - size) / 2.0,
+                y + (height - size) / 2.0,
+                size,
+                self.viewport,
+            );
+            decor.set_height(size);
+            self.paint.push(Paint::Box(decor));
+            return Ok(());
+        }
+        let mut style = self.styles[index].text;
+        style.color = white;
+        style.size = (height * 0.85).max(6.0);
+        style.flags |= 1;
+        let run = Run {
+            atom: None,
+            text: "✓".into(),
+            style,
+            link: None,
+            element: None,
+        };
+        let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+        let text = Paragraph::new(&runs)?;
+        let (line, metrics) = text.break_line(0, length, width.max(style.size))?;
+        self.paint.push(Paint::Line {
+            x: x + (width - metrics.width) / 2.0,
+            baseline: y + (height + metrics.ascent - metrics.descent) / 2.0,
+            line,
+            targets: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Visible labels of a `<select>`'s options.
+    pub(super) fn select_labels(&self, select: usize) -> Vec<String> {
+        html::preorder(self.nodes, select)
+            .filter(|&id| self.nodes[id].name() == "option")
+            .take(256)
+            .map(|id| self.option_label(id))
+            .collect()
+    }
+
+    fn option_label(&self, option: usize) -> String {
+        let node = &self.nodes[option];
+        if let Some(label) = node.attribute("label") {
+            return label.trim().chars().take(256).collect();
+        }
+        let mut text = String::new();
+        for id in html::preorder(self.nodes, option) {
+            if let Kind::Text(content) = &self.nodes[id].kind {
+                text.push_str(content);
+            }
+        }
+        text.split(html::html_space)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(256)
+            .collect()
+    }
+
+    /// The selected option's label with a chevron at the right edge.
+    fn paint_select(
+        &mut self,
+        index: usize,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        padding: [f64; 4],
+    ) -> Result<(), String> {
+        let options: Vec<usize> = html::preorder(self.nodes, index)
+            .filter(|&id| self.nodes[id].name() == "option")
+            .take(256)
+            .collect();
+        let chosen = options
+            .iter()
+            .copied()
+            .find(|&id| self.nodes[id].attribute("selected").is_some())
+            .or_else(|| options.first().copied());
+        let style = self.styles[index].text;
+        if let Some(option) = chosen {
+            let label = self.option_label(option);
+            if !label.is_empty() {
+                self.paint_label(&label, style, x, y, width.max(1.0), height)?;
+            }
+        }
+        // Chevron in the right padding.
+        let mut chevron = style;
+        chevron.size = (style.size * 0.8).max(8.0);
+        chevron.color = (style.color & !255) | 0x99;
+        let [_, right, _, _] = padding;
+        let slot = right.max(14.0);
+        self.paint_label(
+            "▾",
+            chevron,
+            x + width + (right - slot) / 2.0 + 2.0,
+            y,
+            slot,
+            height,
+        )
+    }
+
+    /// Wraps `text` into lines of `line_height` inside a `height` tall area.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wrapped(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        x: f64,
+        y: f64,
+        width: f64,
+        line_height: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        let run = Run {
+            atom: None,
+            text: text.chars().take(2048).collect(),
+            style,
+            link: None,
+            element: None,
+        };
+        let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+        let paragraph = Paragraph::new(&runs)?;
+        let mut start = 0;
+        let mut top = y;
+        while start < length && top < y + height && width > 0.0 {
+            let (line, metrics) = paragraph.break_line(start, length, width)?;
+            self.paint.push(Paint::Line {
+                x,
+                baseline: top + (line_height + metrics.ascent - metrics.descent) / 2.0,
+                line,
+                targets: Vec::new(),
+            });
+            start = metrics.next;
+            top += line_height;
+        }
+        Ok(())
+    }
+
+    fn paint_label(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        let run = Run {
+            atom: None,
+            text: text.to_owned(),
+            style,
+            link: None,
+            element: None,
+        };
+        let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+        let paragraph = Paragraph::new(&runs)?;
+        let (line, metrics) = paragraph.break_line(0, length, width)?;
         self.paint.push(Paint::Line {
             x,
-            baseline,
+            baseline: y + (height + metrics.ascent - metrics.descent) / 2.0,
             line,
             targets: Vec::new(),
         });
@@ -424,11 +793,11 @@ impl Layout<'_> {
             {
                 continue;
             }
-            let padding = child_style.padding.map(|value| {
-                self.length(value, width, child_style)
-                    .unwrap_or(0.0)
-                    .max(0.0)
-            });
+            if super::position::is_out_of_flow(&child_style) {
+                self.defer_absolute(child, x, y, link);
+                continue;
+            }
+            let padding = self.insets(child, width).total;
             let margin = child_style
                 .margin
                 .map(|value| self.length(value, width, child_style));
@@ -496,6 +865,7 @@ impl Layout<'_> {
                             height: None,
                             padding,
                             height_limits,
+                            collapse: false,
                         },
                         link,
                     )?;
@@ -593,6 +963,7 @@ impl Layout<'_> {
                         height: item_height,
                         padding: item.padding,
                         height_limits: item.cross_limits,
+                        collapse: false,
                     },
                     link,
                 )?;
@@ -628,6 +999,7 @@ impl Layout<'_> {
                             height: Some(item.main),
                             padding: item.padding,
                             height_limits: item.main_limits,
+                            collapse: false,
                         },
                         link,
                     )?;
@@ -664,6 +1036,12 @@ impl Layout<'_> {
     }
 
     pub(super) fn intrinsic_width(&self, index: usize) -> Result<f64, String> {
+        if matches!(
+            self.styles[index].display,
+            Display::Table | Display::InlineTable
+        ) {
+            return self.table_intrinsic_width(index);
+        }
         // Text contributes its measured width without wrapping. Separate block
         // descendants contribute separate lines; sibling inline runs share a line.
         let mut inline = Inline::default();
@@ -687,6 +1065,20 @@ impl Layout<'_> {
             inline.append(text, style.text, None, None);
             return Ok(());
         }
+        if !style.width.is_percent() && index != 0 {
+            if let Some(width) = self.length(style.width, 0.0, style) {
+                // A box with a definite width contributes exactly that width.
+                let insets = self.insets(index, 0.0).total;
+                let pad = if style.border_box {
+                    0.0
+                } else {
+                    insets[1] + insets[3]
+                };
+                *widest = widest.max(measure_width(inline)?).max(width.max(0.0) + pad);
+                *inline = Inline::default();
+                return Ok(());
+            }
+        }
         let boundary =
             matches!(style.display, Display::Block | Display::Flex) || node.name() == "br";
         if boundary {
@@ -704,7 +1096,7 @@ impl Layout<'_> {
     }
 }
 
-fn measure_width(inline: &Inline) -> Result<f64, String> {
+pub(super) fn measure_width(inline: &Inline) -> Result<f64, String> {
     if inline.runs.is_empty() {
         return Ok(0.0);
     }
@@ -825,20 +1217,22 @@ fn resize_background(style: Style, paint: &mut [Paint], new_height: f64) {
     } else {
         0
     };
-    if style.background.is_some_and(|color| color & 255 != 0) {
-        if let Some(Paint::Fill { height, .. }) = paint.get_mut(start) {
-            *height = new_height;
+    for item in paint.iter_mut().skip(start).take(2) {
+        if let Paint::Box(decor) = item {
+            decor.set_height(new_height);
         }
     }
+    let _ = style;
 }
 
-fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
+pub(super) fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
     for item in paint {
         match item {
             Paint::Fill { x, y, .. }
+            | Paint::ClipPush { x, y, .. }
             | Paint::Vector { x, y, .. }
             | Paint::Canvas { x, y, .. }
             | Paint::Video { x, y, .. }
@@ -846,10 +1240,19 @@ fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
                 *x += dx;
                 *y += dy;
             }
+            Paint::Box(decor) => {
+                decor.x += dx;
+                decor.y += dy;
+            }
             Paint::Line { x, baseline, .. } => {
                 *x += dx;
                 *baseline += dy;
             }
+            Paint::ClipPop
+            | Paint::OpacityPush(_)
+            | Paint::OpacityPop
+            | Paint::FixedStart
+            | Paint::FixedEnd => {}
         }
     }
     for link in links {
@@ -875,7 +1278,7 @@ mod tests {
     fn row_grows_items_and_keeps_the_gap_and_cross_alignment() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 210px; height: 60px; gap: 10px; align-items: center; }
               div { height: 20px; }
               .one { flex: 1 1 40px; background: red; }
@@ -895,7 +1298,7 @@ mod tests {
     fn video_regions_follow_flow_and_flex_alignment() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 400px; height: 100px;
                      justify-content: end; align-items: center; }
             </style>
@@ -926,7 +1329,7 @@ mod tests {
     fn shrinking_uses_scaled_factors_and_redistributes_after_a_minimum() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 130px; gap: 10px; }
               div { height: 20px; }
               .one { flex: 0 1 100px; min-width: 90px; background: red; }
@@ -946,7 +1349,7 @@ mod tests {
     fn grows_from_the_base_until_the_target_reaches_its_minimum() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; width: 200px; }
               div { height: 20px; flex: 1 1 20px; }
               .one { min-width: 50px; background: red; }
@@ -963,7 +1366,7 @@ mod tests {
     fn column_reverse_uses_justify_content_and_align_self() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; flex-direction: column-reverse; width: 60px;
                      height: 100px; justify-content: space-between; align-items: center; }
               div { width: 20px; height: 20px; }
@@ -983,7 +1386,7 @@ mod tests {
     fn column_auto_items_keep_their_links_when_moved() {
         let page = br#"
             <style>
-              body { margin: 0; }
+              body { margin: 0; } video { display: block; }
               main { display: flex; flex-direction: column; width: 100px; gap: 15px; padding: 10px; }
             </style>
             <body><main><a href="/first">One</a><a href="/second">Two</a></main></body>

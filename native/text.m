@@ -15,7 +15,35 @@ typedef struct {
     double size;
     uint32_t color;
     uint32_t flags;
+    double letter_spacing;
+    // A positive atom_width makes the run one object replacement character that
+    // reserves the given box on the line (inline-block, image, form control).
+    double atom_width;
+    double atom_ascent;
+    double atom_descent;
 } GustTextRun;
+
+typedef struct {
+    double width;
+    double ascent;
+    double descent;
+} GustAtom;
+
+static void atom_dealloc(void *refcon) {
+    free(refcon);
+}
+
+static CGFloat atom_ascent(void *refcon) {
+    return ((GustAtom *)refcon)->ascent;
+}
+
+static CGFloat atom_descent(void *refcon) {
+    return ((GustAtom *)refcon)->descent;
+}
+
+static CGFloat atom_width(void *refcon) {
+    return ((GustAtom *)refcon)->width;
+}
 
 typedef struct {
     double ascent;
@@ -133,12 +161,41 @@ void *gust_text_new(const GustTextRun *runs, size_t count) {
                 CFRelease(font);
                 return NULL;
             }
-            NSDictionary *attributes = @{
+            NSMutableDictionary *attributes = [@{
                 (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
                 (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)color,
                 (__bridge NSString *)kCTUnderlineStyleAttributeName:
                     @((run.flags & 4) ? kCTUnderlineStyleSingle : kCTUnderlineStyleNone),
-            };
+            } mutableCopy];
+            if (run.flags & 32) {
+                attributes[@"GustStrike"] = @YES;
+            }
+            if (run.letter_spacing != 0) {
+                attributes[(__bridge NSString *)kCTKernAttributeName] = @(run.letter_spacing);
+            }
+            if (run.flags & 64) {
+                GustAtom *atom = malloc(sizeof(*atom));
+                if (atom) {
+                    atom->width = run.atom_width;
+                    atom->ascent = run.atom_ascent;
+                    atom->descent = run.atom_descent;
+                    CTRunDelegateCallbacks callbacks = {
+                        .version = kCTRunDelegateCurrentVersion,
+                        .dealloc = atom_dealloc,
+                        .getAscent = atom_ascent,
+                        .getDescent = atom_descent,
+                        .getWidth = atom_width,
+                    };
+                    CTRunDelegateRef delegate = CTRunDelegateCreate(&callbacks, atom);
+                    if (delegate) {
+                        attributes[(__bridge NSString *)kCTRunDelegateAttributeName] =
+                            (__bridge id)delegate;
+                        CFRelease(delegate);
+                    } else {
+                        free(atom);
+                    }
+                }
+            }
             [text appendAttributedString:[[NSAttributedString alloc] initWithString:string
                                                                          attributes:attributes]];
             CGColorRelease(color);
@@ -204,6 +261,24 @@ void gust_canvas_line(void *canvas, void *line, double x, double baseline) {
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextSetTextPosition(context, 0, 0);
     CTLineDraw(line, context);
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    for (CFIndex index = 0; index < CFArrayGetCount(runs); ++index) {
+        CTRunRef run = CFArrayGetValueAtIndex(runs, index);
+        CFDictionaryRef attributes = CTRunGetAttributes(run);
+        if (!CFDictionaryContainsKey(attributes, CFSTR("GustStrike")) || CTRunGetGlyphCount(run) == 0) {
+            continue;
+        }
+        CGPoint origin;
+        CTRunGetPositions(run, CFRangeMake(0, 1), &origin);
+        CGFloat ascent = 0;
+        double width = CTRunGetTypographicBounds(run, CFRangeMake(0, 0), &ascent, NULL, NULL);
+        CGColorRef color = (CGColorRef)CFDictionaryGetValue(attributes, kCTForegroundColorAttributeName);
+        if (color) {
+            CGContextSetFillColorWithColor(context, color);
+        }
+        CGFloat thickness = MAX(1.0, ascent / 14.0);
+        CGContextFillRect(context, CGRectMake(origin.x, -ascent * 0.32 - thickness / 2, width, thickness));
+    }
     CGContextRestoreGState(context);
 }
 
