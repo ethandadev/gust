@@ -126,9 +126,9 @@ impl Huffman {
             return (table, 0);
         }
         let mut left = 1i32;
-        for len in 1..=MAX_BITS {
+        for &used in &count[1..=MAX_BITS] {
             left <<= 1;
-            left -= i32::from(count[len]);
+            left -= i32::from(used);
             if left < 0 {
                 return (table, left);
             }

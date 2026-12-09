@@ -414,9 +414,10 @@ pub fn install_prompt(manifest: &Manifest) -> InstallPrompt {
 /// The user-facing "Site access" control for host permissions.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SiteAccess {
-    OnClick,
-    OnSpecificSites(MatchPatternSet),
-    OnAllSites,
+    /// Host access is granted only when the user invokes the extension.
+    Click,
+    SpecificSites(MatchPatternSet),
+    AllSites,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,9 +496,9 @@ impl PermissionState {
             optional: optional_permissions(manifest),
             granted: PermissionSet::default(),
             site_access: if hosts_granted_on_install {
-                SiteAccess::OnAllSites
+                SiteAccess::AllSites
             } else {
-                SiteAccess::OnClick
+                SiteAccess::Click
             },
             active_tab: BTreeMap::new(),
             file_access: false,
@@ -529,7 +530,7 @@ impl PermissionState {
 
     /// Change the site-access mode. Specific sites must lie within the declared required hosts.
     pub fn set_site_access(&mut self, mode: SiteAccess) -> Result<(), PermissionError> {
-        if let SiteAccess::OnSpecificSites(sites) = &mode {
+        if let SiteAccess::SpecificSites(sites) = &mode {
             if let Some(bad) = sites
                 .patterns()
                 .iter()
@@ -545,9 +546,9 @@ impl PermissionState {
     /// Host patterns the extension may use right now (excluding `activeTab`).
     pub fn effective_hosts(&self) -> MatchPatternSet {
         let base = match &self.site_access {
-            SiteAccess::OnAllSites => self.required.hosts.clone(),
-            SiteAccess::OnSpecificSites(s) => s.clone(),
-            SiteAccess::OnClick => MatchPatternSet::default(),
+            SiteAccess::AllSites => self.required.hosts.clone(),
+            SiteAccess::SpecificSites(s) => s.clone(),
+            SiteAccess::Click => MatchPatternSet::default(),
         };
         base.union(&self.granted.hosts)
     }
@@ -722,9 +723,9 @@ impl PermissionState {
     /// State worth keeping across sessions. `activeTab` grants are deliberately not saved.
     pub fn to_json(&self) -> Json {
         let (mode, sites) = match &self.site_access {
-            SiteAccess::OnClick => ("on_click", MatchPatternSet::default()),
-            SiteAccess::OnAllSites => ("all_sites", MatchPatternSet::default()),
-            SiteAccess::OnSpecificSites(s) => ("specific_sites", s.clone()),
+            SiteAccess::Click => ("on_click", MatchPatternSet::default()),
+            SiteAccess::AllSites => ("all_sites", MatchPatternSet::default()),
+            SiteAccess::SpecificSites(s) => ("specific_sites", s.clone()),
         };
         Json::obj([
             ("granted", self.granted.to_json()),
@@ -747,7 +748,7 @@ impl PermissionState {
             root.get("granted")
                 .ok_or_else(|| bad("missing \"granted\""))?,
         )
-        .map_err(|e| PermissionError::InvalidState(e))?;
+        .map_err(PermissionError::InvalidState)?;
         for name in &granted.api {
             if !self.optional.api.contains(name) || lookup(name).is_none_or(|i| !i.optional_ok) {
                 return Err(PermissionError::NotDeclared(name.clone()));
@@ -770,8 +771,8 @@ impl PermissionState {
             .and_then(Json::as_str)
             .ok_or_else(|| bad("missing \"site_access\""))?;
         let site_access = match mode {
-            "on_click" => SiteAccess::OnClick,
-            "all_sites" => SiteAccess::OnAllSites,
+            "on_click" => SiteAccess::Click,
+            "all_sites" => SiteAccess::AllSites,
             "specific_sites" => {
                 let list = root
                     .get("sites")
@@ -783,7 +784,7 @@ impl PermissionState {
                 }
                 let set = MatchPatternSet::parse_all(&strings)
                     .map_err(|(i, e)| PermissionError::InvalidState(format!("sites[{i}]: {e}")))?;
-                SiteAccess::OnSpecificSites(set)
+                SiteAccess::SpecificSites(set)
             }
             other => {
                 return Err(PermissionError::InvalidState(format!(
@@ -1131,32 +1132,29 @@ mod tests {
         assert!(st.can_access_str("https://b.com/", None));
         assert!(!st.can_access_str("https://c.com/", None));
 
-        st.set_site_access(SiteAccess::OnClick).unwrap();
+        st.set_site_access(SiteAccess::Click).unwrap();
         assert!(!st.can_access_str("https://x.a.com/", None));
         assert!(st.get_all().hosts.is_empty());
 
         let only = MatchPatternSet::parse_all(&["https://x.a.com/*"]).unwrap();
-        st.set_site_access(SiteAccess::OnSpecificSites(only))
-            .unwrap();
+        st.set_site_access(SiteAccess::SpecificSites(only)).unwrap();
         assert!(st.can_access_str("https://x.a.com/p", None));
         assert!(!st.can_access_str("https://y.a.com/p", None));
         assert!(!st.can_access_str("https://b.com/", None));
 
         // Sites outside the declared hosts are refused.
         let wide = MatchPatternSet::parse_all(&["https://evil.com/*"]).unwrap();
-        assert!(st
-            .set_site_access(SiteAccess::OnSpecificSites(wide))
-            .is_err());
+        assert!(st.set_site_access(SiteAccess::SpecificSites(wide)).is_err());
         assert!(st.can_access_str("https://x.a.com/p", None)); // unchanged
 
-        st.set_site_access(SiteAccess::OnAllSites).unwrap();
+        st.set_site_access(SiteAccess::AllSites).unwrap();
         assert!(st.can_access_str("https://b.com/", None));
     }
 
     #[test]
     fn withheld_hosts_can_be_regranted_through_request() {
         let mut st = state(r#""host_permissions":["https://a.com/*"]"#);
-        st.set_site_access(SiteAccess::OnClick).unwrap();
+        st.set_site_access(SiteAccess::Click).unwrap();
         let want = set(&[], &["https://a.com/*"]);
         let prompt = match st.begin_request("Test Ext", &want, true).unwrap() {
             RequestOutcome::NeedsPrompt(p) => p,
@@ -1174,7 +1172,7 @@ mod tests {
             false,
         );
         assert!(!st.can_access_str("https://a.com/", None));
-        assert_eq!(*st.site_access(), SiteAccess::OnClick);
+        assert_eq!(*st.site_access(), SiteAccess::Click);
     }
 
     #[test]
@@ -1237,7 +1235,7 @@ mod tests {
         if let RequestOutcome::NeedsPrompt(p) = st.begin_request("x", &want, true).unwrap() {
             st.complete_request(&p, true);
         }
-        st.set_site_access(SiteAccess::OnSpecificSites(
+        st.set_site_access(SiteAccess::SpecificSites(
             MatchPatternSet::parse_all(&["https://x.a.com/*"]).unwrap(),
         ))
         .unwrap();
@@ -1272,7 +1270,7 @@ mod tests {
         ] {
             assert!(st.restore(bad).is_err(), "{bad}");
         }
-        assert_eq!(*st.site_access(), SiteAccess::OnAllSites);
+        assert_eq!(*st.site_access(), SiteAccess::AllSites);
         assert!(!st.has_api("bookmarks"));
         assert!(!st.file_access());
     }

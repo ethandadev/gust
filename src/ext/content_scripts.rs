@@ -117,9 +117,9 @@ impl InjectionPlan {
 
     pub fn phase(&self, run_at: RunAt) -> &[Injection] {
         match run_at {
-            RunAt::DocumentStart => &self.document_start,
-            RunAt::DocumentEnd => &self.document_end,
-            RunAt::DocumentIdle => &self.document_idle,
+            RunAt::Start => &self.document_start,
+            RunAt::End => &self.document_end,
+            RunAt::Idle => &self.document_idle,
         }
     }
 
@@ -153,11 +153,7 @@ impl InjectionPlan {
     /// Every file the plan touches, deduplicated, for prefetching.
     pub fn files(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for run_at in [
-            RunAt::DocumentStart,
-            RunAt::DocumentEnd,
-            RunAt::DocumentIdle,
-        ] {
+        for run_at in [RunAt::Start, RunAt::End, RunAt::Idle] {
             for inj in self.phase(run_at) {
                 for f in inj.css.iter().chain(inj.js.iter()) {
                     if !out.contains(f) {
@@ -242,9 +238,9 @@ where
             js: script.js.clone(),
         };
         match script.run_at {
-            RunAt::DocumentStart => result.document_start.push(injection),
-            RunAt::DocumentEnd => result.document_end.push(injection),
-            RunAt::DocumentIdle => result.document_idle.push(injection),
+            RunAt::Start => result.document_start.push(injection),
+            RunAt::End => result.document_end.push(injection),
+            RunAt::Idle => result.document_idle.push(injection),
         }
     }
     result
@@ -524,9 +520,9 @@ mod tests {
             {"matches":["https://other.com/*"],"js":["other.js"]}]"#,
         );
         let plan = run(&s, &FrameInfo::top("https://www.a.com/x"));
-        assert_eq!(files(&plan, RunAt::DocumentStart), ["start.js"]);
-        assert_eq!(files(&plan, RunAt::DocumentEnd), ["end.js"]);
-        assert_eq!(files(&plan, RunAt::DocumentIdle), ["idle.js"]);
+        assert_eq!(files(&plan, RunAt::Start), ["start.js"]);
+        assert_eq!(files(&plan, RunAt::End), ["end.js"]);
+        assert_eq!(files(&plan, RunAt::Idle), ["idle.js"]);
         assert_eq!(plan.document_idle[0].script_index, 2);
         assert!(run(&s, &FrameInfo::top("https://nomatch.org/")).is_empty());
         assert!(run(&s, &FrameInfo::top("garbage")).is_empty());
@@ -538,10 +534,7 @@ mod tests {
             r#"[{"matches":["<all_urls>"],"js":["a.js","b.js"]},{"matches":["<all_urls>"],"js":["c.js"]},{"matches":["https://x.com/*"],"js":["d.js"]}]"#,
         );
         let plan = run(&s, &FrameInfo::top("https://x.com/"));
-        assert_eq!(
-            files(&plan, RunAt::DocumentIdle),
-            ["a.js", "b.js", "c.js", "d.js"]
-        );
+        assert_eq!(files(&plan, RunAt::Idle), ["a.js", "b.js", "c.js", "d.js"]);
         assert_eq!(plan.files(), ["a.js", "b.js", "c.js", "d.js"]);
     }
 
@@ -551,7 +544,7 @@ mod tests {
             r#"[{"matches":["<all_urls>"],"js":["a.js"],"css":["a.css"]},{"matches":["<all_urls>"],"css":["b.css"],"js":["b.js"]}]"#,
         );
         let plan = run(&s, &FrameInfo::top("https://x.com/"));
-        let steps = plan.steps(RunAt::DocumentIdle);
+        let steps = plan.steps(RunAt::Idle);
         let order: Vec<(StepKind, &str)> =
             steps.iter().map(|s| (s.kind, s.file.as_str())).collect();
         assert_eq!(
@@ -563,7 +556,7 @@ mod tests {
                 (StepKind::ExecuteJs, "b.js")
             ]
         );
-        assert!(plan.steps(RunAt::DocumentStart).is_empty());
+        assert!(plan.steps(RunAt::Start).is_empty());
     }
 
     #[test]
@@ -574,7 +567,7 @@ mod tests {
         let plan = run(&s, &FrameInfo::top("https://x.com/"));
         assert_eq!(plan.document_start[0].world, World::Main);
         assert_eq!(plan.document_idle[0].world, World::Isolated);
-        assert_eq!(plan.steps(RunAt::DocumentStart)[0].world, World::Main);
+        assert_eq!(plan.steps(RunAt::Start)[0].world, World::Main);
     }
 
     #[test]
@@ -774,7 +767,7 @@ mod tests {
         assert_eq!(reg.len(), 2);
         let a = reg.get(Some(&["a".to_string()]));
         assert_eq!(a.len(), 1);
-        assert_eq!(a[0].run_at, RunAt::DocumentStart);
+        assert_eq!(a[0].run_at, RunAt::Start);
         assert!(a[0].all_frames);
         assert_eq!(reg.get(None).len(), 2);
         assert_eq!(reg.persistent_scripts().len(), 1);
@@ -882,7 +875,7 @@ mod tests {
         assert_eq!(s.matches[0].as_str(), "https://b.com/*");
         assert_eq!(s.js, vec!["a.js"]);
         assert_eq!(s.css, vec!["s.css"]);
-        assert_eq!(s.run_at, RunAt::DocumentEnd);
+        assert_eq!(s.run_at, RunAt::End);
         assert!(s.all_frames);
         let e = reg
             .update(&reg_json(r#"[{"id":"zzz"}]"#), Flavor::Chrome)

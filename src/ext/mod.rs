@@ -9,7 +9,8 @@
 //! Nothing here is reachable from a running page yet; see the document for what
 //! is and is not wired.
 
-// The module is intentionally ahead of its callers; they land in later changes.
+// Intentional scaffolding: this module is not wired into the running browser yet,
+// so most items have no caller. See docs/EXTENSIONS.md for what is and is not wired.
 #![allow(dead_code)]
 
 pub mod api;

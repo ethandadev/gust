@@ -50,10 +50,10 @@ pub enum ContextKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listener {
-    OnMessage,
-    OnConnect,
-    OnMessageExternal,
-    OnConnectExternal,
+    Message,
+    Connect,
+    MessageExternal,
+    ConnectExternal,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -298,10 +298,10 @@ impl Router {
             .get_mut(&ctx)
             .ok_or(MessagingError::UnknownContext)?;
         match which {
-            Listener::OnMessage => c.listeners.on_message = enabled,
-            Listener::OnConnect => c.listeners.on_connect = enabled,
-            Listener::OnMessageExternal => c.listeners.on_message_external = enabled,
-            Listener::OnConnectExternal => c.listeners.on_connect_external = enabled,
+            Listener::Message => c.listeners.on_message = enabled,
+            Listener::Connect => c.listeners.on_connect = enabled,
+            Listener::MessageExternal => c.listeners.on_message_external = enabled,
+            Listener::ConnectExternal => c.listeners.on_connect_external = enabled,
         }
         Ok(())
     }
@@ -762,8 +762,8 @@ mod tests {
             )
             .unwrap();
         for ctx in [bg, popup, cs1, cs2] {
-            r.set_listener(ctx, Listener::OnMessage, true).unwrap();
-            r.set_listener(ctx, Listener::OnConnect, true).unwrap();
+            r.set_listener(ctx, Listener::Message, true).unwrap();
+            r.set_listener(ctx, Listener::Connect, true).unwrap();
         }
         World {
             router: r,
@@ -901,7 +901,7 @@ mod tests {
     fn listener_must_be_registered() {
         let mut w = world();
         w.router
-            .set_listener(w.popup, Listener::OnMessage, false)
+            .set_listener(w.popup, Listener::Message, false)
             .unwrap();
         w.router
             .send_message(w.cs1, Target::Runtime, s("x"))
@@ -925,7 +925,7 @@ mod tests {
             )
             .unwrap();
         w.router
-            .set_listener(other_tab, Listener::OnMessage, true)
+            .set_listener(other_tab, Listener::Message, true)
             .unwrap();
         w.router
             .send_message(
@@ -1021,7 +1021,7 @@ mod tests {
             .register_context("ext-b", ContextKind::Background, None, None, "")
             .unwrap();
         w.router
-            .set_listener(other_bg, Listener::OnMessage, true)
+            .set_listener(other_bg, Listener::Message, true)
             .unwrap();
         w.router
             .send_message(w.cs1, Target::Runtime, s("x"))
@@ -1043,7 +1043,7 @@ mod tests {
             )
             .unwrap();
         w.router
-            .set_listener(other_cs, Listener::OnMessage, true)
+            .set_listener(other_cs, Listener::Message, true)
             .unwrap();
         w.router
             .send_message(
@@ -1072,13 +1072,13 @@ mod tests {
             .register_context("ext-b", ContextKind::Background, None, None, "")
             .unwrap();
         // Listening only on the internal event does not receive external traffic.
-        r.set_listener(target, Listener::OnMessage, true).unwrap();
+        r.set_listener(target, Listener::Message, true).unwrap();
         assert_eq!(
             r.send_message(sender, Target::Extension("ext-b".into()), s("x"))
                 .unwrap_err(),
             MessagingError::NoReceiver
         );
-        r.set_listener(target, Listener::OnMessageExternal, true)
+        r.set_listener(target, Listener::MessageExternal, true)
             .unwrap();
         // No externally_connectable key: extensions may talk.
         r.send_message(sender, Target::Extension("ext-b".into()), s("x"))
@@ -1110,9 +1110,9 @@ mod tests {
         let ext = r
             .register_context("ext-b", ContextKind::Background, None, None, "")
             .unwrap();
-        r.set_listener(ext, Listener::OnMessageExternal, true)
+        r.set_listener(ext, Listener::MessageExternal, true)
             .unwrap();
-        r.set_listener(ext, Listener::OnConnectExternal, true)
+        r.set_listener(ext, Listener::ConnectExternal, true)
             .unwrap();
         let good = r
             .register_context(
@@ -1410,7 +1410,7 @@ mod tests {
             .register_context(EXT, ContextKind::ContentScript, None, None, "")
             .is_err());
         assert!(r
-            .set_listener(ContextId(99), Listener::OnMessage, true)
+            .set_listener(ContextId(99), Listener::Message, true)
             .is_err());
         for _ in 0..MAX_CONTEXTS {
             r.register_context(EXT, ContextKind::ExtensionPage, None, None, "")
@@ -1447,7 +1447,7 @@ mod tests {
         let b = r
             .register_context(EXT, ContextKind::ExtensionPage, None, None, "")
             .unwrap();
-        r.set_listener(b, Listener::OnConnect, true).unwrap();
+        r.set_listener(b, Listener::Connect, true).unwrap();
         let mut opened = 0;
         loop {
             match r.connect(a, Target::Runtime, "c") {

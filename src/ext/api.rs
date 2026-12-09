@@ -1320,9 +1320,6 @@ pub fn resolve_args(params: &[Param], args: &[ArgKind]) -> Result<Vec<Option<usi
         {
             bound.push(Some(next));
             next += 1;
-        } else if kind == ArgKind::Undefined && param.ty == ArgType::Any {
-            bound.push(Some(next));
-            next += 1;
         } else {
             return Err(ShimError::TypeMismatch {
                 param: param.name,

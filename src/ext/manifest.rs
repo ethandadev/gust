@@ -89,26 +89,26 @@ pub enum Flavor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RunAt {
-    DocumentStart,
-    DocumentEnd,
+    Start,
+    End,
     #[default]
-    DocumentIdle,
+    Idle,
 }
 
 impl RunAt {
     pub fn parse(text: &str) -> Option<RunAt> {
         match text {
-            "document_start" => Some(RunAt::DocumentStart),
-            "document_end" => Some(RunAt::DocumentEnd),
-            "document_idle" => Some(RunAt::DocumentIdle),
+            "document_start" => Some(RunAt::Start),
+            "document_end" => Some(RunAt::End),
+            "document_idle" => Some(RunAt::Idle),
             _ => None,
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
-            RunAt::DocumentStart => "document_start",
-            RunAt::DocumentEnd => "document_end",
-            RunAt::DocumentIdle => "document_idle",
+            RunAt::Start => "document_start",
+            RunAt::End => "document_end",
+            RunAt::Idle => "document_idle",
         }
     }
 }
@@ -2184,7 +2184,7 @@ mod tests {
         ));
         let cs = &m.content_scripts[0];
         assert_eq!(cs.js, vec!["a.js", "lib/b.js"]);
-        assert_eq!(cs.run_at, RunAt::DocumentStart);
+        assert_eq!(cs.run_at, RunAt::Start);
         assert_eq!(cs.world, World::Main);
         assert!(cs.all_frames && cs.match_about_blank && !cs.match_origin_as_fallback);
         assert_eq!(cs.exclude_matches.len(), 1);
@@ -2197,7 +2197,7 @@ mod tests {
             r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"]}]"#,
         ));
         let cs = &m.content_scripts[0];
-        assert_eq!(cs.run_at, RunAt::DocumentIdle);
+        assert_eq!(cs.run_at, RunAt::Idle);
         assert_eq!(cs.world, World::Isolated);
         assert!(!cs.all_frames);
     }
