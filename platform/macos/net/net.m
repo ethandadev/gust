@@ -35,10 +35,33 @@ typedef struct {
     uint8_t cache_state;
 } RustwebFetchResponse;
 
+// The cookie jar lives in Rust (crates/gust-net/src/cookies.rs); the loader reaches it through
+// these functions so every request and every redirect hop applies the same rules.
+typedef size_t (*RustwebCookieHeaderFn)(const void *jar, const uint8_t *url, size_t urlLength,
+                                        const uint8_t *site, size_t siteLength,
+                                        const uint8_t *initiator, size_t initiatorLength,
+                                        uint8_t flags, uint8_t *buffer, size_t capacity);
+typedef void (*RustwebCookieStoreFn)(const void *jar, const uint8_t *url, size_t urlLength,
+                                     const uint8_t *site, size_t siteLength,
+                                     const uint8_t *initiator, size_t initiatorLength,
+                                     uint8_t flags, const uint8_t *setCookie, size_t setCookieLength);
+typedef bool (*RustwebSameSiteFn)(const uint8_t *first, size_t firstLength, const uint8_t *second,
+                                  size_t secondLength);
+enum {
+    RustwebCookieSafeMethod = 1,
+    RustwebCookieTopLevel = 2,
+    RustwebCookieChainCrossSite = 4,
+};
+
 // Keep this layout identical to NativeOptions in crates/gust-net/src/net.rs.
 typedef struct {
     RustwebBytes user_agent;
     RustwebBytes accept_language;
+    RustwebBytes initiator;
+    const void *cookie_jar;
+    RustwebCookieHeaderFn cookie_header;
+    RustwebCookieStoreFn cookie_store;
+    RustwebSameSiteFn cookie_same_site;
 } RustwebOptions;
 
 // Keep these values identical to ErrorKind::from_native in crates/gust-net/src/net.rs.
@@ -614,9 +637,72 @@ void rustweb_clear_cache(void) {
 @property(nonatomic) NSUInteger redirects;
 @property(nonatomic) uint64_t startedAt;
 @property(nonatomic) uint64_t headersAt;
+// Cookies. Foundation's own storage is off; these call into the Rust jar. With no jar the request
+// sends and stores nothing.
+@property(nonatomic) const void *cookieJar;
+@property(nonatomic) RustwebCookieHeaderFn cookieHeader;
+@property(nonatomic) RustwebCookieStoreFn cookieStore;
+@property(nonatomic) RustwebSameSiteFn cookieSameSite;
+@property(nonatomic, copy) NSString *initiator;
+@property(nonatomic, copy) NSString *documentString;
+@property(nonatomic) BOOL topLevel;
+@property(nonatomic) BOOL chainCrossSite;
 @end
 
 @implementation RustwebFetchDelegate
+- (BOOL)keepsCookies {
+    return self.cookieJar != NULL && self.cookieHeader != NULL && self.cookieStore != NULL;
+}
+
+- (uint8_t)cookieFlagsForMethod:(NSString *)method {
+    uint8_t flags = 0;
+    if ([method isEqualToString:@"GET"] || [method isEqualToString:@"HEAD"]) flags |= RustwebCookieSafeMethod;
+    if (self.topLevel) flags |= RustwebCookieTopLevel;
+    if (self.chainCrossSite) flags |= RustwebCookieChainCrossSite;
+    return flags;
+}
+
+// The site third-party cookie rules compare against: the document for a subresource, the
+// requested URL itself for a navigation.
+- (NSString *)siteForCookiesOfURL:(NSURL *)url {
+    return self.topLevel ? url.absoluteString : (self.documentString ?: url.absoluteString);
+}
+
+// The Cookie header for `url`, or nil when none applies.
+- (NSString *)cookieHeaderForURL:(NSURL *)url method:(NSString *)method {
+    if (![self keepsCookies]) return nil;
+    NSData *target = [url.absoluteString dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *site = [[self siteForCookiesOfURL:url] dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *initiator = [(self.initiator ?: @"") dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    uint8_t flags = [self cookieFlagsForMethod:method];
+    uint8_t stack[4096];
+    size_t needed = self.cookieHeader(self.cookieJar, target.bytes, target.length, site.bytes, site.length,
+                                      initiator.bytes, initiator.length, flags, stack, sizeof stack);
+    if (needed == 0) return nil;
+    if (needed <= sizeof stack) {
+        return [[NSString alloc] initWithBytes:stack length:needed encoding:NSUTF8StringEncoding];
+    }
+    NSMutableData *large = [NSMutableData dataWithLength:needed];
+    needed = self.cookieHeader(self.cookieJar, target.bytes, target.length, site.bytes, site.length,
+                               initiator.bytes, initiator.length, flags, large.mutableBytes, large.length);
+    if (needed == 0 || needed > large.length) return nil;
+    return [[NSString alloc] initWithBytes:large.bytes length:needed encoding:NSUTF8StringEncoding];
+}
+
+// Stores the cookies a response set. Foundation joins repeated Set-Cookie fields with commas and
+// the Rust side splits them again without breaking Expires dates.
+- (void)storeCookiesFromResponse:(NSHTTPURLResponse *)response {
+    if (![self keepsCookies] || response.URL == nil) return;
+    NSString *header = [response valueForHTTPHeaderField:@"Set-Cookie"];
+    if (header.length == 0) return;
+    NSData *target = [response.URL.absoluteString dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *site = [[self siteForCookiesOfURL:response.URL] dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *initiator = [(self.initiator ?: @"") dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *cookies = [header dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    self.cookieStore(self.cookieJar, target.bytes, target.length, site.bytes, site.length, initiator.bytes,
+                     initiator.length, [self cookieFlagsForMethod:@"GET"], cookies.bytes, cookies.length);
+}
+
 - (NSString *)subresourceName {
     return self.loadsStylesheet ? @"stylesheet" : @"script";
 }
@@ -705,10 +791,24 @@ void rustweb_clear_cache(void) {
     // Validators sent to the first URL are not for the redirect target.
     self.cached = nil;
     NSURLRequest *next = request;
-    if (self.failure == nil && [request valueForHTTPHeaderField:@"If-None-Match"] != nil) {
+    if (self.failure == nil) {
         NSMutableURLRequest *clean = [request mutableCopy];
         [clean setValue:nil forHTTPHeaderField:@"If-None-Match"];
         [clean setValue:nil forHTTPHeaderField:@"If-Modified-Since"];
+        // Cookies are decided per hop: the redirecting response may set some, and the next URL may
+        // be another site that must not receive this one's.
+        if ([self keepsCookies]) {
+            [self storeCookiesFromResponse:response];
+            if (self.initiator.length != 0 && self.cookieSameSite != NULL) {
+                NSData *from = [self.initiator dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+                NSData *to = [request.URL.absoluteString dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+                if (!self.cookieSameSite(from.bytes, from.length, to.bytes, to.length)) {
+                    self.chainCrossSite = YES;
+                }
+            }
+            [clean setValue:[self cookieHeaderForURL:request.URL method:request.HTTPMethod]
+                forHTTPHeaderField:@"Cookie"];
+        }
         next = clean;
     }
     completionHandler(self.failure == nil ? next : nil);
@@ -740,6 +840,7 @@ void rustweb_clear_cache(void) {
             self.cacheState = RustwebCacheRevalidated;
         }
     } else if (http != nil) {
+        [self storeCookiesFromResponse:http];
         [self acceptResponse:http knownLength:-1];
     }
 
@@ -1007,20 +1108,18 @@ static void WriteFailure(RustwebFetchResponse *out, uint8_t kind, NSString *mess
     WriteResult(out, nil, message, kind);
 }
 
-static NSURLSessionConfiguration *FetchConfiguration(BOOL browsing) {
+static NSURLSessionConfiguration *FetchConfiguration(void) {
     NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     configuration.timeoutIntervalForRequest = idleTimeout;
     configuration.timeoutIntervalForResource = resourceTimeout;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     configuration.URLCache = nil;
-    if (browsing) {
-        configuration.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyOnlyFromMainDocumentDomain;
-    } else {
-        // Plain fetches keep no cookie jar and never send cookies.
-        configuration.HTTPCookieStorage = nil;
-        configuration.HTTPShouldSetCookies = NO;
-        configuration.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-    }
+    // Foundation never stores or sends cookies. A browsing session keeps them in the Rust jar,
+    // which applies Domain, Path, Secure, SameSite and third-party rules on every redirect hop;
+    // a plain fetch keeps none at all.
+    configuration.HTTPCookieStorage = nil;
+    configuration.HTTPShouldSetCookies = NO;
+    configuration.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
     configuration.URLCredentialStorage = nil;
     configuration.waitsForConnectivity = NO;
     configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
@@ -1031,7 +1130,7 @@ static NSURLSession *PooledFetchSession(void) {
     static NSURLSession *session;
     static dispatch_once_t initialize;
     dispatch_once(&initialize, ^{
-        session = [NSURLSession sessionWithConfiguration:FetchConfiguration(NO)];
+        session = [NSURLSession sessionWithConfiguration:FetchConfiguration()];
     });
     return session;
 }
@@ -1080,7 +1179,7 @@ const void *gust_create_browser_session(RustwebBytes fixtureRoot) {
                 trust = [[RustwebFetchDelegate alloc] init];
                 trust.fixtureRoot = browser.fixtureRoot;
             }
-            browser.session = [NSURLSession sessionWithConfiguration:FetchConfiguration(YES)
+            browser.session = [NSURLSession sessionWithConfiguration:FetchConfiguration()
                                                            delegate:trust delegateQueue:nil];
             return CFBridgingRetain(browser);
         }
@@ -1142,6 +1241,22 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
             delegate.origin = documentURL;
         }
         delegate.loadsStylesheet = loadsStylesheet != 0;
+        if (browser != nil && options != NULL && options->cookie_jar != NULL) {
+            delegate.cookieJar = options->cookie_jar;
+            delegate.cookieHeader = options->cookie_header;
+            delegate.cookieStore = options->cookie_store;
+            delegate.cookieSameSite = options->cookie_same_site;
+            delegate.documentString = documentURL.absoluteString;
+            // A navigation is first party; a script, stylesheet or module belongs to its document.
+            delegate.topLevel = documentURL == nil || isFormPost;
+            if (options->initiator.len != 0) {
+                delegate.initiator = [[NSString alloc] initWithBytes:options->initiator.data
+                                                              length:options->initiator.len
+                                                            encoding:NSUTF8StringEncoding];
+            } else if (isFormPost) {
+                delegate.initiator = documentURL.absoluteString;
+            }
+        }
         if (fixtureRoot.len != 0 || browser.fixtureRoot != nil) {
             if (!IsLoopbackHost(url.host)) {
                 WriteFailure(out, RustwebErrorBlocked, @"fixture certificates are restricted to loopback hosts");
@@ -1219,6 +1334,8 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
             if ([origin.port isEqualToNumber:@443]) origin.port = nil;
             [request setValue:origin.string forHTTPHeaderField:@"Origin"];
         }
+        NSString *cookies = [delegate cookieHeaderForURL:url method:request.HTTPMethod];
+        if (cookies.length != 0) [request setValue:cookies forHTTPHeaderField:@"Cookie"];
         if (@available(macOS 12.0, *)) {
             if (browser != nil || delegate.fixtureRoot == nil) {
                 // The shared session reuses connections while the task owns all request state.
@@ -1230,7 +1347,7 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
         }
         if (!pooled) {
             // Fixture trust stays bound to its own session. Older systems require a session delegate.
-            NSURLSessionConfiguration *configuration = FetchConfiguration(NO);
+            NSURLSessionConfiguration *configuration = FetchConfiguration();
             configuration.timeoutIntervalForRequest = request.timeoutInterval;
             configuration.timeoutIntervalForResource = budget;
             session = [NSURLSession sessionWithConfiguration:configuration delegate:delegate delegateQueue:nil];

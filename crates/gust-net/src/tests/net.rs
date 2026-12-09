@@ -513,3 +513,116 @@ fn requests_carry_an_explicit_user_agent_and_language_and_no_client_hints() {
         !name.starts_with("sec-ch-ua") && !name.starts_with("sec-fetch")
     }));
 }
+
+/// The cookie header the fixture saw for a document load.
+fn cookie_echo(browser: &BrowserSession, url: &str, initiator: &str) -> String {
+    let response = fetch_inner(
+        url,
+        Request {
+            browser: Some(browser),
+            initiator,
+            ..Request::default()
+        },
+    )
+    .unwrap();
+    String::from_utf8(response.body).unwrap()
+}
+
+#[test]
+fn browsing_sessions_keep_cookies_in_the_rust_jar_with_the_documented_rules() {
+    let fixture = Fixture::start();
+    let Some(browser) = BrowserSession::new(&fixture.ca_der) else {
+        return;
+    };
+    let echo = fixture.url("/cookie-echo");
+    assert_eq!(cookie_echo(&browser, &echo, ""), "");
+    cookie_echo(&browser, &fixture.url("/cookie-set"), "");
+
+    // Everything valid was stored; the prefix and public suffix violations were not.
+    let names: Vec<String> = browser
+        .jar
+        .script_visible(&echo)
+        .split("; ")
+        .map(|pair| pair.split('=').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["plain", "strict", "open", "dated", "__Host-pinned"]);
+    assert_eq!(
+        browser.jar.len(),
+        6,
+        "the HttpOnly cookie is stored but hidden from scripts"
+    );
+    // The page sees the cookies without HttpOnly; the request carries all of them.
+    let sent = cookie_echo(&browser, &echo, "");
+    assert!(
+        sent.contains("hidden=4") && sent.contains("__Host-pinned=6"),
+        "{sent}"
+    );
+    assert!(!sent.contains("bad") && !sent.contains("wide"), "{sent}");
+
+    // Followed from a page on another site: Strict stays home, Lax travels on a plain GET.
+    let alt = format!("https://alt.localhost:{}/", fixture.port);
+    let from_elsewhere = cookie_echo(&browser, &echo, &alt);
+    assert!(from_elsewhere.contains("plain=1") && from_elsewhere.contains("open=3"));
+    assert!(!from_elsewhere.contains("strict"), "{from_elsewhere}");
+    // From the same site everything goes.
+    let own = fixture.url("/other");
+    assert!(cookie_echo(&browser, &echo, &own).contains("strict=2"));
+
+    // A different browsing session has its own jar, and a plain fetch has none.
+    let other = BrowserSession::new(&fixture.ca_der).unwrap();
+    assert_eq!(cookie_echo(&other, &echo, ""), "");
+    assert_eq!(fixture.fetch("/cookie-echo").unwrap().body, b"");
+}
+
+#[test]
+fn redirect_hops_set_and_send_cookies_one_hop_at_a_time() {
+    let fixture = Fixture::start();
+    let Some(browser) = BrowserSession::new(&fixture.ca_der) else {
+        return;
+    };
+    // The 302 itself sets `hop`, and the follow-up request already carries it.
+    assert_eq!(
+        cookie_echo(&browser, &fixture.url("/cookie-redirect"), ""),
+        "hop=1"
+    );
+    // The same chain crossing to another site: the destination never sees this site's cookie.
+    assert_eq!(cookie_echo(&browser, &fixture.url("/cookie-cross"), ""), "");
+    // ...but its own first-party cookie set by the first hop of a chain started there is kept.
+    let alt_set = format!("https://alt.localhost:{}/cookie-set", fixture.port);
+    cookie_echo(&browser, &alt_set, "");
+    let alt_echo = format!("https://alt.localhost:{}/cookie-echo", fixture.port);
+    assert!(cookie_echo(&browser, &alt_echo, "").contains("plain=1"));
+    assert!(!cookie_echo(&browser, &fixture.url("/cookie-echo"), "").contains("open=3"));
+}
+
+#[test]
+fn subresources_send_cookies_only_to_their_own_site() {
+    let fixture = Fixture::start();
+    let Some(browser) = BrowserSession::new(&fixture.ca_der) else {
+        return;
+    };
+    cookie_echo(&browser, &fixture.url("/cookie-set"), "");
+    let script = fixture.url("/assets/echo-cookie.js");
+    let fetch_script = |document: &str| {
+        fetch_subresource(
+            &script,
+            Request {
+                document_url: document,
+                browser: Some(&browser),
+                ..Request::default()
+            },
+        )
+        .unwrap()
+    };
+    // The page is on the same site as the script: first-party cookies travel.
+    let own = fixture.url("/page");
+    let first_party = fetch_script(&own);
+    assert!(
+        first_party.contains("plain=1") && first_party.contains("strict=2"),
+        "{first_party}"
+    );
+    // A page on another site embedding the script: a third-party request, no cookies at all,
+    // even for the SameSite=None one.
+    let embedder = format!("https://alt.localhost:{}/page", fixture.port);
+    assert_eq!(fetch_script(&embedder), "// cookie: \n");
+}

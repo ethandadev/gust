@@ -111,8 +111,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if self.path == "/assets/echo-cookie.js":
+            body = ("// cookie: " + self.headers.get("Cookie", "") + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if self.path.startswith("/assets/"):
             self.send_subresource()
+            return
+
+        # Cookie routes. Every host name the fixture answers to serves them, so a test can set
+        # cookies on localhost and on alt.localhost (a different site) separately.
+        if self.path == "/cookie-set":
+            self.html(200, b"set", [
+                ("Set-Cookie", "plain=1; Path=/"),
+                ("Set-Cookie", "strict=2; Path=/; SameSite=Strict"),
+                ("Set-Cookie", "open=3; Path=/; SameSite=None; Secure"),
+                ("Set-Cookie", "hidden=4; Path=/; HttpOnly"),
+                ("Set-Cookie", "dated=5; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT"),
+                ("Set-Cookie", "__Host-pinned=6; Path=/; Secure"),
+                ("Set-Cookie", "__Secure-bad=7; Path=/"),
+                ("Set-Cookie", "wide=8; Path=/; Domain=com"),
+            ])
+            return
+        if self.path == "/cookie-echo":
+            self.html(200, self.headers.get("Cookie", "").encode())
+            return
+        if self.path in ("/cookie-redirect", "/cookie-cross"):
+            target = "/cookie-echo"
+            if self.path == "/cookie-cross":
+                target = f"https://alt.localhost:{self.server.server_port}/cookie-echo"
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Set-Cookie", "hop=1; Path=/; SameSite=Lax")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
 
         if self.path == "/echo-headers":

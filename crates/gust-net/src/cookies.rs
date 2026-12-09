@@ -68,7 +68,6 @@ pub enum Rejection {
     SameSiteNoneNeedsSecure,
     HttpOnlyFromScript,
     OverwritesHttpOnly,
-    CrossSiteSameSite,
 }
 
 /// Where a request or response sits, for the third-party and `SameSite` rules.
@@ -517,12 +516,9 @@ impl CookieJar {
         {
             return Err(Rejection::Prefix);
         }
-        // A cross-site response (only reachable for a top-level navigation chain that began on
-        // another site) may not plant SameSite=Lax or Strict cookies.
+        // SameSite limits what is *sent*, not what a top-level response may set, so a sign-in or
+        // consent redirect reached from another site can still plant its cookies.
         let same_site_value = parsed.same_site.unwrap_or(SameSite::Lax);
-        if context.chain_cross_site && same_site_value != SameSite::None {
-            return Err(Rejection::CrossSiteSameSite);
-        }
 
         let lifetime = match (parsed.max_age, parsed.expires) {
             (Some(seconds), _) => Some(seconds),
@@ -806,15 +802,17 @@ impl Jar {
 }
 
 pub mod ffi {
-    //! The functions `platform/macos/net/net.m` calls for each request and redirect hop. All
-    //! arguments are UTF-8 byte ranges; a null range is empty.
+    //! The functions `platform/macos/net/net.m` calls for each request and redirect hop. The
+    //! loader receives their addresses and the jar through `RustwebOptions`, so no symbol has to
+    //! survive linking. All text arguments are UTF-8 byte ranges; a null range is empty.
 
     use super::{same_site, Context, Jar};
+    use std::ffi::c_void;
     use std::slice;
 
-    const SAFE_METHOD: u8 = 1;
-    const TOP_LEVEL: u8 = 2;
-    const CHAIN_CROSS_SITE: u8 = 4;
+    pub const SAFE_METHOD: u8 = 1;
+    pub const TOP_LEVEL: u8 = 2;
+    pub const CHAIN_CROSS_SITE: u8 = 4;
 
     fn text<'a>(data: *const u8, len: usize) -> &'a str {
         if data.is_null() || len == 0 {
@@ -839,10 +837,10 @@ pub mod ffi {
     /// Returns 0 when no cookie applies.
     ///
     /// # Safety
-    /// `jar` must be a live `Jar`, and every pointer must be valid for its length.
-    #[no_mangle]
-    pub unsafe extern "C" fn gust_cookie_header(
-        jar: *const Jar,
+    /// `jar` must point to a live `Jar`, and every pointer must be valid for its length.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn cookie_header(
+        jar: *const c_void,
         url: *const u8,
         url_len: usize,
         site: *const u8,
@@ -853,7 +851,8 @@ pub mod ffi {
         buffer: *mut u8,
         capacity: usize,
     ) -> usize {
-        let Some(jar) = (unsafe { jar.as_ref() }) else {
+        // SAFETY: The caller passes the `Jar` it was given, alive for the whole request.
+        let Some(jar) = (unsafe { jar.cast::<Jar>().as_ref() }) else {
             return 0;
         };
         let context = context(text(site, site_len), text(initiator, initiator_len), flags);
@@ -870,10 +869,10 @@ pub mod ffi {
     /// Stores the cookies of a combined `Set-Cookie` value received from `url`.
     ///
     /// # Safety
-    /// As for [`gust_cookie_header`].
-    #[no_mangle]
-    pub unsafe extern "C" fn gust_cookie_store(
-        jar: *const Jar,
+    /// As for [`cookie_header`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn cookie_store(
+        jar: *const c_void,
         url: *const u8,
         url_len: usize,
         site: *const u8,
@@ -884,7 +883,8 @@ pub mod ffi {
         set_cookie: *const u8,
         set_cookie_len: usize,
     ) {
-        let Some(jar) = (unsafe { jar.as_ref() }) else {
+        // SAFETY: As in `cookie_header`.
+        let Some(jar) = (unsafe { jar.cast::<Jar>().as_ref() }) else {
             return;
         };
         let context = context(text(site, site_len), text(initiator, initiator_len), flags);
@@ -899,8 +899,7 @@ pub mod ffi {
     ///
     /// # Safety
     /// Both pointers must be valid for their lengths.
-    #[no_mangle]
-    pub unsafe extern "C" fn gust_cookie_same_site(
+    pub unsafe extern "C" fn cookie_same_site(
         first: *const u8,
         first_len: usize,
         second: *const u8,

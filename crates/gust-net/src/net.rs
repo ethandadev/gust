@@ -204,6 +204,39 @@ impl NativeBytes {
 struct NativeOptions {
     user_agent: NativeBytes,
     accept_language: NativeBytes,
+    /// The page that started a navigation, empty when the person did.
+    initiator: NativeBytes,
+    /// The browsing session's cookie jar, or null for a request that keeps no cookies.
+    cookie_jar: *const c_void,
+    cookie_header: Option<
+        unsafe extern "C" fn(
+            *const c_void,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            u8,
+            *mut u8,
+            usize,
+        ) -> usize,
+    >,
+    cookie_store: Option<
+        unsafe extern "C" fn(
+            *const c_void,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            *const u8,
+            usize,
+            u8,
+            *const u8,
+            usize,
+        ),
+    >,
+    cookie_same_site: Option<unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> bool>,
 }
 
 #[repr(C)]
@@ -267,22 +300,31 @@ unsafe extern "C" {
     fn gust_release_browser_session(session: *const c_void);
 }
 
-struct BrowserSession(NonNull<c_void>);
+/// One browsing session: the native connection pool plus its cookie jar. Foundation's own cookie
+/// storage is switched off, so [`CookieJar`](crate::cookies::Jar) is the only place cookies live.
+struct BrowserSession {
+    handle: NonNull<c_void>,
+    jar: crate::cookies::Jar,
+}
 
-// The retained native handle points to immutable configuration and a thread-safe NSURLSession.
+// The retained native handle points to immutable configuration and a thread-safe NSURLSession,
+// and the jar is behind a lock.
 unsafe impl Send for BrowserSession {}
 unsafe impl Sync for BrowserSession {}
 
 impl BrowserSession {
     fn new(fixture_root: &[u8]) -> Option<Self> {
         NonNull::new(unsafe { gust_create_browser_session(NativeBytes::borrowed(fixture_root)) })
-            .map(Self)
+            .map(|handle| Self {
+                handle,
+                jar: crate::cookies::Jar::default(),
+            })
     }
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        unsafe { gust_release_browser_session(self.0.as_ptr()) };
+        unsafe { gust_release_browser_session(self.handle.as_ptr()) };
     }
 }
 
@@ -298,6 +340,8 @@ struct Request<'a> {
     loads_stylesheet: bool,
     browser: Option<&'a BrowserSession>,
     form_body: Option<&'a str>,
+    /// The URL of the page that started this navigation; empty for the address bar.
+    initiator: &'a str,
 }
 
 pub fn fetch(url: &str) -> Result<Response, String> {
@@ -318,10 +362,18 @@ pub fn clear_cache() {
 }
 
 pub fn browse(url: &str) -> Result<Response, String> {
+    browse_from(url, "")
+}
+
+/// Loads a document the way a navigation does. `initiator` is the URL of the page the person
+/// clicked a link on, or empty for the address bar, a bookmark or a reload; it decides which
+/// `SameSite` cookies travel.
+pub fn browse_from(url: &str, initiator: &str) -> Result<Response, String> {
     Ok(fetch_inner(
         url,
         Request {
             browser: browser_session(),
+            initiator,
             ..Request::default()
         },
     )?)
@@ -467,9 +519,19 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
     } else {
         request.document_url
     });
+    // Only requests made through a browsing session keep cookies; plain fetches send and store
+    // none, whatever a server answers.
+    let jar: *const c_void = request
+        .browser
+        .map_or(ptr::null(), |browser| ptr::from_ref(&browser.jar).cast());
     let options = NativeOptions {
         user_agent: NativeBytes::borrowed(agent.as_bytes()),
         accept_language: NativeBytes::borrowed(crate::useragent::ACCEPT_LANGUAGE.as_bytes()),
+        initiator: NativeBytes::borrowed(request.initiator.as_bytes()),
+        cookie_jar: jar,
+        cookie_header: Some(crate::cookies::ffi::cookie_header),
+        cookie_store: Some(crate::cookies::ffi::cookie_store),
+        cookie_same_site: Some(crate::cookies::ffi::cookie_same_site),
     };
     // SAFETY: The input slices stay alive through this synchronous call. The native side
     // initializes raw and retains the allocations needed to copy out the result.
@@ -481,7 +543,7 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
             u8::from(request.loads_stylesheet),
             request
                 .browser
-                .map_or(ptr::null(), |browser| browser.0.as_ptr()),
+                .map_or(ptr::null(), |browser| browser.handle.as_ptr()),
             NativeBytes::borrowed(request.form_body.unwrap_or_default().as_bytes()),
             u8::from(request.form_body.is_some()),
             &options,
