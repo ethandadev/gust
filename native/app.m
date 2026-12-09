@@ -694,8 +694,18 @@ static NSImage *imageFromPixels(NSData *data, size_t width, size_t height, doubl
             }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 uint64_t started = nowNS();
-                NSMutableArray<NSArray *> *scripts = [NSMutableArray array];
-                for (NSArray *entry in requests) {
+                // Fetch every script at once. They share one HTTP/2 connection, and the
+                // results are collected in document order.
+                NSUInteger count = requests.count;
+                NSMutableArray *results = [NSMutableArray arrayWithCapacity:count];
+                for (NSUInteger index = 0; index < count; index++) {
+                    [results addObject:NSNull.null];
+                }
+                dispatch_group_t group = dispatch_group_create();
+                dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                NSString *documentURL = page.url;
+                for (NSUInteger index = 0; index < count; index++) {
+                    NSArray *entry = requests[index];
                     if (![entry isKindOfClass:NSArray.class] || entry.count != 2 ||
                         ![entry[0] isKindOfClass:NSNumber.class] || ![entry[1] isKindOfClass:NSString.class]) {
                         continue;
@@ -704,10 +714,22 @@ static NSImage *imageFromPixels(NSData *data, size_t width, size_t height, doubl
                     if (src.length == 0 || src.length > 8192) {
                         continue;
                     }
-                    GustScriptResponse *response = [[GustScriptResponse alloc] init];
-                    gust_rust_fetch_script(page.url.UTF8String, src.bytes, src.length, (__bridge void *)response);
-                    if (response.source) {
-                        [scripts addObject:@[entry[0], response.source]];
+                    dispatch_group_async(group, queue, ^{
+                        GustScriptResponse *response = [[GustScriptResponse alloc] init];
+                        gust_rust_fetch_script(documentURL.UTF8String, src.bytes, src.length,
+                                               (__bridge void *)response);
+                        if (response.source) {
+                            @synchronized (results) {
+                                results[index] = @[entry[0], response.source];
+                            }
+                        }
+                    });
+                }
+                dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+                NSMutableArray<NSArray *> *scripts = [NSMutableArray array];
+                for (id result in results) {
+                    if (result != NSNull.null) {
+                        [scripts addObject:result];
                     }
                 }
                 page.externalScripts = scripts;
