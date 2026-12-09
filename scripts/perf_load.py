@@ -107,7 +107,7 @@ def main():
                 print(f"  {label:10} no samples")
                 continue
             fetch = [ms(item.get("fetch_ns", 0)) for item in samples[label]]
-            scripts = [ms(item.get("script_fetch_ns", 0)) for item in samples[label]]
+            scripts = [ms(item.get("resource_fetch_ns", item.get("script_fetch_ns", 0))) for item in samples[label]]
             print(
                 f"  {label:10} n={len(paints):2} nav->paint {statistics.median(paints):7.1f} ms"
                 f"  launch->paint {statistics.median(launches):7.1f} (min {min(launches):7.1f} max {max(launches):7.1f})"
