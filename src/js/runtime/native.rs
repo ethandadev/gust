@@ -71,6 +71,13 @@ natives! {
     ArrayFlat("Array.prototype.flat", 0),
     ArrayFlatMap("Array.prototype.flatMap", 1),
     ArrayCopyWithin("Array.prototype.copyWithin", 2),
+    ArrayValues("Array.prototype.values", 0),
+    ArrayKeys("Array.prototype.keys", 0),
+    ArrayEntries("Array.prototype.entries", 0),
+    ArrayIteratorNext("%ArrayIteratorPrototype%.next", 0),
+    StringIterate("String.prototype.@@iterator", 0),
+    StringIteratorNext("%StringIteratorPrototype%.next", 0),
+    IteratorSelf("%IteratorPrototype%.@@iterator", 0),
     // String
     StringCharAt("String.prototype.charAt", 1),
     StringCharCodeAt("String.prototype.charCodeAt", 1),
@@ -217,6 +224,8 @@ impl Realm {
             ("Set", Builtin::Set),
             ("Date", Builtin::Date),
             ("RegExp", Builtin::RegExp),
+            ("WeakMap", Builtin::WeakMap),
+            ("WeakSet", Builtin::WeakSet),
         ] {
             let id = ObjectId {
                 realm,
@@ -256,6 +265,24 @@ impl Realm {
         self.boolean_prototype = Some(prototype_of(self, "Boolean"));
         self.symbol_prototype = Some(prototype_of(self, "Symbol"));
         roots.insert("Object.prototype", object_prototype);
+        let iterator_prototype = self.push_plain_object(Some(object_prototype));
+        roots.insert("%IteratorPrototype%", iterator_prototype);
+        for (name, tag) in [
+            ("%ArrayIteratorPrototype%", "Array Iterator"),
+            ("%StringIteratorPrototype%", "String Iterator"),
+        ] {
+            let prototype = self.push_plain_object(Some(iterator_prototype));
+            roots.insert(name, prototype);
+            let object = &mut self.objects[prototype.index];
+            object.symbol_order.push(11);
+            object.symbols.insert(
+                11,
+                (
+                    Value::Symbol(11, Some("Symbol.toStringTag".into())),
+                    Value::String(tag.into()),
+                ),
+            );
+        }
         // Namespace objects.
         let reflect = self.push_plain_object(Some(object_prototype));
         self.global_binding("Reflect", Value::Object(reflect));
@@ -291,6 +318,10 @@ impl Realm {
                 }
                 Some(split) => split,
             };
+            let symbol_id = match property {
+                "@@iterator" => Some(3),
+                _ => None,
+            };
             // Resolve "A.prototype" style owners through the registered roots.
             let target = if let Some(base) = owner.strip_suffix(".prototype") {
                 match roots.get(base) {
@@ -306,6 +337,17 @@ impl Realm {
                     None => continue,
                 }
             };
+            if let Some(symbol) = symbol_id {
+                let function = &mut self.objects[object.index];
+                function
+                    .properties
+                    .insert("name".into(), Value::String("[Symbol.iterator]".into()));
+                let key = Value::Symbol(symbol, Some("Symbol.iterator".into()));
+                let target = &mut self.objects[target.index];
+                target.symbol_order.push(symbol);
+                target.symbols.insert(symbol, (key, Value::Object(object)));
+                continue;
+            }
             let target = &mut self.objects[target.index];
             if !target.properties.contains_key(property) {
                 target.property_order.push(property.into());
@@ -354,6 +396,43 @@ impl Realm {
                 self.define_constant(roots[owner], key, value);
             }
         }
+        // Array.prototype[Symbol.iterator] is the same function as Array.prototype.values.
+        let values = self.objects[roots["Array"].index]
+            .properties
+            .get("prototype")
+            .cloned()
+            .and_then(|prototype| match prototype {
+                Value::Object(id) => self.objects[id.index].properties.get("values").cloned(),
+                _ => None,
+            });
+        if let (Some(values), Some(Value::Object(prototype))) = (
+            values,
+            self.objects[roots["Array"].index].properties.get("prototype").cloned(),
+        ) {
+            let key = Value::Symbol(3, Some("Symbol.iterator".into()));
+            let target = &mut self.objects[prototype.index];
+            target.symbol_order.push(3);
+            target.symbols.insert(3, (key, values));
+        }
+        let mut intrinsics: HashMap<&'static str, ObjectId> = HashMap::new();
+        for (name, key) in [
+            ("Map", "Map.prototype"),
+            ("Set", "Set.prototype"),
+            ("RegExp", "RegExp.prototype"),
+            ("WeakMap", "WeakMap.prototype"),
+            ("WeakSet", "WeakSet.prototype"),
+            ("Number", "Number.prototype"),
+            ("Boolean", "Boolean.prototype"),
+            ("String", "String.prototype"),
+        ] {
+            if let Some(Value::Object(prototype)) = self.objects[roots[name].index].properties.get("prototype") {
+                intrinsics.insert(key, *prototype);
+            }
+        }
+        for name in ["%IteratorPrototype%", "%ArrayIteratorPrototype%", "%StringIteratorPrototype%"] {
+            intrinsics.insert(name, roots[name]);
+        }
+        self.intrinsics = intrinsics;
         // Older builtin implementations exposed as ordinary properties.
         let aliases: &[(&str, &str, Builtin)] = &[
             ("String.prototype", "slice", Builtin::StringSlice),
@@ -363,6 +442,30 @@ impl Realm {
             ("String.prototype", "toUpperCase", Builtin::StringToUpperCase),
             ("String.prototype", "split", Builtin::Split),
             ("Number.prototype", "toString", Builtin::NumberToString),
+            ("Map.prototype", "get", Builtin::MapGet),
+            ("Map.prototype", "set", Builtin::MapSet),
+            ("Map.prototype", "has", Builtin::MapHas),
+            ("Map.prototype", "delete", Builtin::MapDelete),
+            ("Map.prototype", "clear", Builtin::MapClear),
+            ("Map.prototype", "entries", Builtin::MapEntries),
+            ("Map.prototype", "keys", Builtin::MapKeys),
+            ("Map.prototype", "values", Builtin::MapValues),
+            ("Map.prototype", "forEach", Builtin::MapForEach),
+            ("Set.prototype", "add", Builtin::SetAdd),
+            ("Set.prototype", "has", Builtin::SetHas),
+            ("Set.prototype", "delete", Builtin::SetDelete),
+            ("Set.prototype", "clear", Builtin::SetClear),
+            ("Set.prototype", "values", Builtin::SetValues),
+            ("Set.prototype", "keys", Builtin::SetValues),
+            ("Set.prototype", "forEach", Builtin::SetForEach),
+            ("WeakMap.prototype", "get", Builtin::WeakGet),
+            ("WeakMap.prototype", "set", Builtin::WeakSetEntry),
+            ("WeakMap.prototype", "has", Builtin::WeakHas),
+            ("WeakMap.prototype", "delete", Builtin::WeakDelete),
+            ("WeakSet.prototype", "add", Builtin::WeakAdd),
+            ("WeakSet.prototype", "has", Builtin::WeakHas),
+            ("WeakSet.prototype", "delete", Builtin::WeakDelete),
+            ("RegExp.prototype", "test", Builtin::RegExpTest),
             ("Function.prototype", "call", Builtin::FunctionCall),
             ("Function.prototype", "bind", Builtin::FunctionBind),
             ("Object", "keys", Builtin::ObjectKeys),

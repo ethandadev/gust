@@ -33,6 +33,13 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
             n if (Native::ArrayJoin as u32..=Native::ArrayCopyWithin as u32).contains(&(n as u32)) => {
                 self.call_array_native(n, this, args)
             }
+            Native::IteratorSelf
+            | Native::ArrayValues
+            | Native::ArrayKeys
+            | Native::ArrayEntries
+            | Native::ArrayIteratorNext
+            | Native::StringIterate
+            | Native::StringIteratorNext => self.call_iterator_native(native, this, args),
             // ---- String ----
             Native::StringToString | Native::StringValueOf => match &this {
                 Value::String(_) => Ok(this),

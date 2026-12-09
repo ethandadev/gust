@@ -49,6 +49,7 @@ use async_function::AsyncContinuation;
 
 mod binary;
 mod classes;
+mod iterators;
 mod json;
 mod library;
 mod native;
@@ -116,6 +117,7 @@ pub struct Realm {
     number_prototype: Option<ObjectId>,
     boolean_prototype: Option<ObjectId>,
     symbol_prototype: Option<ObjectId>,
+    intrinsics: HashMap<&'static str, ObjectId>,
     modules: HashMap<String, ModuleRecord>,
     dynamic_imports: DynamicImports,
     promise_prototype: ObjectId,
@@ -413,6 +415,7 @@ impl Realm {
             number_prototype: None,
             boolean_prototype: None,
             symbol_prototype: None,
+            intrinsics: HashMap::new(),
             modules: HashMap::new(),
             dynamic_imports: DynamicImports::default(),
             promise_prototype,
@@ -531,8 +534,26 @@ impl Realm {
                 | ObjectKind::PromiseCallback(_)
                 | ObjectKind::Native(_)
         );
+        let named = match &kind {
+            ObjectKind::MapCollection { .. } => Some("Map.prototype"),
+            ObjectKind::Set { .. } => Some("Set.prototype"),
+            ObjectKind::Regex { .. } => Some("RegExp.prototype"),
+            ObjectKind::WeakCollection { is_map: true, .. } => Some("WeakMap.prototype"),
+            ObjectKind::WeakCollection { .. } => Some("WeakSet.prototype"),
+            ObjectKind::MapIterator { .. } | ObjectKind::SetIterator { .. } => {
+                Some("%IteratorPrototype%")
+            }
+            ObjectKind::ArrayIterator { .. } => Some("%ArrayIteratorPrototype%"),
+            ObjectKind::StringIterator { .. } => Some("%StringIteratorPrototype%"),
+            ObjectKind::Primitive(Value::Number(_)) => Some("Number.prototype"),
+            ObjectKind::Primitive(Value::Bool(_)) => Some("Boolean.prototype"),
+            ObjectKind::Primitive(Value::String(_)) => Some("String.prototype"),
+            _ => None,
+        };
         let mut object = Object::new(kind);
-        object.prototype = if callable && self.function_prototype.is_some() {
+        object.prototype = if let Some(prototype) = named.and_then(|name| self.intrinsics.get(name)) {
+            Some(*prototype)
+        } else if callable && self.function_prototype.is_some() {
             self.function_prototype
         } else {
             Some(ObjectId {
@@ -696,6 +717,17 @@ enum ObjectKind {
     GlobalObject,
     /// A Number, String, Boolean or Symbol wrapper object.
     Primitive(Value),
+    ArrayIterator {
+        target: Value,
+        index: u64,
+        /// 0 keys, 1 values, 2 entries.
+        mode: u8,
+        done: bool,
+    },
+    StringIterator {
+        text: String,
+        position: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1644,6 +1676,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         } else {
             None
         };
+        let mut record: Option<iterators::IteratorRecord> = None;
         let values = if spec.enumerate {
             if matches!(iterable, Value::Null | Value::Undefined) {
                 Vec::new()
@@ -1654,6 +1687,9 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                     .collect()
             }
         } else if array.is_some() || set.is_some() || map.is_some() {
+            Vec::new()
+        } else if self.is_generic_iterable(&iterable)? {
+            record = Some(self.get_iterator(&iterable)?);
             Vec::new()
         } else {
             self.spread_values(iterable)?
@@ -1702,12 +1738,56 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 };
                 index = position;
                 self.map_pair(key, value)?
+            } else if let Some(record) = &record {
+                match self.iterator_step(record)? {
+                    Some(item) => item,
+                    None => break,
+                }
             } else if let Some(item) = values.get(index) {
                 item.clone()
             } else {
                 break;
             };
             index += 1;
+            let outcome = self.for_of_iteration(
+                spec,
+                outer,
+                &mut frame,
+                &pattern_names,
+                item,
+                labels,
+                &mut completion_value,
+            );
+            match outcome {
+                Ok(None) => {}
+                Ok(Some(completion)) => {
+                    if let Some(record) = &record {
+                        self.iterator_close(record)?;
+                    }
+                    return Ok(completion);
+                }
+                Err(error) => {
+                    if let Some(record) = &record {
+                        let _ = self.iterator_close(record);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Completion::Normal(Some(completion_value)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_of_iteration(
+        &mut self,
+        spec: &ForOfLoop,
+        outer: &Frame,
+        frame: &mut Frame,
+        pattern_names: &[&str],
+        item: Value,
+        labels: &[&str],
+        completion_value: &mut Value,
+    ) -> Result<Option<Completion>, Error> {
             match &spec.target {
                 ForOfTarget::Declare(mode, name) if *mode != Declaration::Var => {
                     if self.realm.environments[frame.env].captured {
@@ -1726,29 +1806,23 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                     } else {
                         if self.realm.environments[frame.env].captured {
                             frame.env = self.realm.environment(outer.env, false)?;
-                            for name in &pattern_names {
+                            for name in pattern_names {
                                 self.define(frame.env, name, *mode, None)?;
                             }
                         }
                         frame.env
                     };
-                    self.bind_pattern(pattern, item, &frame, Some(target))?;
+                    self.bind_pattern(pattern, item, &*frame, Some(target))?;
                 }
                 ForOfTarget::AssignPattern(pattern) => {
-                    self.bind_pattern(pattern, item, &frame, None)?;
+                    self.bind_pattern(pattern, item, &*frame, None)?;
                 }
                 ForOfTarget::Expression(target) => {
-                    let reference = self.reference(target, &frame)?;
+                    let reference = self.reference(target, &*frame)?;
                     self.write(&reference, item)?;
                 }
             }
-            if let Some(completion) =
-                self.loop_iteration(&spec.body, &frame, &mut completion_value, labels)?
-            {
-                return Ok(completion);
-            }
-        }
-        Ok(Completion::Normal(Some(completion_value)))
+        self.loop_iteration(&spec.body, frame, completion_value, labels)
     }
 
     fn copy_iteration_bindings(
@@ -2390,6 +2464,23 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             Value::Null | Value::Undefined => Err(Error::type_error(
                 "cannot read property of null or undefined",
             )),
+            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Symbol(..) => {
+                let prototype = match base {
+                    Value::String(_) => self.realm.string_prototype,
+                    Value::Number(_) => self.realm.number_prototype,
+                    Value::Bool(_) => self.realm.boolean_prototype,
+                    _ => self.realm.symbol_prototype,
+                };
+                let mut current = prototype;
+                while let Some(prototype) = current {
+                    let object = &self.realm.objects[self.realm.check_object(prototype)?];
+                    if let Some((_, value)) = object.symbols.get(id) {
+                        return Ok(value.clone());
+                    }
+                    current = object.prototype;
+                }
+                Ok(Value::Undefined)
+            }
             _ => Ok(Value::Undefined),
         }
     }
@@ -3403,7 +3494,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         .collect();
                 }
                 let ObjectKind::Array { length } = object.kind else {
-                    return Err(Error::type_error("value is not iterable"));
+                    return self.iterate_to_vec(Value::Object(id));
                 };
                 if length as usize > MAX_PROPERTIES {
                     return Err(Error::limit("iterable items"));

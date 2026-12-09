@@ -1405,3 +1405,44 @@ fn object_statics_reflect_and_json_stringify_work() {
         Value::String("{\"a\":1,\"b\":[1,{\"c\":2}],\"f\":null}|[null,null]|\"a\\\"b\\n\"|{\n  \"a\": 1,\n  \"b\": [\n    1\n  ]\n}|{\"b\":2}|{\"b\":2}|5||1,2|a,1|1|1||true|false|true|false|true|true|2|5|true|true|true|[object Array]|[object Null]|[object Function]|[object Arguments]|object|true|9|true".into())
     );
 }
+
+#[test]
+fn iterator_protocol_drives_for_of_spread_and_destructuring() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var log = [];
+            function counter(limit) {
+                var i = 0;
+                var it = {
+                    next: function () { return i < limit ? { value: i++, done: false } : { value: undefined, done: true }; },
+                    return: function () { log.push('closed'); return {}; }
+                };
+                it[Symbol.iterator] = function () { return this; };
+                return it;
+            }
+            var seen = [];
+            for (var v of counter(10)) { if (v === 2) break; seen.push(v); }
+            var spread = [...counter(3)];
+            var [a, b] = counter(5);
+            var m = new Map([[1, 'a']]);
+            var s = new Set([5]);
+            var arr = ['x', 'y'];
+            var keys = [], entries = [];
+            for (var k of arr.keys()) keys.push(k);
+            for (var e of arr.entries()) entries.push(e.join(':'));
+            var chars = [];
+            for (var c of 'a\u{1F600}b') chars.push(c.length);
+            var it = arr[Symbol.iterator]();
+            var first = it.next();
+            [seen.join(), log.join(), spread.join(), a, b, m instanceof Map, s instanceof Set,
+                Map.prototype.get.call(m, 1), Set.prototype.has.call(s, 5), keys.join(), entries.join(),
+                chars.join(), first.value, first.done, it.next().value, it.next().done,
+                typeof arr[Symbol.iterator], arr[Symbol.iterator] === arr.values,
+                Array.from(counter(2)).join(), Math.max(...counter(4)),
+                Object.prototype.toString.call(arr.values()), String(Symbol.iterator)].join('|')
+            "#
+        ),
+        Value::String("0,1|closed,closed|0,1,2|0|1|true|true|a|true|0,1|0:x,1:y|1,2,1|x|false|y|true|function|true|0,1|3|[object Array Iterator]|Symbol(Symbol.iterator)".into())
+    );
+}

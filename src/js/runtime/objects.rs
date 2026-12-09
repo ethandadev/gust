@@ -1,7 +1,7 @@
 //! Object literal evaluation and own-property definition helpers.
 
 use super::*;
-use crate::js::parser::{ObjectMember, Pattern, PropKey};
+use crate::js::parser::{ObjectMember, Pattern, PatternElement, PropKey};
 
 impl<H: Host + ?Sized> Evaluator<'_, H> {
     /// Evaluates a property key to a string or symbol value.
@@ -258,6 +258,32 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
                 if matches!(value, Value::Null | Value::Undefined) {
                     return Err(Error::type_error(format_args!("{value} is not iterable")));
                 }
+                if self.is_lazy_destructure(&value)? {
+                    let record = self.get_iterator(&value)?;
+                    let mut done = false;
+                    let result = self.bind_array_lazy(
+                        elements,
+                        rest.as_deref(),
+                        &record,
+                        &mut done,
+                        frame,
+                        declare,
+                    );
+                    return match result {
+                        Ok(()) => {
+                            if !done {
+                                self.iterator_close(&record)?;
+                            }
+                            Ok(())
+                        }
+                        Err(error) => {
+                            if !done {
+                                let _ = self.iterator_close(&record);
+                            }
+                            Err(error)
+                        }
+                    };
+                }
                 let values = self.spread_values(value)?;
                 for (index, element) in elements.iter().enumerate() {
                     let Some(element) = element else { continue };
@@ -314,5 +340,76 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
                 Ok(())
             }
         }
+    }
+
+    fn is_lazy_destructure(&self, value: &Value) -> Result<bool, Error> {
+        let Value::Object(id) = value else {
+            return Ok(false);
+        };
+        Ok(!matches!(
+            self.realm.objects[self.realm.check_object(*id)?].kind,
+            ObjectKind::Array { .. }
+                | ObjectKind::Set { .. }
+                | ObjectKind::MapCollection { .. }
+                | ObjectKind::Uint8Array(_)
+        ))
+    }
+
+    fn bind_array_lazy(
+        &mut self,
+        elements: &[Option<PatternElement>],
+        rest: Option<&Pattern>,
+        record: &iterators::IteratorRecord,
+        done: &mut bool,
+        frame: &Frame,
+        declare: Option<EnvironmentId>,
+    ) -> Result<(), Error> {
+        for element in elements {
+            let mut item = Value::Undefined;
+            if !*done {
+                match self.iterator_step(record) {
+                    Ok(Some(value)) => item = value,
+                    Ok(None) => *done = true,
+                    Err(error) => {
+                        *done = true;
+                        return Err(error);
+                    }
+                }
+            }
+            let Some(element) = element else { continue };
+            if item == Value::Undefined {
+                if let Some(default) = &element.default {
+                    item = self.expression(default, frame)?;
+                    if let (Pattern::Name(name), ExprKind::Function(_)) =
+                        (&element.target, &default.kind)
+                    {
+                        self.name_function(&item, &Value::String(name.clone()))?;
+                    }
+                }
+            }
+            self.bind_pattern(&element.target, item, frame, declare)?;
+        }
+        if let Some(rest) = rest {
+            let array = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+            let mut offset = 0usize;
+            while !*done {
+                match self.iterator_step(record) {
+                    Ok(Some(item)) => {
+                        if offset >= MAX_PROPERTIES {
+                            return Err(Error::limit("iterable items"));
+                        }
+                        self.define_data(&array, &Value::String(offset.to_string()), item, true)?;
+                        offset += 1;
+                    }
+                    Ok(None) => *done = true,
+                    Err(error) => {
+                        *done = true;
+                        return Err(error);
+                    }
+                }
+            }
+            self.bind_pattern(rest, array, frame, declare)?;
+        }
+        Ok(())
     }
 }
