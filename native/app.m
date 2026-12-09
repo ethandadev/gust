@@ -2145,7 +2145,9 @@ static NSRect inlineVideoRect(NSArray *entry) {
     // Keep one scroll render in flight. New input updates the next request without
     // invalidating the frame the renderer has already started.
     self.scrollRenderScheduled = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    // The hop to the next run-loop turn lets events already queued update scrollY first; a fixed
+    // 8 ms wait added its full length to every key press and wheel tick.
+    dispatch_async(dispatch_get_main_queue(), ^{
         self.scrollRenderScheduled = NO;
         if (self.scrollPending && self.page && self.renderingTicket != self.renderTicket) {
             [self render:++self.renderTicket];

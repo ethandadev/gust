@@ -1602,6 +1602,8 @@ impl<'a> Layout<'a> {
                 .iter()
                 .map(|&(offset, run)| (line.offset(offset), run))
                 .collect();
+            // Layout has every offset it needs from the shaped line; keep only its text.
+            text.compact(&line, line_start, metrics.next);
             self.paint.push(Paint::Line {
                 x,
                 baseline,
@@ -1819,6 +1821,7 @@ unsafe extern "C" {
     fn gust_line_offset(line: *mut c_void, offset: usize) -> f64;
     fn gust_text_drop(text: *mut c_void);
     fn gust_line_drop(line: *mut c_void);
+    fn gust_line_compact(line: *mut c_void, text: *mut c_void, start: usize, end: usize);
 }
 
 struct Canvas<'a> {
@@ -1897,6 +1900,14 @@ impl Paragraph {
             return Err("Core Text returned an invalid line range".into());
         }
         Ok((line, metrics))
+    }
+}
+
+impl Paragraph {
+    /// Releases the shaped glyphs of `line`, which covers `start..end` of this paragraph. The line
+    /// is shaped again if it is drawn or asked for an offset.
+    fn compact(&self, line: &Line, start: usize, end: usize) {
+        unsafe { gust_line_compact(line.0.as_ptr(), self.0.as_ptr(), start, end) };
     }
 }
 
@@ -2306,6 +2317,39 @@ mod tests {
         assert!(frame.links.iter().all(|link| link.x + link.width <= 3.0));
         assert!(render(document.as_bytes(), 0, 220, 1.0).is_err());
         assert!(render(document.as_bytes(), 3, 220, f64::NAN).is_err());
+    }
+
+    /// Warm scroll cost: `cargo test --release --locked scroll_repaint_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn scroll_repaint_cost() {
+        let text = "Gust draws this paragraph with Core Text so the page scrolls through many windows. ";
+        let mut body = String::from("<body style='margin:8px;font:16px Helvetica'>");
+        for i in 0..3000 {
+            body.push_str(&format!("<p>{i}. {}<a href='#x'>link</a></p>", text.repeat(2)));
+        }
+        let document = RenderDocument::new(body.as_bytes(), false).unwrap();
+        let first = document.paint_at(1840, 1104, 2.0, 0.0).unwrap();
+        println!(
+            "first paint: layout {:?} raster {:?}, content {} px",
+            first.timings.layout, first.timings.raster, first.content_height
+        );
+        for round in 0..3 {
+            let started = Instant::now();
+            let mut raster = Duration::ZERO;
+            let steps = 100;
+            for step in 0..steps {
+                let frame = document
+                    .paint_at(1840, 1104, 2.0, f64::from(step) * 40.0 + f64::from(round))
+                    .unwrap();
+                raster += frame.timings.raster;
+            }
+            println!(
+                "round {round}: {:?} per scroll frame total, raster {:?}",
+                started.elapsed() / steps,
+                raster / steps
+            );
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <dispatch/dispatch.h>
 #include <zlib.h>
+#include <os/lock.h>
 
 typedef struct {
     const uint8_t *text;
@@ -76,10 +77,71 @@ typedef struct {
 } GustText;
 
 // A laid-out line; offsets given to the line are paragraph offsets.
+//
+// A CTLine keeps its shaped glyph arrays, about 4 KB for an 80-character line, and a long page has
+// thousands of lines that are not on screen. After layout has asked for the offsets it needs, the
+// caller compacts the line: the CTLine is released and only the line's attributed text is kept.
+// Drawing rebuilds the CTLine from it; a small shared ring keeps recently drawn lines so
+// scrolling does not shape them again.
 typedef struct {
     CTLineRef line;
     CFIndex base;
+    CFAttributedStringRef piece;
+    int ring_slot;
 } GustLine;
+
+#define GUST_LINE_RING 192
+static GustLine *line_ring[GUST_LINE_RING];
+static unsigned line_ring_next;
+static os_unfair_lock line_ring_lock = OS_UNFAIR_LOCK_INIT;
+
+static bool has_rtl(CFStringRef string, CFRange range) {
+    UniChar buffer[256];
+    while (range.length > 0) {
+        CFIndex count = range.length < 256 ? range.length : 256;
+        CFStringGetCharacters(string, CFRangeMake(range.location, count), buffer);
+        for (CFIndex index = 0; index < count; ++index) {
+            UniChar c = buffer[index];
+            if ((c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFEFF)
+                || (c >= 0xD800 && c <= 0xDFFF)) {
+                return true;
+            }
+        }
+        range.location += count;
+        range.length -= count;
+    }
+    return false;
+}
+
+// Returns the line's CTLine retained (release it after use), shaping it again after a compaction.
+// Another thread's insertion can evict a ring entry at any time, so the pointer is read and
+// retained under the lock and eviction only drops the ring's own reference.
+static CTLineRef line_acquire(GustLine *line) {
+    os_unfair_lock_lock(&line_ring_lock);
+    CTLineRef shaped = line->line;
+    if (!shaped && line->piece) {
+        shaped = CTLineCreateWithAttributedString(line->piece);
+        if (shaped) {
+            line->line = shaped;
+            unsigned slot = line_ring_next++ % GUST_LINE_RING;
+            GustLine *evicted = line_ring[slot];
+            if (evicted && evicted != line) {
+                if (evicted->line) {
+                    CFRelease(evicted->line);
+                    evicted->line = NULL;
+                }
+                evicted->ring_slot = -1;
+            }
+            line_ring[slot] = line;
+            line->ring_slot = (int)slot;
+        }
+    }
+    if (shaped) {
+        CFRetain(shaped);
+    }
+    os_unfair_lock_unlock(&line_ring_lock);
+    return shaped;
+}
 
 static void rgba(uint32_t color, CGFloat out[4]) {
     out[0] = ((color >> 24) & 255) / 255.0;
@@ -346,17 +408,50 @@ void *gust_text_line(void *text, size_t start, size_t end, double width, GustLin
     }
     result->line = line;
     result->base = base;
+    result->piece = NULL;
+    result->ring_slot = -1;
     return result;
+}
+
+// Lets go of the shaped glyphs once layout has the offsets it needs; the line is rebuilt when drawn.
+void gust_line_compact(void *line, void *text, size_t start, size_t end) {
+    GustLine *wrapped = line;
+    GustText *paragraph = text;
+    if (wrapped->piece || !wrapped->line || end <= start || (CFIndex)end > paragraph->length) {
+        return;
+    }
+    CFRange range = CFRangeMake((CFIndex)start, (CFIndex)(end - start));
+    if (has_rtl(paragraph->string, range)) {
+        return;
+    }
+    CFAttributedStringRef piece = CFAttributedStringCreateWithSubstring(
+        kCFAllocatorDefault, paragraph->attributed, range);
+    if (!piece) {
+        return;
+    }
+    wrapped->piece = piece;
+    CFRelease(wrapped->line);
+    wrapped->line = NULL;
+    wrapped->base = (CFIndex)start;
 }
 
 double gust_line_offset(void *line, size_t offset) {
     GustLine *wrapped = line;
     CFIndex relative = (CFIndex)offset - wrapped->base;
-    return CTLineGetOffsetForStringIndex(wrapped->line, relative < 0 ? 0 : relative, NULL);
+    CTLineRef shaped = line_acquire(wrapped);
+    if (!shaped) {
+        return 0.0;
+    }
+    double result = CTLineGetOffsetForStringIndex(shaped, relative < 0 ? 0 : relative, NULL);
+    CFRelease(shaped);
+    return result;
 }
 
 void gust_canvas_line(void *canvas, void *wrapped_line, double x, double baseline) {
-    CTLineRef line = ((GustLine *)wrapped_line)->line;
+    CTLineRef line = line_acquire((GustLine *)wrapped_line);
+    if (!line) {
+        return;
+    }
     CGContextRef context = canvas;
     CGContextSaveGState(context);
     CGContextTranslateCTM(context, x, baseline);
@@ -383,6 +478,7 @@ void gust_canvas_line(void *canvas, void *wrapped_line, double x, double baselin
         CGContextFillRect(context, CGRectMake(origin.x, -ascent * 0.32 - thickness / 2, width, thickness));
     }
     CGContextRestoreGState(context);
+    CFRelease(line);
 }
 
 void gust_text_drop(void *text) {
@@ -396,7 +492,15 @@ void gust_text_drop(void *text) {
 
 void gust_line_drop(void *line) {
     GustLine *wrapped = line;
-    CFRelease(wrapped->line);
+    if (wrapped->ring_slot >= 0) {
+        os_unfair_lock_lock(&line_ring_lock);
+        if (line_ring[wrapped->ring_slot] == wrapped) {
+            line_ring[wrapped->ring_slot] = NULL;
+        }
+        os_unfair_lock_unlock(&line_ring_lock);
+    }
+    if (wrapped->line) CFRelease(wrapped->line);
+    if (wrapped->piece) CFRelease(wrapped->piece);
     free(wrapped);
 }
 

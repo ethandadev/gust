@@ -139,7 +139,7 @@ def main():
             before = len(timings(log))
             sent = []
             for _ in range(args.scrolls):
-                sent.append(time.monotonic())
+                sent.append(time.clock_gettime_ns(time.CLOCK_UPTIME_RAW))
                 helper.send(f"key {args.key}")
                 time.sleep(0.12)
             time.sleep(1.5)
@@ -154,6 +154,8 @@ def main():
 
             peaks = {pid: peak_footprint_mib(pid) for pid in process_set(proc.pid, bundle)}
             after = {pid: footprint_mib(pid) for pid in peaks}
+            # Key post to draw, matched in order (the keys are 120 ms apart, so none coalesce).
+            latency = [(d["scroll_draw_ns"] - t) / 1e6 for t, d in zip(sent, draws) if d["scroll_draw_ns"] > t]
             def med(v):
                 return round(statistics.median(v), 2) if v else None
             summary = {
@@ -167,6 +169,8 @@ def main():
                 "after_scroll_footprint_mib": round(sum(v for v in after.values() if v), 1),
                 "frames_rendered_during_scroll": len(renders),
                 "scroll_draw_events": len(draws),
+                "key_to_draw_ms_median": med(latency),
+                "key_to_draw_ms_p95": round(sorted(latency)[int(len(latency) * 0.95)], 2) if latency else None,
                 "renderer_roundtrip_ms_median": med(rt),
                 "renderer_roundtrip_ms_p95": round(sorted(rt)[int(len(rt) * 0.95)], 2) if rt else None,
                 "render_ms_median": med(rn),
@@ -174,9 +178,9 @@ def main():
                 "raster_ms_median": med(ras),
             }
             print(json.dumps(summary, indent=2))
+        finally:
             if args.keep_log:
                 args.keep_log.write_text(Path(log).read_text(errors="replace"))
-        finally:
             try:
                 helper.close()
             except Exception:
