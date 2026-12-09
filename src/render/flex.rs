@@ -32,6 +32,9 @@ pub(super) struct BoxArea {
     pub height: Option<f64>,
     pub padding: [f64; 4],
     pub height_limits: SizeLimits,
+    /// Margins of the first and last in-flow children may collapse through
+    /// this box's edges.
+    pub collapse: bool,
 }
 
 struct Item {
@@ -202,6 +205,7 @@ impl Layout<'_> {
         let x = area.x + left;
         let y = area.y + top;
         let height = area.height.map(|height| area.height_limits.clamp(height));
+        let mut escaped = None;
         let content_height = if let Some(kind) = input {
             let height = height.unwrap_or(style.text.size * 1.2);
             self.paint_input(index, kind, x, y, area.width, height)?;
@@ -242,9 +246,13 @@ impl Layout<'_> {
                 width: area.width,
                 containing_height: height,
                 trailing_margin: None,
+                first_top_included: false,
                 inline: Inline::default(),
                 text: style.text,
             };
+            let collapse_top =
+                area.collapse && top == 0.0 && self.first_block_child(index).is_some();
+            flow.first_top_included = collapse_top;
             if matches!(self.nodes[index].kind, Kind::Text(_)) {
                 self.flow(index, &mut flow, link)?;
             } else {
@@ -253,9 +261,18 @@ impl Layout<'_> {
                 }
             }
             self.flush(&mut flow)?;
-            flow.advance_margin();
+            if area.collapse
+                && bottom == 0.0
+                && area.height.is_none()
+                && area.height_limits.min <= 0.0
+            {
+                escaped = flow.trailing_margin.take();
+            } else {
+                flow.advance_margin();
+            }
             flow.y - y
         };
+        self.escaped_bottom = escaped;
         let end = y + height.unwrap_or_else(|| area.height_limits.clamp(content_height)) + bottom;
         if let Some(Paint::Hit { height, .. }) = hit.map(|index| &mut self.paint[index]) {
             *height = (end - area.y).max(0.0);
@@ -526,6 +543,7 @@ impl Layout<'_> {
                             height: None,
                             padding,
                             height_limits,
+                            collapse: false,
                         },
                         link,
                     )?;
@@ -623,6 +641,7 @@ impl Layout<'_> {
                         height: item_height,
                         padding: item.padding,
                         height_limits: item.cross_limits,
+                        collapse: false,
                     },
                     link,
                 )?;
@@ -658,6 +677,7 @@ impl Layout<'_> {
                             height: Some(item.main),
                             padding: item.padding,
                             height_limits: item.main_limits,
+                            collapse: false,
                         },
                         link,
                     )?;

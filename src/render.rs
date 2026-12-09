@@ -798,6 +798,9 @@ struct Layout<'a> {
     /// Set while laying out an inline-level box so an `auto` width shrinks to
     /// its content.
     shrink_to_fit: bool,
+    /// Bottom margins of a box's last in-flow descendants that collapsed
+    /// through its bottom edge, for the caller to merge with its own.
+    escaped_bottom: Option<Margin>,
     /// Border-box width of the box most recently laid out by `block_with_link`.
     last_outer_width: f64,
 }
@@ -807,14 +810,17 @@ struct Flow {
     y: f64,
     width: f64,
     containing_height: Option<f64>,
-    trailing_margin: Option<f64>,
+    trailing_margin: Option<Margin>,
+    /// The first child's top margin was already merged into this box's own
+    /// when the box was positioned.
+    first_top_included: bool,
     inline: Inline,
     text: TextStyle,
 }
 
 impl Flow {
     fn advance_margin(&mut self) {
-        self.y += self.trailing_margin.take().unwrap_or(0.0);
+        self.y += self.trailing_margin.take().map_or(0.0, Margin::value);
     }
 }
 
@@ -929,6 +935,7 @@ impl<'a> Layout<'a> {
             track_hits: false,
             dark: false,
             shrink_to_fit: false,
+            escaped_bottom: None,
             last_outer_width: 0.0,
         }
     }
@@ -996,7 +1003,9 @@ impl<'a> Layout<'a> {
             }
         });
         self.last_outer_width = width + left + right;
+        let collapse = self.collapses_through(index);
         let area = flex::BoxArea {
+            collapse,
             x,
             y,
             width,
@@ -1014,10 +1023,7 @@ impl<'a> Layout<'a> {
         if style.display == Display::None {
             return Ok(());
         }
-        let replaced = matches!(
-            self.nodes[index].name(),
-            "svg" | "canvas" | "video" | "button" | "input" | "select" | "textarea"
-        );
+        let replaced = is_replaced(self.nodes[index].name());
         if matches!(
             style.display,
             Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
@@ -1027,13 +1033,20 @@ impl<'a> Layout<'a> {
         }
         if !matches!(style.display, Display::Inline) {
             self.flush(flow)?;
-            let top = self
-                .length(style.margin[0], flow.width, style)
-                .unwrap_or(0.0);
-            flow.y += flow
-                .trailing_margin
-                .take()
-                .map_or(top, |bottom| collapse(bottom, top));
+            if self.is_empty_block(index, 0) {
+                // A box without height lets its own margins collapse together
+                // and with the neighbours'.
+                let mut margin = flow.trailing_margin.take().unwrap_or_default();
+                margin.merge(self.empty_margins(index, flow.width, 0));
+                flow.trailing_margin = Some(margin);
+                return Ok(());
+            }
+            let included = std::mem::take(&mut flow.first_top_included);
+            let mut margin = flow.trailing_margin.take().unwrap_or_default();
+            if !included {
+                margin.merge(self.top_chain(index, flow.width));
+            }
+            flow.y += margin.value();
             flow.y = self.block_with_link(
                 index,
                 flow.x,
@@ -1042,7 +1055,14 @@ impl<'a> Layout<'a> {
                 flow.containing_height,
                 link,
             )?;
-            flow.trailing_margin = self.length(style.margin[2], flow.width, style);
+            let mut bottom = Margin::of(
+                self.length(style.margin[2], flow.width, style)
+                    .unwrap_or(0.0),
+            );
+            if let Some(escaped) = self.escaped_bottom.take() {
+                bottom.merge(escaped);
+            }
+            flow.trailing_margin = Some(bottom);
             return Ok(());
         }
         let node = &self.nodes[index];
@@ -1069,6 +1089,118 @@ impl<'a> Layout<'a> {
             self.flow(child, flow, link)?;
         }
         Ok(())
+    }
+
+    /// May the margins of this box's first and last in-flow children collapse
+    /// through its edges (a plain block that does not establish a new
+    /// formatting context)?
+    fn collapses_through(&self, index: usize) -> bool {
+        let style = self.styles[index];
+        let node = &self.nodes[index];
+        matches!(style.display, Display::Block | Display::ListItem)
+            && !style.flow_root
+            && !style.clip
+            && node.parent.is_some()
+            && node.name() != "html"
+            && !is_replaced(node.name())
+    }
+
+    /// First in-flow child that is a block-level box whose top margin
+    /// adjoins this box's top margin.
+    fn first_block_child(&self, index: usize) -> Option<usize> {
+        for &child in &self.nodes[index].children {
+            let style = self.styles[child];
+            if style.display == Display::None
+                || matches!(&self.nodes[child].kind, Kind::Text(text) if text.chars().all(html::html_space))
+                || matches!(
+                    style.position,
+                    css::Position::Absolute | css::Position::Fixed
+                )
+            {
+                continue;
+            }
+            let block = matches!(
+                style.display,
+                Display::Block | Display::Flex | Display::Grid | Display::ListItem | Display::Table
+            ) && !matches!(self.nodes[child].kind, Kind::Text(_));
+            if !block || is_replaced(self.nodes[child].name()) || self.is_empty_block(child, 0) {
+                return None;
+            }
+            return Some(child);
+        }
+        None
+    }
+
+    /// The margins adjoining a block's top edge: its own and those of its
+    /// first descendants that collapse through.
+    fn top_chain(&self, index: usize, width: f64) -> Margin {
+        let style = self.styles[index];
+        let mut margin = Margin::of(self.length(style.margin[0], width, style).unwrap_or(0.0));
+        let mut current = index;
+        for _ in 0..64 {
+            if !self.collapses_through(current) || self.insets(current, width).total[0] != 0.0 {
+                break;
+            }
+            let Some(child) = self.first_block_child(current) else {
+                break;
+            };
+            let child_style = self.styles[child];
+            margin.merge(Margin::of(
+                self.length(child_style.margin[0], width, child_style)
+                    .unwrap_or(0.0),
+            ));
+            current = child;
+        }
+        margin
+    }
+
+    /// A block with nothing in it: no height, border, padding or content.
+    fn is_empty_block(&self, index: usize, depth: usize) -> bool {
+        let style = self.styles[index];
+        let node = &self.nodes[index];
+        if depth > 8
+            || !matches!(style.display, Display::Block | Display::ListItem)
+            || style.flow_root
+            || style.clip
+            || is_replaced(node.name())
+            || !matches!(node.kind, Kind::Element { .. })
+            || !matches!(style.height, Length::Auto | Length::Px(0.0))
+            || !matches!(style.min_height, Length::Auto | Length::Px(0.0))
+            || style.border_widths().iter().any(|w| *w > 0.0)
+            || style
+                .padding
+                .iter()
+                .any(|p| !matches!(p, Length::Px(v) if *v == 0.0))
+            || node.name() == "hr"
+            || style.aspect.is_some()
+        {
+            return false;
+        }
+        node.children.iter().all(|&child| {
+            let child_style = self.styles[child];
+            child_style.display == Display::None
+                || matches!(&self.nodes[child].kind, Kind::Text(text) if text.chars().all(html::html_space))
+                || (!matches!(self.nodes[child].kind, Kind::Text(_))
+                    && self.is_empty_block(child, depth + 1))
+        })
+    }
+
+    fn empty_margins(&self, index: usize, width: f64, depth: usize) -> Margin {
+        let style = self.styles[index];
+        let mut margin = Margin::of(self.length(style.margin[0], width, style).unwrap_or(0.0));
+        margin.merge(Margin::of(
+            self.length(style.margin[2], width, style).unwrap_or(0.0),
+        ));
+        if depth < 8 {
+            for &child in &self.nodes[index].children {
+                if self.styles[child].display != Display::None
+                    && !matches!(self.nodes[child].kind, Kind::Text(_))
+                {
+                    margin.merge(self.empty_margins(child, width, depth + 1));
+                }
+            }
+        }
+        margin
     }
 
     /// Lays an inline-level box out on its own and queues it on the line.
@@ -1261,8 +1393,30 @@ impl<'a> Layout<'a> {
     }
 }
 
-fn collapse(a: f64, b: f64) -> f64 {
-    a.max(b).max(0.0) + a.min(b).min(0.0)
+/// A set of adjoining vertical margins. They collapse to the largest positive
+/// margin plus the most negative one.
+#[derive(Clone, Copy, Default)]
+struct Margin {
+    positive: f64,
+    negative: f64,
+}
+
+impl Margin {
+    fn of(value: f64) -> Self {
+        Self {
+            positive: value.max(0.0),
+            negative: value.min(0.0),
+        }
+    }
+
+    fn merge(&mut self, other: Margin) {
+        self.positive = self.positive.max(other.positive);
+        self.negative = self.negative.min(other.negative);
+    }
+
+    fn value(self) -> f64 {
+        self.positive + self.negative
+    }
 }
 
 type Span = (usize, usize, usize);
@@ -1278,6 +1432,13 @@ fn add_span(spans: &mut Vec<Span>, id: Option<usize>, start: usize, end: usize) 
             spans.push((start, end, id));
         }
     }
+}
+
+fn is_replaced(name: &str) -> bool {
+    matches!(
+        name,
+        "svg" | "canvas" | "video" | "button" | "input" | "select" | "textarea" | "img"
+    )
 }
 
 fn atom_offsets(runs: &[Run]) -> Vec<(usize, usize)> {
@@ -2005,5 +2166,101 @@ mod atom_tests {
             .find(|&x| pixel(&frame, x, row + 5) == RED)
             .unwrap();
         assert!(left > 30, "{left}");
+    }
+}
+
+#[cfg(test)]
+mod margin_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+
+    fn column(body: &str) -> Vec<[u8; 4]> {
+        let html = format!("<body style='margin:0'>{body}");
+        let frame = render(html.as_bytes(), 40, 200, 1.0).unwrap();
+        (0..200)
+            .map(|y| frame.pixels[(y * 40 + 5) * 4..][..4].try_into().unwrap())
+            .collect()
+    }
+
+    fn first(column: &[[u8; 4]], color: [u8; 4]) -> usize {
+        column.iter().position(|&c| c == color).unwrap()
+    }
+
+    #[test]
+    fn sibling_margins_collapse_to_the_larger_one() {
+        let c = column(
+            "<div style='height:10px;background:red;margin-bottom:20px'></div>\
+             <div style='height:10px;background:blue;margin-top:30px'></div>",
+        );
+        assert_eq!(first(&c, BLUE), 10 + 30);
+    }
+
+    #[test]
+    fn negative_margins_add_to_the_largest_positive_one() {
+        let c = column(
+            "<div style='height:10px;background:red;margin-bottom:20px'></div>\
+             <div style='height:10px;background:blue;margin-top:-5px'></div>",
+        );
+        assert_eq!(first(&c, BLUE), 10 + 15);
+    }
+
+    #[test]
+    fn a_parent_shares_its_first_childs_top_margin() {
+        let c = column(
+            "<div style='background:red;margin-top:10px'>\
+             <div style='margin-top:30px;height:10px;background:blue'></div></div>",
+        );
+        assert_eq!(first(&c, BLUE), 30);
+        assert_eq!(c[0], WHITE);
+    }
+
+    #[test]
+    fn padding_or_a_new_formatting_context_stops_the_collapse() {
+        let c = column(
+            "<div style='background:red;padding-top:1px'>\
+             <div style='margin-top:30px;height:10px;background:blue'></div></div>",
+        );
+        assert_eq!(first(&c, RED), 0);
+        assert_eq!(first(&c, BLUE), 31);
+        let c = column(
+            "<div style='background:red;overflow:hidden'>\
+             <div style='margin-top:30px;height:10px;background:blue'></div></div>",
+        );
+        assert_eq!(first(&c, RED), 0);
+        assert_eq!(first(&c, BLUE), 30);
+    }
+
+    #[test]
+    fn a_parent_shares_its_last_childs_bottom_margin() {
+        let c = column(
+            "<div style='background:red'><div style='height:10px;margin-bottom:30px'></div></div>\
+             <div style='height:10px;background:blue;margin-top:5px'></div>",
+        );
+        assert_eq!(first(&c, RED), 0);
+        assert_eq!(first(&c, BLUE), 10 + 30);
+    }
+
+    #[test]
+    fn empty_blocks_collapse_their_own_margins_through() {
+        let c = column(
+            "<div style='height:10px;background:red'></div>\
+             <div style='margin:30px 0 20px'></div>\
+             <div style='height:10px;background:blue;margin-top:5px'></div>",
+        );
+        assert_eq!(first(&c, BLUE), 10 + 30);
+    }
+
+    #[test]
+    fn body_margin_collapses_with_the_first_heading_margin() {
+        let html = "<style>body{margin:8px} h1{margin:21px 0;font-size:10px;background:blue}</style><h1>x</h1>";
+        let frame = render(html.as_bytes(), 40, 100, 1.0).unwrap();
+        let row = (0..100)
+            .position(|y| frame.pixels[(y * 40 + 20) * 4..][..4] == BLUE)
+            .unwrap();
+        assert_eq!(row, 21);
     }
 }
