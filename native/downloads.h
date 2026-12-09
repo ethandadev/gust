@@ -63,6 +63,11 @@ typedef NS_ENUM(NSInteger, GustDownloadEventKind) {
 @property(nonatomic, readonly, copy) NSDate *createdAt;
 @property(nonatomic, readonly, copy) NSDate *completedAt;
 @property(nonatomic, readonly, copy) NSString *stateName;  // queued, downloading, paused, ...
+// Network connections currently carrying this download (0 when idle, 1 for a single stream,
+// 2-8 for a segmented one). `segmentCount` is the number of byte ranges it is split into (0 when
+// it is a single stream). Speed, ETA and `receivedBytes` always add up every connection.
+@property(nonatomic, readonly) NSUInteger connections;
+@property(nonatomic, readonly) NSUInteger segmentCount;
 - (NSDictionary<NSString *, id> *)dictionaryRepresentation;  // JSON-safe
 @end
 
@@ -96,6 +101,21 @@ typedef void (^GustDownloadEventHandler)(GustDownloadItem *item, GustDownloadEve
 @property(nonatomic, readonly) uint64_t maxFileBytes;
 // TEST ONLY: trust one DER root certificate for loopback hosts, as net.m's fixture does.
 @property(copy) NSData *fixtureRootCertificate;
+
+// Segmented (parallel) downloading. A download is split into byte ranges fetched over several
+// connections when the server answers with Accept-Ranges: bytes, a known Content-Length and a
+// strong ETag, and the file is at least `threshold` bytes. `minSegmentBytes` is the smallest piece
+// worth a connection (it also sets how many connections a file gets: remaining / (2 * min), in
+// 2...maxConnections). `maxConnections` 1 turns segmenting off. `maxPerHost` is the politeness cap
+// on connections to one host across all downloads (a download's first connection always starts).
+// Defaults: 8 MiB, 1 MiB, 8, 6. Safe to call at any time; it affects downloads started after.
+- (void)configureSegmentsWithThreshold:(uint64_t)threshold
+                       minSegmentBytes:(uint64_t)minSegmentBytes
+                        maxConnections:(NSUInteger)maxConnections
+                            maxPerHost:(NSUInteger)maxPerHost;
+// Request counters since the manager was made: transactions, how many reused a connection, and the
+// protocol of the latest one ("h2", "http/1.1").
+- (NSDictionary<NSString *, id> *)connectionStatistics;
 
 // Starts a download. Only absolute https URLs without credentials are accepted.
 // `suggestedName` is a fallback used when the response has no Content-Disposition name.
@@ -218,6 +238,9 @@ typedef struct GustDownloadInfo {
     char path[1024];
     char error[256];
     char mime_type[128];
+    // Appended after the original fields; see GustDownloadItem.connections and .segmentCount.
+    int32_t connections;
+    int32_t segment_count;
 } GustDownloadInfo;
 
 // Lets net.m start downloads on the shared manager. Call once from the browser window setup.
@@ -236,6 +259,13 @@ GustDownloadManagerRef gust_downloads_create(const char *directory, const char *
 void gust_downloads_destroy(GustDownloadManagerRef manager);
 void gust_downloads_set_event_callback(GustDownloadManagerRef manager,
                                        GustDownloadEventCallback callback, void *context);
+// See -configureSegmentsWithThreshold:minSegmentBytes:maxConnections:maxPerHost:.
+void gust_downloads_set_segment_options(GustDownloadManagerRef manager, uint64_t threshold,
+                                        uint64_t min_segment_bytes, uint32_t max_connections,
+                                        uint32_t max_per_host);
+// Transactions made, how many reused a connection, and the latest protocol name (NUL terminated).
+void gust_downloads_connection_stats(GustDownloadManagerRef manager, uint64_t *requests,
+                                     uint64_t *reused, char *protocol, size_t protocol_capacity);
 // TEST ONLY: see GustDownloadManager.fixtureRootCertificate.
 void gust_downloads_set_fixture_root(GustDownloadManagerRef manager, const uint8_t *der,
                                      size_t length);

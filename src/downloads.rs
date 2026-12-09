@@ -22,6 +22,20 @@ unsafe extern "C" {
         context: *mut c_void,
     );
     fn gust_downloads_set_fixture_root(manager: *mut c_void, der: *const u8, length: usize);
+    fn gust_downloads_set_segment_options(
+        manager: *mut c_void,
+        threshold: u64,
+        min_segment_bytes: u64,
+        max_connections: u32,
+        max_per_host: u32,
+    );
+    fn gust_downloads_connection_stats(
+        manager: *mut c_void,
+        requests: *mut u64,
+        reused: *mut u64,
+        protocol: *mut c_char,
+        protocol_capacity: usize,
+    );
     fn gust_downloads_start(
         manager: *mut c_void,
         url: *const c_char,
@@ -145,6 +159,8 @@ struct NativeInfo {
     path: [u8; 1024],
     error: [u8; 256],
     mime_type: [u8; 128],
+    connections: i32,
+    segment_count: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +191,19 @@ pub struct Info {
     pub path: String,
     pub error: String,
     pub mime_type: String,
+    /// Network connections carrying the download right now (1 for a single stream).
+    pub connections: u32,
+    /// Byte ranges the download is split into; 0 for a single stream.
+    pub segments: u32,
+}
+
+/// Connection counters of a manager: transactions made, how many reused a connection, and the
+/// protocol of the latest one ("h2", "http/1.1").
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionStats {
+    pub requests: u64,
+    pub reused: u64,
+    pub protocol: String,
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -217,6 +246,46 @@ impl Manager {
     pub fn set_fixture_root(&self, der: &[u8]) {
         // SAFETY: the buffer is valid for the call; the native side copies it.
         unsafe { gust_downloads_set_fixture_root(self.0, der.as_ptr(), der.len()) };
+    }
+
+    /// Segmented downloading: files of at least `threshold` bytes are split over up to
+    /// `max_connections` connections (1 turns it off), no piece smaller than `min_segment_bytes`
+    /// and at most `max_per_host` connections to one host in all. Defaults are 8 MiB, 1 MiB, 8
+    /// and 6. Affects downloads started afterwards.
+    pub fn set_segment_options(
+        &self,
+        threshold: u64,
+        min_segment_bytes: u64,
+        max_connections: u32,
+        max_per_host: u32,
+    ) {
+        // SAFETY: plain values; the handle is valid for the lifetime of `self`.
+        unsafe {
+            gust_downloads_set_segment_options(
+                self.0,
+                threshold,
+                min_segment_bytes,
+                max_connections,
+                max_per_host,
+            )
+        };
+    }
+
+    /// Transactions made, how many reused a connection, and the latest protocol.
+    pub fn connection_stats(&self) -> ConnectionStats {
+        let (mut requests, mut reused) = (0u64, 0u64);
+        let mut protocol = [0u8; 32];
+        // SAFETY: every pointer is valid for the stated length for the call.
+        unsafe {
+            gust_downloads_connection_stats(
+                self.0,
+                &mut requests,
+                &mut reused,
+                protocol.as_mut_ptr().cast(),
+                protocol.len(),
+            )
+        };
+        ConnectionStats { requests, reused, protocol: text(&protocol) }
     }
 
     /// # Safety
@@ -283,6 +352,8 @@ impl Manager {
             path: text(&raw.path),
             error: text(&raw.error),
             mime_type: text(&raw.mime_type),
+            connections: raw.connections.max(0) as u32,
+            segments: raw.segment_count.max(0) as u32,
         })
     }
 

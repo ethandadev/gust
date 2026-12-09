@@ -524,6 +524,21 @@ static const NSUInteger kMaxRedirects = 10;
 static const NSUInteger kMaxURLLength = 8192;
 static const double kProgressInterval = 0.25;
 
+// Segmented downloading (see docs/DOWNLOADS.md, "Segmented downloads").
+static const uint64_t kDefaultSegmentThreshold = 8ULL * 1024 * 1024;
+static const uint64_t kDefaultMinSegmentBytes = 1ULL * 1024 * 1024;
+static const NSUInteger kDefaultMaxSegmentConnections = 8;
+static const NSUInteger kMaxSegmentConnectionsLimit = 8;
+static const NSUInteger kDefaultMaxConnectionsPerHost = 6;
+static const NSUInteger kMaxConnectionsPerHostLimit = 16;
+static const NSUInteger kMaxSegments = 64;            // pieces kept per download (merged when done)
+static const NSUInteger kMaxSegmentFailures = 6;      // consecutive attempts without progress
+static const double kSegmentBackoffBase = 0.4;        // seconds; doubles per failure
+static const double kSegmentBackoffCap = 8.0;
+static const double kRetryAfterCap = 30.0;
+static const double kSegmentSaveInterval = 2.0;       // how often segment positions are persisted
+static const int64_t kSegmentAlignment = 4096;
+
 static double MonotonicNow(void) {
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
 }
@@ -536,6 +551,12 @@ static NSError *DownloadError(NSString *message) {
     return [NSError errorWithDomain:GustDownloadErrorDomain
                                code:1
                            userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+// "host:port" for counting connections per origin.
+static NSString *HostKey(NSURL *url) {
+    NSNumber *port = url.port;
+    return [NSString stringWithFormat:@"%@:%ld", url.host.lowercaseString ?: @"", (long)(port ? port.integerValue : 443)];
 }
 
 static NSString *StateName(GustDownloadState state) {
@@ -674,6 +695,25 @@ static BOOL WriteFully(int fd, const void *bytes, size_t length, int *savedErrno
     return YES;
 }
 
+// Writes at an absolute offset (never moves the file position). Returns the bytes written,
+// which is short only when `*savedErrno` is set.
+static size_t PWriteFully(int fd, const void *bytes, size_t length, int64_t offset, int *savedErrno) {
+    const uint8_t *cursor = bytes;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t written = pwrite(fd, cursor + done, length - done, (off_t)(offset + (int64_t)done));
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            *savedErrno = errno;
+            break;
+        }
+        done += (size_t)written;
+    }
+    return done;
+}
+
 // Tags the file as downloaded from the web so Gatekeeper checks it on first open.
 static BOOL ApplyQuarantine(NSString *path, NSURL *source) {
     NSURL *fileURL = [NSURL fileURLWithPath:path];
@@ -748,6 +788,36 @@ static BOOL ParseContentRange(NSString *header, int64_t *first, int64_t *last, i
     return NO;
 }
 
+// ---- Segments --------------------------------------------------------------
+
+// One byte range [start, end) of a segmented download. `pos` is the next byte to write, so
+// [start, pos) is on disk and the invariant start <= pos <= end always holds. Only touched on the
+// manager's queue.
+@interface GustSegment : NSObject
+@property(nonatomic) int64_t start;
+@property(nonatomic) int64_t pos;
+@property(nonatomic) int64_t end;
+@property(nonatomic) int64_t requestedEnd;   // where the in-flight request stops; >= end after a steal
+@property(nonatomic) int64_t attemptStart;   // pos when the in-flight request was made
+@property(nonatomic, strong) NSURLSessionDataTask *task;
+@property(nonatomic) BOOL ranged;            // the in-flight request carried a Range header
+@property(nonatomic) BOOL responseChecked;   // the in-flight request's headers were accepted
+@property(nonatomic) NSUInteger failures;    // consecutive attempts without progress
+@property(nonatomic) double retryAt;         // monotonic seconds; 0 = launch now
+@property(nonatomic) NSUInteger redirects;
+- (BOOL)done;
+- (int64_t)remaining;
+@end
+
+@implementation GustSegment
+- (BOOL)done {
+    return self.pos >= self.end;
+}
+- (int64_t)remaining {
+    return self.end - self.pos;
+}
+@end
+
 // ---- Items -----------------------------------------------------------------
 
 @interface GustDownloadItem () {
@@ -780,6 +850,15 @@ static BOOL ParseContentRange(NSString *header, int64_t *first, int64_t *last, i
 @property(nonatomic, copy) NSString *pendingFailure;
 @property(nonatomic) NSUInteger redirects;
 @property(nonatomic) BOOL restarted;
+// Segmented downloads. `segments` is nil for a single stream.
+@property(nonatomic, strong) NSMutableArray<GustSegment *> *segments;
+@property(nonatomic) BOOL segmentationDisabled;  // a server misbehaved; stay on one stream
+@property(nonatomic) BOOL validatorIsStrongETag;
+@property(nonatomic, copy) NSURL *effectiveURL;  // the URL after redirects, for range requests
+@property(nonatomic) NSUInteger connectionTarget;
+@property(nonatomic) NSUInteger epoch;           // bumped when tasks are torn down; stales retry timers
+@property(nonatomic) NSUInteger connections;
+@property(nonatomic) NSUInteger segmentCount;
 @end
 
 @implementation GustDownloadItem
@@ -824,6 +903,8 @@ static BOOL ParseContentRange(NSString *header, int64_t *first, int64_t *last, i
         @"resumable": @(self.resumable),
         @"mimeType": self.mimeType ?: @"",
         @"createdAt": @(self.createdAt.timeIntervalSince1970),
+        @"connections": @(self.connections),
+        @"segments": @(self.segmentCount),
     } mutableCopy];
     if (self.destinationPath) {
         dictionary[@"path"] = self.destinationPath;
@@ -854,6 +935,14 @@ static BOOL ParseContentRange(NSString *header, int64_t *first, int64_t *last, i
     copy.mimeType = self.mimeType;
     copy.createdAt = self.createdAt;
     copy.completedAt = self.completedAt;
+    copy.segmentCount = self.segments.count;
+    if (self.state == GustDownloadStateDownloading) {
+        NSUInteger live = self.task != nil ? 1 : 0;
+        for (GustSegment *segment in self.segments) {
+            live += segment.task != nil && !segment.done;
+        }
+        copy.connections = live;
+    }
     if (self.state == GustDownloadStateDownloading) {
         copy.bytesPerSecond = gust_speed_bytes_per_second(&_meter, now);
         copy.etaSeconds = self.totalBytes >= 0 && self.receivedBytes <= self.totalBytes
@@ -882,6 +971,17 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     BOOL _saveScheduled;
     dispatch_source_t _ticker;
     BOOL _invalidated;
+    dispatch_queue_t _ioQueue;  // fsync and state-file writes, off the manager queue
+    NSMutableDictionary<NSNumber *, NSString *> *_taskHosts;
+    NSMutableDictionary<NSString *, NSNumber *> *_hostLoad;  // live tasks per "host:port"
+    uint64_t _segmentThreshold;
+    uint64_t _minSegmentBytes;
+    NSUInteger _maxSegmentConnections;
+    NSUInteger _maxConnectionsPerHost;
+    double _lastSegmentSave;
+    uint64_t _metricsRequests;
+    uint64_t _metricsReused;
+    NSString *_metricsProtocol;
 }
 
 + (GustDownloadManager *)sharedManager {
@@ -929,6 +1029,14 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         _callbackQueue = callbackQueue ?: dispatch_get_main_queue();
         _items = [NSMutableArray array];
         _tasks = [NSMutableDictionary dictionary];
+        _taskHosts = [NSMutableDictionary dictionary];
+        _hostLoad = [NSMutableDictionary dictionary];
+        _segmentThreshold = kDefaultSegmentThreshold;
+        _minSegmentBytes = kDefaultMinSegmentBytes;
+        _maxSegmentConnections = kDefaultMaxSegmentConnections;
+        _maxConnectionsPerHost = kDefaultMaxConnectionsPerHost;
+        _metricsProtocol = @"";
+        _ioQueue = dispatch_queue_create("dev.gust.downloads.io", DISPATCH_QUEUE_SERIAL);
         _queue = dispatch_queue_create("dev.gust.downloads", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(_queue, kManagerQueueKey, (__bridge void *)self, NULL);
         _operations = [NSOperationQueue new];
@@ -938,6 +1046,15 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         configuration.timeoutIntervalForRequest = 30;  // idle time between packets
         configuration.timeoutIntervalForResource = 7 * 24 * 3600;
+        // Offline at launch or mid-transfer: wait for the network instead of failing at once. The
+        // 30 second idle timeout only runs while a connection exists, so a laptop that sleeps does
+        // not turn every download into a failure.
+        configuration.waitsForConnectivity = YES;
+        // Segments of one download, plus the first connection of each concurrent download, all share
+        // one session; our own per-host accounting (maxPerHost) is the real politeness limit, so the
+        // session must not queue anything below it. HTTP/2 hosts multiplex these onto one connection.
+        configuration.HTTPMaximumConnectionsPerHost = (NSInteger)(kMaxConnectionsPerHostLimit + kMaxConcurrentLimit);
+        configuration.allowsConstrainedNetworkAccess = YES;
         configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         configuration.URLCache = nil;
         configuration.HTTPCookieStorage = nil;
@@ -947,6 +1064,40 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         [self loadStateLocked];
     }
     return self;
+}
+
+- (void)configureSegmentsWithThreshold:(uint64_t)threshold
+                       minSegmentBytes:(uint64_t)minSegmentBytes
+                        maxConnections:(NSUInteger)maxConnections
+                            maxPerHost:(NSUInteger)maxPerHost {
+    [self sync:^{
+        self->_segmentThreshold = MAX(threshold, (uint64_t)1);
+        self->_minSegmentBytes = MAX(minSegmentBytes, (uint64_t)kSegmentAlignment);
+        self->_maxSegmentConnections = MIN(MAX(maxConnections, (NSUInteger)1), kMaxSegmentConnectionsLimit);
+        self->_maxConnectionsPerHost = MIN(MAX(maxPerHost, (NSUInteger)1), kMaxConnectionsPerHostLimit);
+    }];
+}
+
+- (NSDictionary<NSString *, id> *)connectionStatistics {
+    __block NSDictionary *result;
+    [self sync:^{
+        result = @{@"requests": @(self->_metricsRequests),
+                   @"reused": @(self->_metricsReused),
+                   @"protocol": self->_metricsProtocol ?: @""};
+    }];
+    return result;
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
+    NSURLSessionTaskTransactionMetrics *last = metrics.transactionMetrics.lastObject;
+    if (last == nil) {
+        return;
+    }
+    _metricsRequests++;
+    _metricsReused += last.reusedConnection;
+    if (last.networkProtocolName.length) {
+        _metricsProtocol = [last.networkProtocolName copy];
+    }
 }
 
 // Runs on the manager queue, or inline when already there.
@@ -1032,10 +1183,19 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
             if (strongSelf == nil) {
                 return;
             }
+            BOOL segmented = NO;
             for (GustDownloadItem *item in strongSelf->_items) {
                 if (item.state == GustDownloadStateDownloading) {
                     [strongSelf emitLocked:item kind:GustDownloadEventProgress];
+                    segmented |= item.segments != nil;
                 }
+            }
+            // Piece positions change without any state change, so they are saved on a timer: a
+            // crash then loses at most a couple of seconds of each connection's work.
+            double now = MonotonicNow();
+            if (segmented && now - strongSelf->_lastSegmentSave >= kSegmentSaveInterval) {
+                strongSelf->_lastSegmentSave = now;
+                [strongSelf saveLocked];
             }
         });
         dispatch_resume(_ticker);
@@ -1130,6 +1290,7 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
             }
         }
     }
+    [self fillAllLocked];  // a freed slot or connection may let a segmented download grow
     [self updateTickerLocked];
 }
 
@@ -1137,6 +1298,9 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     NSURL *url = [NSURL URLWithString:item.URLString];
     if (url == nil) {
         [self failLocked:item message:@"The download URL is invalid." discardPartial:NO];
+        return;
+    }
+    if (item.segments.count > 0 && !item.segmentationDisabled && [self launchSegmentedResumeLocked:item]) {
         return;
     }
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
@@ -1175,10 +1339,39 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
 
     NSURLSessionDataTask *task = [_session dataTaskWithRequest:request];
     item.task = task;
-    _tasks[@(task.taskIdentifier)] = item;
+    [self registerTaskLocked:task item:item];
     [task resume];
     [self emitLocked:item kind:GustDownloadEventStateChanged];
     [self saveLocked];
+}
+
+// ---- Task and host bookkeeping ---------------------------------------------
+
+- (void)registerTaskLocked:(NSURLSessionTask *)task item:(GustDownloadItem *)item {
+    NSNumber *key = @(task.taskIdentifier);
+    NSString *host = HostKey(task.originalRequest.URL);
+    _tasks[key] = item;
+    _taskHosts[key] = host;
+    _hostLoad[host] = @(_hostLoad[host].unsignedIntegerValue + 1);
+}
+
+// Idempotent. Frees the connection's slot in the per-host count.
+- (void)forgetTaskLocked:(NSURLSessionTask *)task {
+    NSNumber *key = @(task.taskIdentifier);
+    if (_tasks[key] == nil) {
+        return;
+    }
+    [_tasks removeObjectForKey:key];
+    NSString *host = _taskHosts[key];
+    [_taskHosts removeObjectForKey:key];
+    if (host != nil) {
+        NSUInteger load = _hostLoad[host].unsignedIntegerValue;
+        if (load <= 1) {
+            [_hostLoad removeObjectForKey:host];
+        } else {
+            _hostLoad[host] = @(load - 1);
+        }
+    }
 }
 
 // Forgets the partial file and the name chosen for it.
@@ -1191,22 +1384,52 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     item.receivedBytes = 0;
     item.totalBytes = -1;
     item.validator = nil;
+    item.validatorIsStrongETag = NO;
     item.resumable = NO;
+    item.segments = nil;
+    item.segmentationDisabled = NO;
+    item.effectiveURL = nil;
 }
 
 - (void)closeFileLocked:(GustDownloadItem *)item {
     if (item.fd >= 0) {
+        // A segmented file is saved with its positions, so the bytes must be on disk first.
+        [self flushFileLocked:item];
         close(item.fd);
         item.fd = -1;
     }
 }
 
-// Cancels the network task (if any) and ignores whatever it still delivers.
+// Queues an fsync on the I/O queue (through a duplicate descriptor, so the manager queue never
+// waits for the disk). State writes go through the same queue, which orders them after it.
+- (void)flushFileLocked:(GustDownloadItem *)item {
+    if (item.fd < 0 || item.segments == nil) {
+        return;
+    }
+    int duplicate = dup(item.fd);
+    if (duplicate >= 0) {
+        dispatch_async(_ioQueue, ^{
+            fsync(duplicate);
+            close(duplicate);
+        });
+    }
+}
+
+// Cancels every network task of the item and ignores whatever they still deliver.
 - (void)stopTaskLocked:(GustDownloadItem *)item {
+    item.epoch++;  // pending retry timers become stale
     if (item.task != nil) {
-        [_tasks removeObjectForKey:@(item.task.taskIdentifier)];
+        [self forgetTaskLocked:item.task];
         [item.task cancel];
         item.task = nil;
+    }
+    for (GustSegment *segment in item.segments) {
+        if (segment.task != nil) {
+            [self forgetTaskLocked:segment.task];
+            [segment.task cancel];
+            segment.task = nil;
+        }
+        segment.responseChecked = NO;
     }
 }
 
@@ -1260,7 +1483,8 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
                     newRequest:(NSURLRequest *)request
              completionHandler:(void (^)(NSURLRequest *))completionHandler {
     GustDownloadItem *item = _tasks[@(task.taskIdentifier)];
-    if (item == nil || item.task != task) {
+    GustSegment *segment = [self segmentForTask:task item:item];
+    if (item == nil || (item.task != task && segment == nil)) {
         completionHandler(nil);
         return;
     }
@@ -1269,7 +1493,7 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         target.user != nil || target.password != nil) {
         item.pendingFailure = @"The server redirected to a URL that is not HTTPS.";
         completionHandler(nil);
-    } else if (++item.redirects > kMaxRedirects) {
+    } else if (segment != nil ? ++segment.redirects > kMaxRedirects : ++item.redirects > kMaxRedirects) {
         item.pendingFailure = @"Too many redirects.";
         completionHandler(nil);
     } else {
@@ -1283,6 +1507,11 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     didReceiveResponse:(NSURLResponse *)response
      completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     GustDownloadItem *item = _tasks[@(dataTask.taskIdentifier)];
+    GustSegment *segment = [self segmentForTask:dataTask item:item];
+    if (segment != nil) {
+        [self segmentResponseLocked:item segment:segment response:response completionHandler:completionHandler];
+        return;
+    }
     if (item == nil || item.task != dataTask || item.state != GustDownloadStateDownloading) {
         completionHandler(NSURLSessionResponseCancel);
         return;
@@ -1290,6 +1519,7 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     NSString *problem = [self acceptResponseLocked:item response:response];
     if (problem == nil) {
         completionHandler(NSURLSessionResponseAllow);
+        [self considerSegmentingLocked:item response:(NSHTTPURLResponse *)response];
         [self emitLocked:item kind:GustDownloadEventStateChanged];
         [self saveLocked];
         return;
@@ -1364,10 +1594,13 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     NSString *modified = HeaderValue(response, @"Last-Modified");
     if (etag != nil && ![etag hasPrefix:@"W/"]) {
         item.validator = etag;
+        item.validatorIsStrongETag = YES;
     } else if (modified != nil) {
         item.validator = modified;
+        item.validatorIsStrongETag = NO;
     } else if (status == 200) {
         item.validator = nil;
+        item.validatorIsStrongETag = NO;
     }
     NSString *ranges = HeaderValue(response, @"Accept-Ranges");
     item.resumable = item.validator.length > 0 && (status == 206 || [ranges caseInsensitiveCompare:@"bytes"] == NSOrderedSame);
@@ -1444,6 +1677,11 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
     GustDownloadItem *item = _tasks[@(dataTask.taskIdentifier)];
+    GustSegment *segment = [self segmentForTask:dataTask item:item];
+    if (segment != nil) {
+        [self segmentDataLocked:item segment:segment data:data];
+        return;
+    }
     if (item == nil || item.task != dataTask || item.fd < 0 || item.state != GustDownloadStateDownloading) {
         return;
     }
@@ -1480,10 +1718,15 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     GustDownloadItem *item = _tasks[@(task.taskIdentifier)];
+    GustSegment *segment = [self segmentForTask:task item:item];
+    if (segment != nil) {
+        [self segmentCompletedTaskLocked:item segment:segment task:task error:error];
+        return;
+    }
     if (item == nil || item.task != task) {
         return;  // stale: a paused, cancelled or replaced task
     }
-    [_tasks removeObjectForKey:@(task.taskIdentifier)];
+    [self forgetTaskLocked:task];
     item.task = nil;
     if (item.state != GustDownloadStateDownloading) {
         return;
@@ -1532,6 +1775,506 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         }
     }
     completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+}
+
+// ---- Segmented downloads ---------------------------------------------------
+//
+// A download that qualifies is split into byte ranges, each fetched over its own connection and
+// written straight to its offset in the (sparse, pre-sized) .download file, so nothing but the
+// current network chunk is ever in memory. The first connection is the original request: it
+// becomes the first segment and is shortened to its share. When a connection runs out of work it
+// steals the far half of the largest remaining piece. A piece that fails is retried with backoff.
+// Any sign the server is not serving one consistent file (Range ignored, another ETag, a wrong
+// Content-Range or length) abandons the pieces and restarts the file on a single stream.
+
+typedef NS_ENUM(NSInteger, SegmentVerdict) {
+    SegmentVerdictAccept,
+    SegmentVerdictRetry,     // transient: back off and ask again
+    SegmentVerdictFallback,  // the server is not behaving: go back to one stream
+    SegmentVerdictFail,      // security failure: stop the download
+};
+
+static int64_t AlignDown(int64_t value) {
+    return value - (value % kSegmentAlignment);
+}
+
+// Seconds from a Retry-After header in delta-seconds form (dates are ignored).
+static double ParseRetryAfter(NSString *header) {
+    if (header.length == 0 || header.length > 10) {
+        return 0;
+    }
+    double seconds = header.doubleValue;
+    return seconds > 0 && seconds < 1e6 ? seconds : 0;
+}
+
+- (GustSegment *)segmentForTask:(NSURLSessionTask *)task item:(GustDownloadItem *)item {
+    if (item == nil || task == nil) {
+        return nil;
+    }
+    for (GustSegment *segment in item.segments) {
+        if (segment.task == task) {
+            return segment;
+        }
+    }
+    return nil;
+}
+
+// How many connections `remaining` bytes deserve: one per two minimum pieces, within the limits.
+- (NSUInteger)connectionTargetForRemaining:(int64_t)remaining minimum:(NSUInteger)minimum {
+    uint64_t pieces = remaining > 0 ? (uint64_t)remaining / (2 * _minSegmentBytes) : 0;
+    NSUInteger count = (NSUInteger)MIN(pieces, (uint64_t)_maxSegmentConnections);
+    return MIN(MAX(count, minimum), _maxSegmentConnections);
+}
+
+// Called with the headers of the first (single stream) response, after it was accepted. Turns the
+// stream into the first segment and starts the others when the server and the size allow it.
+- (void)considerSegmentingLocked:(GustDownloadItem *)item response:(NSHTTPURLResponse *)response {
+    if (![response isKindOfClass:NSHTTPURLResponse.class] || _maxSegmentConnections < 2 || item.segmentationDisabled ||
+        item.segments != nil || item.task == nil || item.fd < 0 || item.state != GustDownloadStateDownloading) {
+        return;
+    }
+    int64_t total = item.totalBytes;
+    int64_t offset = item.resumeOffset;
+    int64_t remaining = total - offset;
+    if (total < 0 || (uint64_t)total < _segmentThreshold || remaining < (int64_t)(2 * _minSegmentBytes)) {
+        return;
+    }
+    // Only a strong ETag proves that two requests see the same bytes.
+    if (!item.validatorIsStrongETag || item.validator.length == 0) {
+        return;
+    }
+    BOOL acceptsRanges = response.statusCode == 206 ||
+                         [HeaderValue(response, @"Accept-Ranges") caseInsensitiveCompare:@"bytes"] == NSOrderedSame;
+    NSString *encoding = HeaderValue(response, @"Content-Encoding");
+    if (!acceptsRanges || (encoding != nil && [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame)) {
+        return;
+    }
+    // Reserve the whole file now (sparse on APFS): a full disk fails here, not at 99%.
+    if (ftruncate(item.fd, (off_t)total) != 0) {
+        return;
+    }
+    NSUInteger count = [self connectionTargetForRemaining:remaining minimum:2];
+    NSMutableArray<GustSegment *> *segments = [NSMutableArray array];
+    if (offset > 0) {
+        GustSegment *head = [GustSegment new];  // what an earlier single stream already saved
+        head.start = 0;
+        head.pos = head.end = offset;
+        [segments addObject:head];
+    }
+    int64_t boundary = offset;
+    for (NSUInteger index = 0; index < count; index++) {
+        int64_t next = index + 1 == count ? total : AlignDown(offset + remaining * (int64_t)(index + 1) / (int64_t)count);
+        if (next <= boundary) {
+            next = MIN(boundary + kSegmentAlignment, total);
+        }
+        GustSegment *segment = [GustSegment new];
+        segment.start = segment.pos = boundary;
+        segment.end = next;
+        [segments addObject:segment];
+        boundary = next;
+    }
+    GustSegment *first = segments[offset > 0 ? 1 : 0];
+    first.task = item.task;
+    first.ranged = response.statusCode == 206;
+    first.requestedEnd = total;  // the original request runs to the end of the file
+    first.attemptStart = offset;
+    first.responseChecked = YES;
+    item.task = nil;  // the task stays registered; it now belongs to `first`
+    item.segments = segments;
+    item.connectionTarget = count;
+    item.effectiveURL = response.URL;
+    item.resumable = YES;
+    [self fillConnectionsLocked:item];
+}
+
+- (BOOL)hostAllowsAnotherConnectionLocked:(GustDownloadItem *)item active:(NSUInteger)active {
+    if (active == 0) {
+        return YES;  // a download's first connection is never held back
+    }
+    NSURL *url = item.effectiveURL ?: [NSURL URLWithString:item.URLString];
+    return _hostLoad[HostKey(url)].unsignedIntegerValue < _maxConnectionsPerHost;
+}
+
+// Keeps the item's connections busy: pending pieces first, then pieces stolen from the biggest one.
+- (void)fillConnectionsLocked:(GustDownloadItem *)item {
+    if (_invalidated || item.state != GustDownloadStateDownloading || item.segments == nil || item.fd < 0) {
+        return;
+    }
+    double now = MonotonicNow();
+    for (;;) {
+        NSUInteger active = 0;
+        for (GustSegment *segment in item.segments) {
+            active += segment.task != nil && !segment.done;
+        }
+        if (active >= item.connectionTarget || ![self hostAllowsAnotherConnectionLocked:item active:active]) {
+            return;
+        }
+        GustSegment *next = nil;
+        for (GustSegment *segment in item.segments) {
+            if (segment.task == nil && !segment.done && segment.retryAt <= now) {
+                next = segment;
+                break;
+            }
+        }
+        if (next == nil) {
+            next = [self stealSegmentLocked:item];
+        }
+        if (next == nil) {
+            return;
+        }
+        [self launchSegmentLocked:item segment:next];
+    }
+}
+
+- (void)fillAllLocked {
+    for (GustDownloadItem *item in [_items copy]) {
+        if (item.segments != nil) {
+            [self fillConnectionsLocked:item];
+        }
+    }
+}
+
+// Splits the largest unfinished piece in two and returns the far half as a new piece. The piece it
+// came from keeps its connection and is cut short; it stops (and is cancelled) when it gets there.
+- (GustSegment *)stealSegmentLocked:(GustDownloadItem *)item {
+    if (item.segments.count >= kMaxSegments) {
+        return nil;
+    }
+    GustSegment *victim = nil;
+    for (GustSegment *segment in item.segments) {
+        if (!segment.done && segment.remaining >= (int64_t)(2 * _minSegmentBytes) &&
+            (victim == nil || segment.remaining > victim.remaining)) {
+            victim = segment;
+        }
+    }
+    if (victim == nil) {
+        return nil;
+    }
+    int64_t middle = victim.pos + AlignDown(victim.remaining / 2);
+    if (middle - victim.pos < (int64_t)_minSegmentBytes || victim.end - middle < (int64_t)_minSegmentBytes) {
+        return nil;
+    }
+    GustSegment *thief = [GustSegment new];
+    thief.start = thief.pos = middle;
+    thief.end = victim.end;
+    victim.end = middle;
+    [item.segments insertObject:thief atIndex:[item.segments indexOfObject:victim] + 1];
+    return thief;
+}
+
+- (void)launchSegmentLocked:(GustDownloadItem *)item segment:(GustSegment *)segment {
+    NSURL *url = item.effectiveURL ?: [NSURL URLWithString:item.URLString];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:30];
+    [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+    [request setValue:[NSString stringWithFormat:@"bytes=%lld-%lld", (long long)segment.pos, (long long)segment.end - 1]
+        forHTTPHeaderField:@"Range"];
+    [request setValue:item.validator forHTTPHeaderField:@"If-Range"];
+    segment.ranged = YES;
+    segment.requestedEnd = segment.end;
+    segment.attemptStart = segment.pos;
+    segment.responseChecked = NO;
+    segment.redirects = 0;
+    segment.retryAt = 0;
+    NSURLSessionDataTask *task = [_session dataTaskWithRequest:request];
+    segment.task = task;
+    [self registerTaskLocked:task item:item];
+    [task resume];
+}
+
+- (SegmentVerdict)judgeSegmentResponseLocked:(GustDownloadItem *)item
+                                     segment:(GustSegment *)segment
+                                    response:(NSURLResponse *)raw
+                                     message:(NSString **)message
+                                  retryAfter:(double *)retryAfter {
+    NSHTTPURLResponse *response = [raw isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)raw : nil;
+    if (item.pendingFailure != nil) {
+        *message = item.pendingFailure;
+        return SegmentVerdictFail;
+    }
+    if (response == nil || response.URL == nil || [response.URL.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) {
+        *message = @"The server did not answer with an HTTPS response.";
+        return SegmentVerdictFail;
+    }
+    NSInteger status = response.statusCode;
+    if (status == 206 && segment.ranged) {
+        int64_t first, last, total;
+        if (!ParseContentRange(HeaderValue(response, @"Content-Range"), &first, &last, &total) ||
+            first != segment.attemptStart || last != segment.requestedEnd - 1 || total != item.totalBytes) {
+            *message = @"The server answered a range request with the wrong range.";
+            return SegmentVerdictFallback;
+        }
+        NSString *etag = HeaderValue(response, @"ETag");
+        if (etag == nil || ![etag isEqualToString:item.validator]) {
+            *message = @"The file changed while it was downloading.";
+            return SegmentVerdictFallback;
+        }
+        NSString *encoding = HeaderValue(response, @"Content-Encoding");
+        if (encoding != nil && [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame) {
+            *message = @"The server compressed a range of the file.";
+            return SegmentVerdictFallback;
+        }
+        int64_t length = response.expectedContentLength;
+        if (length >= 0 && length != segment.requestedEnd - segment.attemptStart) {
+            *message = @"The server sent a range of the wrong length.";
+            return SegmentVerdictFallback;
+        }
+        return SegmentVerdictAccept;
+    }
+    if (status == 429 || (status >= 500 && status <= 599)) {
+        *retryAfter = ParseRetryAfter(HeaderValue(response, @"Retry-After"));
+        *message = [NSString stringWithFormat:@"The server answered HTTP %ld.", (long)status];
+        return SegmentVerdictRetry;
+    }
+    *message = status == 200 ? @"The server ignored a range request."
+                             : [NSString stringWithFormat:@"The server answered HTTP %ld to a range request.", (long)status];
+    return SegmentVerdictFallback;
+}
+
+- (void)segmentResponseLocked:(GustDownloadItem *)item
+                      segment:(GustSegment *)segment
+                     response:(NSURLResponse *)response
+            completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    if (item.state != GustDownloadStateDownloading) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    NSString *message = nil;
+    double retryAfter = 0;
+    SegmentVerdict verdict = [self judgeSegmentResponseLocked:item
+                                                      segment:segment
+                                                     response:response
+                                                      message:&message
+                                                   retryAfter:&retryAfter];
+    if (verdict == SegmentVerdictAccept) {
+        segment.responseChecked = YES;
+        completionHandler(NSURLSessionResponseAllow);
+        return;
+    }
+    // Cancelling the response ends the task; forget it now so its completion callback is ignored.
+    completionHandler(NSURLSessionResponseCancel);
+    [self forgetTaskLocked:segment.task];
+    segment.task = nil;
+    segment.responseChecked = NO;
+    switch (verdict) {
+        case SegmentVerdictRetry:
+            // A server that pushes back on parallel requests gets fewer of them.
+            if (item.connectionTarget > 1) {
+                item.connectionTarget--;
+            }
+            [self scheduleRetryLocked:item segment:segment reason:message minimumDelay:retryAfter];
+            [self fillConnectionsLocked:item];
+            break;
+        case SegmentVerdictFallback:
+            [self fallbackToSingleStreamLocked:item];
+            break;
+        case SegmentVerdictFail:
+        case SegmentVerdictAccept:
+            [self failLocked:item message:message discardPartial:YES];
+            break;
+    }
+}
+
+- (void)segmentDataLocked:(GustDownloadItem *)item segment:(GustSegment *)segment data:(NSData *)data {
+    if (item.fd < 0 || item.state != GustDownloadStateDownloading || !segment.responseChecked) {
+        return;
+    }
+    int fd = item.fd;
+    size_t room = (size_t)MAX(segment.remaining, (int64_t)0);
+    __block size_t consumed = 0;
+    __block int savedErrno = 0;
+    [data enumerateByteRangesUsingBlock:^(const void *bytes, NSRange range, BOOL *stop) {
+        size_t take = MIN(range.length, room - consumed);
+        if (take == 0) {
+            *stop = YES;
+            return;
+        }
+        size_t wrote = PWriteFully(fd, bytes, take, segment.pos + (int64_t)consumed, &savedErrno);
+        consumed += wrote;
+        if (wrote < take || consumed >= room) {
+            *stop = YES;
+        }
+    }];
+    segment.pos += (int64_t)consumed;
+    item.receivedBytes += (int64_t)consumed;
+    if (savedErrno != 0) {
+        // Keep what was written: a freed disk lets the user resume every piece where it stopped.
+        [self failLocked:item
+                 message:[NSString stringWithFormat:@"Could not write to disk: %s", strerror(savedErrno)]
+          discardPartial:NO];
+        return;
+    }
+    double now = MonotonicNow();
+    gust_speed_record(&item->_meter, now, (uint64_t)item.receivedBytes);
+    if (now - item.lastEmit >= kProgressInterval) {
+        [self emitLocked:item kind:GustDownloadEventProgress];
+    }
+    if (segment.done) {
+        if (consumed < data.length || segment.requestedEnd > segment.end) {
+            // The stream carries bytes another connection owns now (a stolen share): stop it.
+            [self forgetTaskLocked:segment.task];
+            [segment.task cancel];
+            segment.task = nil;
+        }
+        [self segmentFinishedLocked:item];
+    }
+}
+
+- (void)segmentCompletedTaskLocked:(GustDownloadItem *)item
+                           segment:(GustSegment *)segment
+                              task:(NSURLSessionTask *)task
+                             error:(NSError *)error {
+    [self forgetTaskLocked:task];
+    segment.task = nil;
+    segment.responseChecked = NO;
+    if (item.state != GustDownloadStateDownloading) {
+        return;
+    }
+    if (item.pendingFailure != nil) {
+        [self failLocked:item message:item.pendingFailure discardPartial:YES];
+        return;
+    }
+    if (segment.done) {
+        [self segmentFinishedLocked:item];
+        return;
+    }
+    NSString *reason = error != nil ? error.localizedDescription : @"The server ended a range before sending all of it.";
+    [self scheduleRetryLocked:item segment:segment reason:reason minimumDelay:0];
+    [self fillConnectionsLocked:item];
+}
+
+// Asks for the unfinished part of `segment` again after a growing pause. A piece that moved
+// forward since its last attempt starts counting failures from one again, so a flaky server that
+// keeps delivering is never given up on; one that delivers nothing is, after kMaxSegmentFailures.
+- (void)scheduleRetryLocked:(GustDownloadItem *)item
+                    segment:(GustSegment *)segment
+                     reason:(NSString *)reason
+               minimumDelay:(double)minimumDelay {
+    segment.failures = segment.pos > segment.attemptStart ? 1 : segment.failures + 1;
+    if (segment.failures > kMaxSegmentFailures) {
+        [self failLocked:item message:reason.length ? reason : @"The connection failed." discardPartial:NO];
+        return;
+    }
+    double delay = MIN(kSegmentBackoffBase * pow(2.0, (double)segment.failures - 1), kSegmentBackoffCap);
+    delay *= 0.75 + 0.5 * ((double)arc4random() / (double)UINT32_MAX);
+    delay = MAX(delay, MIN(minimumDelay, kRetryAfterCap));
+    segment.retryAt = MonotonicNow() + delay;
+    NSUInteger epoch = item.epoch;
+    __weak GustDownloadManager *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), _queue, ^{
+        GustDownloadManager *strongSelf = weakSelf;
+        if (strongSelf != nil && item.epoch == epoch && item.state == GustDownloadStateDownloading) {
+            [strongSelf fillConnectionsLocked:item];
+        }
+    });
+}
+
+// Merges neighbouring finished pieces that have no connection, so the list stays short.
+- (void)compactSegmentsLocked:(GustDownloadItem *)item {
+    NSMutableArray<GustSegment *> *segments = item.segments;
+    NSUInteger index = 0;
+    while (index + 1 < segments.count) {
+        GustSegment *a = segments[index], *b = segments[index + 1];
+        if (a.done && b.done && a.task == nil && b.task == nil) {
+            a.end = b.end;
+            a.pos = b.end;
+            [segments removeObjectAtIndex:index + 1];
+        } else {
+            index++;
+        }
+    }
+}
+
+// A piece reached its end: merge, finish the file if that was the last one, else give the freed
+// connection more work.
+- (void)segmentFinishedLocked:(GustDownloadItem *)item {
+    [self compactSegmentsLocked:item];
+    [self checkSegmentedCompletionLocked:item];
+    [self fillConnectionsLocked:item];
+    [self fillAllLocked];
+}
+
+- (void)checkSegmentedCompletionLocked:(GustDownloadItem *)item {
+    if (item.state != GustDownloadStateDownloading || item.segments == nil) {
+        return;
+    }
+    for (GustSegment *segment in item.segments) {
+        if (!segment.done) {
+            return;
+        }
+    }
+    // Every piece says it is whole. Check that they tile the file exactly and that the file has
+    // the announced length before it gets its real name.
+    int64_t cursor = 0;
+    BOOL tiled = YES;
+    for (GustSegment *segment in item.segments) {
+        tiled = tiled && segment.start == cursor && segment.end >= segment.start;
+        cursor = segment.end;
+    }
+    struct stat info;
+    BOOL sized = item.fd >= 0 && fstat(item.fd, &info) == 0 && (int64_t)info.st_size == item.totalBytes;
+    if (!tiled || cursor != item.totalBytes || !sized) {
+        [self failLocked:item message:@"The downloaded pieces do not add up to the whole file." discardPartial:YES];
+        return;
+    }
+    [self stopTaskLocked:item];  // any piece still winding down
+    item.receivedBytes = item.totalBytes;
+    item.segments = nil;
+    [self finishLocked:item];
+}
+
+// The server did not behave like one consistent file: drop every piece and download the file
+// again on one stream, which is how it was fetched before segmenting existed.
+- (void)fallbackToSingleStreamLocked:(GustDownloadItem *)item {
+    [self stopTaskLocked:item];
+    [self discardPartialLocked:item];  // closes and deletes the partial, forgets the pieces
+    item.segmentationDisabled = YES;
+    [self launchLocked:item];
+}
+
+// Continues the pieces saved in the list (after a pause, a failure or a relaunch). Returns NO,
+// after discarding what was saved, when the partial file no longer matches it.
+- (BOOL)launchSegmentedResumeLocked:(GustDownloadItem *)item {
+    struct stat info;
+    NSString *partial = item.partialPath;
+    int fd = -1;
+    if (partial != nil && lstat(partial.fileSystemRepresentation, &info) == 0 && S_ISREG(info.st_mode) &&
+        (int64_t)info.st_size == item.totalBytes) {
+        fd = open(partial.fileSystemRepresentation, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (fd < 0) {
+        [self discardPartialLocked:item];
+        return NO;
+    }
+    int64_t received = 0, remaining = 0;
+    for (GustSegment *segment in item.segments) {
+        received += segment.pos - segment.start;
+        remaining += segment.remaining;
+        segment.task = nil;
+        segment.responseChecked = NO;
+        segment.failures = 0;
+        segment.retryAt = 0;
+    }
+    item.fd = fd;
+    item.receivedBytes = received;
+    item.resumeOffset = 0;
+    item.pendingFailure = nil;
+    item.redirects = 0;
+    item.error = nil;
+    item.effectiveURL = nil;
+    item.state = GustDownloadStateDownloading;
+    item.connectionTarget = [self connectionTargetForRemaining:remaining minimum:1];
+    gust_speed_reset(&item->_meter);
+    gust_speed_record(&item->_meter, MonotonicNow(), (uint64_t)received);
+    [self emitLocked:item kind:GustDownloadEventStateChanged];
+    [self saveLocked];
+    if (remaining == 0) {
+        [self checkSegmentedCompletionLocked:item];
+    } else {
+        [self fillConnectionsLocked:item];
+    }
+    return YES;
 }
 
 // ---- Controls --------------------------------------------------------------
@@ -1711,7 +2454,7 @@ static id JSONValue(id value) {
 }
 
 - (NSDictionary *)persistentRepresentation:(GustDownloadItem *)item {
-    return @{
+    NSMutableDictionary *entry = [@{
         @"id": item.identifier,
         @"url": item.URLString,
         @"directory": item.directory,
@@ -1728,7 +2471,19 @@ static id JSONValue(id value) {
         @"requestedName": JSONValue(item.requestedName),
         @"createdAt": @(item.createdAt.timeIntervalSince1970),
         @"completedAt": item.completedAt ? @(item.completedAt.timeIntervalSince1970) : [NSNull null],
-    };
+        @"segmentationDisabled": @(item.segmentationDisabled),
+        @"strongETag": @(item.validatorIsStrongETag),
+    } mutableCopy];
+    if (item.segments != nil) {
+        // [start, pos, end) of every piece: where each connection stopped, so a relaunch continues
+        // each one instead of trusting the file size (which is the full length from the start).
+        NSMutableArray *pieces = [NSMutableArray arrayWithCapacity:item.segments.count];
+        for (GustSegment *segment in item.segments) {
+            [pieces addObject:@[@(segment.start), @(segment.pos), @(segment.end)]];
+        }
+        entry[@"segments"] = pieces;
+    }
+    return entry;
 }
 
 // Writes the list now: a private temporary file in the same folder, fsync, then rename, so
@@ -1739,6 +2494,9 @@ static id JSONValue(id value) {
     }
     NSMutableArray *list = [NSMutableArray arrayWithCapacity:_items.count];
     for (GustDownloadItem *item in _items) {
+        // Saved piece positions are only true if the bytes before them are on disk. The fsync is
+        // queued ahead of the write below on the same serial queue.
+        [self flushFileLocked:item];
         [list addObject:[self persistentRepresentation:item]];
     }
     NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"version": @(kStateFileVersion), @"downloads": list}
@@ -1747,21 +2505,29 @@ static id JSONValue(id value) {
     if (json == nil) {
         return;
     }
-    NSString *folder = [_stateFile stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:folder
-                              withIntermediateDirectories:YES
-                                               attributes:@{NSFilePosixPermissions: @0700}
-                                                    error:NULL];
-    NSString *temporary = [NSString stringWithFormat:@"%@.%d.tmp", _stateFile, getpid()];
-    int fd = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return;
-    }
-    int savedErrno = 0;
-    BOOL ok = WriteFully(fd, json.bytes, json.length, &savedErrno) && fsync(fd) == 0;
-    close(fd);
-    if (!ok || rename(temporary.fileSystemRepresentation, _stateFile.fileSystemRepresentation) != 0) {
-        unlink(temporary.fileSystemRepresentation);
+    NSString *stateFile = _stateFile;
+    void (^write)(void) = ^{
+        NSString *folder = [stateFile stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager] createDirectoryAtPath:folder
+                                  withIntermediateDirectories:YES
+                                                   attributes:@{NSFilePosixPermissions: @0700}
+                                                        error:NULL];
+        NSString *temporary = [NSString stringWithFormat:@"%@.%d.tmp", stateFile, getpid()];
+        int fd = open(temporary.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return;
+        }
+        int savedErrno = 0;
+        BOOL ok = WriteFully(fd, json.bytes, json.length, &savedErrno) && fsync(fd) == 0;
+        close(fd);
+        if (!ok || rename(temporary.fileSystemRepresentation, stateFile.fileSystemRepresentation) != 0) {
+            unlink(temporary.fileSystemRepresentation);
+        }
+    };
+    if (_invalidated) {
+        dispatch_sync(_ioQueue, write);  // the process may exit next: the list must be on disk
+    } else {
+        dispatch_async(_ioQueue, write);
     }
 }
 
@@ -1807,6 +2573,49 @@ static NSString *StringField(NSDictionary *entry, NSString *key) {
 static NSNumber *NumberField(NSDictionary *entry, NSString *key) {
     id value = entry[key];
     return [value isKindOfClass:NSNumber.class] ? value : nil;
+}
+
+// Checks saved pieces against everything we know. They must tile [0, total) exactly in order,
+// each position must lie inside its piece, and the partial file must exist at the full length.
+// Returns nil for anything else (including a forged list), never a partly valid one.
+- (NSMutableArray<GustSegment *> *)validatedSegments:(NSArray *)raw item:(GustDownloadItem *)item {
+    int64_t total = item.totalBytes;
+    if (raw.count == 0 || raw.count > kMaxSegments || total <= 0 || (uint64_t)total > _maxFileBytes ||
+        item.validator.length == 0 || !item.validatorIsStrongETag || item.filename.length == 0) {
+        return nil;
+    }
+    NSMutableArray<GustSegment *> *segments = [NSMutableArray arrayWithCapacity:raw.count];
+    int64_t cursor = 0;
+    for (id piece in raw) {
+        if (![piece isKindOfClass:NSArray.class] || ((NSArray *)piece).count != 3) {
+            return nil;
+        }
+        NSArray *numbers = piece;
+        for (id number in numbers) {
+            if (![number isKindOfClass:NSNumber.class]) {
+                return nil;
+            }
+        }
+        int64_t start = [numbers[0] longLongValue], pos = [numbers[1] longLongValue], end = [numbers[2] longLongValue];
+        if (start != cursor || end < start || pos < start || pos > end || end > total) {
+            return nil;
+        }
+        GustSegment *segment = [GustSegment new];
+        segment.start = start;
+        segment.pos = pos;
+        segment.end = end;
+        [segments addObject:segment];
+        cursor = end;
+    }
+    if (cursor != total) {
+        return nil;
+    }
+    struct stat info;
+    if (lstat(item.partialPath.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode) ||
+        (int64_t)info.st_size != total) {
+        return nil;
+    }
+    return segments;
 }
 
 // Rebuilds the list from disk. Everything in the file is untrusted input: bad entries are
@@ -1873,7 +2682,28 @@ static NSNumber *NumberField(NSDictionary *entry, NSString *key) {
             // The app quit mid-transfer. The user decides whether to continue.
             item.state = GustDownloadStatePaused;
         }
-        if (item.state == GustDownloadStatePaused || item.state == GustDownloadStateFailed) {
+        item.segmentationDisabled = NumberField(entry, @"segmentationDisabled").boolValue;
+        item.validatorIsStrongETag = NumberField(entry, @"strongETag").boolValue;
+        BOOL hadSegments = [entry[@"segments"] isKindOfClass:NSArray.class];
+        if ((item.state == GustDownloadStatePaused || item.state == GustDownloadStateFailed) && hadSegments) {
+            // Pieces of a segmented download. The partial file is the full length from the start,
+            // so its size says nothing about progress: the saved positions do, once they check out.
+            item.segments = [self validatedSegments:entry[@"segments"] item:item];
+            if (item.segments != nil) {
+                int64_t received = 0;
+                for (GustSegment *segment in item.segments) {
+                    received += segment.pos - segment.start;
+                }
+                item.receivedBytes = received;
+                item.resumable = YES;
+            } else {
+                item.filename = @"";  // damaged or forged: start the download again
+                item.receivedBytes = 0;
+                item.totalBytes = -1;
+                item.validator = nil;
+                item.resumable = NO;
+            }
+        } else if (item.state == GustDownloadStatePaused || item.state == GustDownloadStateFailed) {
             struct stat partial;
             if (item.filename.length && lstat(item.partialPath.fileSystemRepresentation, &partial) == 0 &&
                 S_ISREG(partial.st_mode)) {
@@ -1950,6 +2780,28 @@ void gust_downloads_set_event_callback(GustDownloadManagerRef ref, GustDownloadE
     };
 }
 
+void gust_downloads_set_segment_options(GustDownloadManagerRef ref, uint64_t threshold, uint64_t min_segment_bytes,
+                                        uint32_t max_connections, uint32_t max_per_host) {
+    [ManagerFor(ref) configureSegmentsWithThreshold:threshold
+                                    minSegmentBytes:min_segment_bytes
+                                     maxConnections:max_connections
+                                         maxPerHost:max_per_host];
+}
+
+void gust_downloads_connection_stats(GustDownloadManagerRef ref, uint64_t *requests, uint64_t *reused,
+                                     char *protocol, size_t protocol_capacity) {
+    @autoreleasepool {
+        NSDictionary *stats = [ManagerFor(ref) connectionStatistics];
+        if (requests) {
+            *requests = [stats[@"requests"] unsignedLongLongValue];
+        }
+        if (reused) {
+            *reused = [stats[@"reused"] unsignedLongLongValue];
+        }
+        CopyOut(stats[@"protocol"] ?: @"", protocol, protocol_capacity);
+    }
+}
+
 void gust_downloads_set_fixture_root(GustDownloadManagerRef ref, const uint8_t *der, size_t length) {
     ManagerFor(ref).fixtureRootCertificate = der && length ? [NSData dataWithBytes:der length:length] : nil;
 }
@@ -1986,6 +2838,8 @@ static void FillInfo(GustDownloadItem *item, GustDownloadInfo *out) {
     CopyOut(item.destinationPath ?: @"", out->path, sizeof(out->path));
     CopyOut(item.error ?: @"", out->error, sizeof(out->error));
     CopyOut(item.mimeType ?: @"", out->mime_type, sizeof(out->mime_type));
+    out->connections = (int32_t)item.connections;
+    out->segment_count = (int32_t)item.segmentCount;
 }
 
 int gust_downloads_info(GustDownloadManagerRef ref, const char *identifier, GustDownloadInfo *out) {
