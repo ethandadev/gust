@@ -508,7 +508,7 @@ fn delivers_progress_and_state_events_as_json() {
     unsafe { manager.set_event_callback(Some(collect_event), context) };
 
     let id = manager
-        .start(&fixture.url("/file/600000?chunk=50000&delay=30&cd=attachment%3B%20filename%3Devents.bin"), None)
+        .start(&fixture.url("/file/1200000?chunk=50000&delay=30&cd=attachment%3B%20filename%3Devents.bin"), None)
         .expect("start");
     wait_for_state(&manager, &id, State::Completed);
     wait_until("final event", || {
