@@ -106,6 +106,12 @@ Threat analysis of the change from "any CSP means no scripts" to "enforce the CS
   resources per page. The earlier hard cap of 8 scripts is gone; the renderer's budget replaces
   it. Modules stay same-origin, depth 12, 32 requests, 256 KiB each, until the module loader
   gets credentials rules of its own.
+- Scripts that script inserts at run time (`createElement('script')` appended to the document;
+  never HTML-parsed or `innerHTML` ones) run under the same policy: an inline one needs a nonce
+  or hash, an external one is checked as a non-parser-inserted request (so `'strict-dynamic'`
+  trusts it), the browser fetches it with the rules above and the renderer re-checks integrity,
+  size budget and, after a redirect, the final URL (an unparsable final URL is refused). At most
+  256 per document and 64 per reply; modules are not supported this way.
 - Scripts the policy refuses are reported as `Refused to ...` errors. `gust report <url>` prints
   how many scripts a page's policy refused (`scripts_blocked_by_policy`) separately from errors
   thrown by scripts that ran. `gust screenshot` and `gust measure` take a saved HTML file, which

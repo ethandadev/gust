@@ -93,28 +93,42 @@ runs the loader, renderer or interpreter in-process with no window and no XPC co
 ### Data flow for one navigation
 
 1. The user enters an address. `app.m` (main thread) hands it to a background queue, which
-   calls `gust_rust_load` in `apple.rs`.
-2. `apple.rs` calls `gust_net::net::browse`. The loader fetches over HTTPS with `NSURLSession`
-   (`net.m`), applies the redirect, size, MIME, cache and cookie rules and the page's CSP
-   flags, and calls back `gust_set_page` with the body and `restricts_*` flags.
-3. `app.m` sends the HTML to the tab's renderer over XPC (`prepareHTML:`). The renderer parses it
-   with `gust-render` and answers with the external scripts, stylesheets and module imports it
-   needs. It cannot fetch them.
-4. The browser process fetches those resources (same-origin HTTPS only) on an `NSOperationQueue`
-   with at most 8 concurrent operations, and module graphs through `modules.m`. It sends the
-   results back with `renderHTML:...resources:...`.
+   calls `gust_rust_load_from` (the URL and the page that initiated the navigation, if any) in
+   `apple.rs`.
+2. `apple.rs` calls `gust_net::net::browse_from`. The loader fetches over HTTPS with
+   `NSURLSession` (`net.m`), one hop at a time: for each hop `net.m` calls back into the Rust
+   cookie jar (`cookies.rs`) for the `Cookie` header and to store `Set-Cookie`, sends the
+   explicit `User-Agent` (`useragent.rs`), and applies the redirect, size, MIME, cache rules.
+   It calls back `gust_set_page` with the body, the `restricts_*` flags and the enforced
+   `Content-Security-Policy` header value.
+3. `app.m` sends the HTML to the tab's renderer over XPC (`prepareHTML:`) together with the
+   document URL, the CSP string and a snapshot of the cookies `document.cookie` may read. The
+   renderer parses it with `gust-render`, evaluates the CSP and Subresource Integrity for every
+   script (`csp.rs`, `loader.rs`, `sri.rs`) and answers with the external scripts, stylesheets and
+   module imports that are allowed and needed. It cannot fetch them.
+4. The browser process fetches those resources on an `NSOperationQueue` with at most 8
+   concurrent operations (any HTTPS origin, no credentials unless `crossorigin=use-credentials`,
+   never from a private-network address for a public page; `crossorigin` scripts get a CORS
+   check through `gust_net::fetch`), and module graphs through `modules.m` (same-origin). It sends
+   the results back with `renderHTML:...resources:...`.
 5. The renderer runs the scripts, computes style and layout, paints into a pixel buffer with Core
    Text and Core Graphics, and replies with the pixels plus link and hit regions, form fields,
    video placements and socket commands.
 6. The browser process presents the pixels (a `CGImage` on a Core Animation layer by default,
    Metal when `GUST_RENDERER=metal`) and keeps the hit regions. Clicks, typing, scrolling,
    WebSocket events and video events travel back as further XPC calls
-   (`clickDocument:`, `endFormInput:`, `socketEvent:`, `videoEvent:`, `completeModuleImport:`).
+   (`clickDocument:`, `endFormInput:`, `socketEvent:`, `videoEvent:`, `completeModuleImport:`,
+   `completeInsertedScript:`).
+   Replies can end with rows the browser acts on: `@[@"module", ...]` (a dynamic `import()` to
+   load), `@[@"socket", ...]`, `@[@"script", @[@[token, url, cors]]]` (a `<script>` the page
+   inserted at run time: fetch it and answer with `completeInsertedScript:`) and
+   `@[@"cookie", @[assignment, ...]]` (`document.cookie` writes, applied to the browser's jar).
 7. If the renderer exits or the connection breaks, the browser process recovers the tab with a
    new renderer connection (`recoverRenderer:`); `verify-renderer` exercises this.
 
 Things that need a network or a media stack always run in the browser process: page WebSockets
-(`page-socket.m`), module graphs, inline video (`media.m`) and form posts. The renderer only
+(`page-socket.m`), module graphs, inserted scripts, cookies, `fetch`/CORS (`gust_net::fetch`, which
+is not yet reachable from script), inline video (`media.m`) and form posts. The renderer only
 ever holds a copy of the document and asks for these through the reply of an XPC call.
 
 ## Language and process boundaries
