@@ -2,6 +2,7 @@
 
 mod lexer;
 mod parser;
+mod regex;
 mod runtime;
 
 use std::cell::RefCell;

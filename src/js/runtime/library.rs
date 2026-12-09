@@ -312,6 +312,17 @@ impl Evaluator<'_> {
             }
             Native::StringToLocaleUpperCase => Ok(Value::String(self.this_text(&this)?.to_uppercase())),
             Native::StringToLocaleLowerCase => Ok(Value::String(self.this_text(&this)?.to_lowercase())),
+            Native::RegExpExec
+            | Native::RegExpTest
+            | Native::RegExpToString
+            | Native::RegExpMatch
+            | Native::RegExpMatchAll
+            | Native::RegExpReplace
+            | Native::RegExpSearch
+            | Native::RegExpSplit
+            | Native::StringMatch
+            | Native::StringMatchAll
+            | Native::StringSearch => self.call_regexp_native(native, this, args),
             Native::StringReplace | Native::StringReplaceAll => self.string_replace(
                 this,
                 arg(0),
@@ -689,16 +700,29 @@ impl Evaluator<'_> {
         replacement: Value,
         all: bool,
     ) -> Result<Value, Error> {
-        let text = self.this_text(&this)?;
-        if let Value::Object(id) = &pattern {
-            let (source, flags) = match &self.realm.objects[self.realm.check_object(*id)?].kind {
-                ObjectKind::Regex { source, flags } => (source.clone(), flags.clone()),
-                _ => (String::new(), String::new()),
-            };
-            if !source.is_empty() || flags.contains('g') || self.is_regex(&pattern)? {
-                return self.regex_replace(&text, &pattern, &source, &flags, replacement, all);
+        if matches!(this, Value::Undefined | Value::Null) {
+            return Err(Error::type_error("String.prototype method called on null or undefined"));
+        }
+        if !matches!(pattern, Value::Undefined | Value::Null) {
+            if all && self.is_regexp(&pattern)? {
+                let flags = self.get_property(&pattern, "flags")?;
+                if matches!(flags, Value::Undefined | Value::Null) {
+                    return Err(Error::type_error("flags is null or undefined"));
+                }
+                if !self.to_text(&flags)?.contains('g') {
+                    return Err(Error::type_error("replaceAll must be called with a global RegExp"));
+                }
+            }
+            let key = Value::Symbol(6, Some("Symbol.replace".into()));
+            let replacer = self.get_key(&pattern, &key)?;
+            if !matches!(replacer, Value::Undefined | Value::Null) {
+                if !self.is_callable(&replacer) {
+                    return Err(Error::type_error("Symbol.replace is not a function"));
+                }
+                return self.invoke(replacer, pattern, &[this, replacement]);
             }
         }
+        let text = self.this_text(&this)?;
         let needle = self.to_text(&pattern)?;
         let callable = self.is_callable(&replacement);
         let template = if callable { String::new() } else { self.to_text(&replacement)? };
@@ -753,73 +777,6 @@ impl Evaluator<'_> {
         }
         if !found_any {
             return Ok(Value::String(text));
-        }
-        if last <= text.len() {
-            output.push_str(&text[last..]);
-        }
-        Ok(Value::String(output))
-    }
-
-    fn regex_replace(
-        &mut self,
-        text: &str,
-        regex: &Value,
-        source: &str,
-        flags: &str,
-        replacement: Value,
-        all: bool,
-    ) -> Result<Value, Error> {
-        let global = flags.contains('g');
-        if all && !global {
-            return Err(Error::type_error("replaceAll must be called with a global RegExp"));
-        }
-        let callable = self.is_callable(&replacement);
-        let template = if callable { String::new() } else { self.to_text(&replacement)? };
-        let mut output = String::new();
-        let mut last = 0;
-        let mut start = 0;
-        loop {
-            self.step()?;
-            if start > text.len() {
-                break;
-            }
-            let Some((begin, end)) = regex_match(source, flags, text, start)? else {
-                break;
-            };
-            output.push_str(&text[last..begin]);
-            let matched = &text[begin..end];
-            if callable {
-                let result = self.invoke(
-                    replacement.clone(),
-                    Value::Undefined,
-                    &[
-                        Value::String(matched.to_owned()),
-                        Value::Number(text[..begin].encode_utf16().count() as f64),
-                        Value::String(text.to_owned()),
-                    ],
-                )?;
-                output.push_str(&self.to_text(&result)?);
-            } else {
-                output.push_str(&expand_template(&template, matched, text, begin, &[]));
-            }
-            if output.len() > MAX_STRING_BYTES {
-                return Err(Error::limit("string size"));
-            }
-            last = end;
-            start = if end == begin {
-                match text[end..].chars().next() {
-                    Some(ch) => end + ch.len_utf8(),
-                    None => text.len() + 1,
-                }
-            } else {
-                end
-            };
-            if !global {
-                break;
-            }
-        }
-        if global {
-            self.set_property(regex, "lastIndex", Value::Number(0.0))?;
         }
         if last <= text.len() {
             output.push_str(&text[last..]);

@@ -56,56 +56,11 @@ mod json;
 mod library;
 mod native;
 mod objects;
+mod regexp;
 mod stdlib;
 mod trusted_types;
 pub use trusted_types::TrustedType;
 use trusted_types::{TrustedTypePolicy, TrustedTypes};
-
-unsafe extern "C" {
-    fn gust_regex_match(
-        pattern: *const u8,
-        pattern_len: usize,
-        input: *const u8,
-        input_len: usize,
-        flags: u32,
-        start_utf16: usize,
-        match_start: *mut usize,
-        match_end: *mut usize,
-    ) -> i32;
-}
-
-fn regex_match(
-    source: &str,
-    flags: &str,
-    input: &str,
-    start: usize,
-) -> Result<Option<(usize, usize)>, Error> {
-    let options = u32::from(flags.contains('i'))
-        | (u32::from(flags.contains('m')) << 1)
-        | (u32::from(flags.contains('s')) << 2)
-        | (u32::from(flags.contains('y')) << 3);
-    let mut begin = 0;
-    let mut end = 0;
-    let result = unsafe {
-        gust_regex_match(
-            source.as_ptr(),
-            source.len(),
-            input.as_ptr(),
-            input.len(),
-            options,
-            start,
-            &mut begin,
-            &mut end,
-        )
-    };
-    match result {
-        1 => Ok(Some((begin, end))),
-        0 => Ok(None),
-        _ => Err(Error::syntax_detail(
-            "unsupported or invalid regular expression",
-        )),
-    }
-}
 
 pub struct Realm {
     id: u64,
@@ -2331,17 +2286,14 @@ impl<'a> Evaluator<'a> {
     }
 
     fn new_regex(&mut self, source: String, flags: String) -> Result<Value, Error> {
-        if flags
-            .chars()
-            .any(|c| !"gimsy".contains(c) || flags.chars().filter(|x| *x == c).count() != 1)
-        {
-            return Err(Error::syntax_detail(
-                "unsupported or invalid regular expression flags",
-            ));
-        }
-        regex_match(&source, &flags, "", 0)?;
+        regexp::compile(&source, &flags)?;
         let object = self.realm.new_object(ObjectKind::Regex { source, flags })?;
         self.set_property(&object, "lastIndex", Value::Number(0.0))?;
+        if let Value::Object(id) = &object {
+            let target = &mut self.realm.objects[id.index];
+            target.non_enumerable.insert("lastIndex".into());
+            target.non_configurable.insert("lastIndex".into());
+        }
         Ok(object)
     }
 
@@ -2751,15 +2703,14 @@ impl<'a> Evaluator<'a> {
                         (ObjectKind::Primitive(Value::String(text)), "length") => {
                             Value::Number(text.encode_utf16().count() as f64)
                         }
-                        (ObjectKind::Regex { .. }, "test") => {
-                            self.realm.builtin(Builtin::RegExpTest)
-                        }
                         (ObjectKind::Regex { source, .. }, "source") => {
-                            Value::String(if source.is_empty() {
-                                "(?:)".into()
-                            } else {
-                                source.clone()
-                            })
+                            Value::String(self.regexp_source(source))
+                        }
+                        (ObjectKind::Regex { flags, .. }, flag_key)
+                            if regexp_flag_name(flag_key).is_some_and(|_| true) =>
+                        {
+                            let flag = regexp_flag_name(flag_key).unwrap_or('g');
+                            Value::Bool(flags.contains(flag))
                         }
                         (ObjectKind::Regex { flags, .. }, "flags") => Value::String(
                             "dgimsuvy"
@@ -4216,54 +4167,38 @@ impl<'a> Evaluator<'a> {
                 }
             }
             Builtin::RegExp => {
-                let pattern = args.first().unwrap_or(&Value::Undefined);
-                let (source, old_flags) = if let Value::Object(id) = pattern {
+                let pattern = args.first().cloned().unwrap_or(Value::Undefined);
+                let flags_argument = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let (source, old_flags) = if let Value::Object(id) = &pattern {
                     let index = self.realm.check_object(*id)?;
                     if let ObjectKind::Regex { source, flags } = &self.realm.objects[index].kind {
                         (source.clone(), flags.clone())
+                    } else if self.is_regexp(&pattern)? {
+                        let source = self.get_property(&pattern, "source")?;
+                        let source = self.to_text(&source)?;
+                        let flags = if flags_argument == Value::Undefined {
+                            let flags = self.get_property(&pattern, "flags")?;
+                            self.to_text(&flags)?
+                        } else {
+                            String::new()
+                        };
+                        (source, flags)
                     } else {
-                        (pattern.to_js_string(), String::new())
+                        (self.to_text(&pattern)?, String::new())
                     }
                 } else if matches!(pattern, Value::Undefined) {
                     (String::new(), String::new())
                 } else {
-                    (pattern.to_js_string(), String::new())
+                    (self.to_text(&pattern)?, String::new())
                 };
-                let flags = args
-                    .get(1)
-                    .filter(|v| **v != Value::Undefined)
-                    .map_or(old_flags, Value::to_js_string);
+                let flags = if flags_argument == Value::Undefined {
+                    old_flags
+                } else {
+                    self.to_text(&flags_argument)?
+                };
                 self.new_regex(source, flags)
             }
-            Builtin::RegExpTest => {
-                let Value::Object(id) = receiver else {
-                    return Err(Error::type_error("RegExp test receiver"));
-                };
-                let index = self.realm.check_object(id)?;
-                let ObjectKind::Regex { source, flags } = &self.realm.objects[index].kind else {
-                    return Err(Error::type_error("RegExp test receiver"));
-                };
-                let source = source.clone();
-                let flags = flags.clone();
-                let input = args.first().unwrap_or(&Value::Undefined).to_js_string();
-                let stateful = flags.contains('g') || flags.contains('y');
-                let start = if stateful {
-                    self.get_property(&Value::Object(id), "lastIndex")?
-                        .number()
-                        .max(0.0) as usize
-                } else {
-                    0
-                };
-                let found = regex_match(&source, &flags, &input, start)?;
-                if stateful {
-                    self.set_property(
-                        &Value::Object(id),
-                        "lastIndex",
-                        Value::Number(found.map_or(0, |(_, end)| end) as f64),
-                    )?;
-                }
-                Ok(Value::Bool(found.is_some()))
-            }
+            Builtin::RegExpTest => self.call_regexp_native(Native::RegExpTest, receiver, args),
             Builtin::SetForEach => {
                 let Value::Object(id) = receiver else {
                     return Err(Error::type_error("Set method requires a Set receiver"));
@@ -5286,6 +5221,16 @@ impl<'a> Evaluator<'a> {
             return Ok(result);
         }
         let separator = args.first().filter(|value| **value != Value::Undefined);
+        if let Some(object @ Value::Object(_)) = separator {
+            let splitter = self.get_key(object, &Value::Symbol(9, Some("Symbol.split".into())))?;
+            if !matches!(splitter, Value::Undefined | Value::Null) {
+                if !self.is_callable(&splitter) {
+                    return Err(Error::type_error("Symbol.split is not a function"));
+                }
+                let limit = args.get(1).cloned().unwrap_or(Value::Undefined);
+                return self.invoke(splitter, object.clone(), &[Value::String(text), limit]);
+            }
+        }
         let Some(separator) = separator else {
             self.set_property(&result, "0", Value::String(text))?;
             return Ok(result);
@@ -5309,6 +5254,20 @@ impl<'a> Evaluator<'a> {
         }
         Ok(result)
     }
+}
+
+fn regexp_flag_name(key: &str) -> Option<char> {
+    Some(match key {
+        "global" => 'g',
+        "ignoreCase" => 'i',
+        "multiline" => 'm',
+        "dotAll" => 's',
+        "unicode" => 'u',
+        "unicodeSets" => 'v',
+        "sticky" => 'y',
+        "hasIndices" => 'd',
+        _ => return None,
+    })
 }
 
 fn to_uint32(number: f64) -> u32 {

@@ -185,6 +185,18 @@ natives! {
     ReflectPreventExtensions("Reflect.preventExtensions", 1),
     ReflectSet("Reflect.set", 3),
     ReflectSetPrototypeOf("Reflect.setPrototypeOf", 2),
+    // RegExp
+    RegExpExec("RegExp.prototype.exec", 1),
+    RegExpTest("RegExp.prototype.test", 1),
+    RegExpToString("RegExp.prototype.toString", 0),
+    RegExpMatch("RegExp.prototype.@@match", 1),
+    RegExpMatchAll("RegExp.prototype.@@matchAll", 1),
+    RegExpReplace("RegExp.prototype.@@replace", 2),
+    RegExpSearch("RegExp.prototype.@@search", 1),
+    RegExpSplit("RegExp.prototype.@@split", 2),
+    StringMatch("String.prototype.match", 1),
+    StringMatchAll("String.prototype.matchAll", 1),
+    StringSearch("String.prototype.search", 1),
     // Date
     DateUTC("Date.UTC", 7),
     DateParse("Date.parse", 1),
@@ -458,6 +470,11 @@ impl Realm {
                 "@@iterator" => Some((3, "Symbol.iterator")),
                 "@@asyncIterator" => Some((0, "Symbol.asyncIterator")),
                 "@@toPrimitive" => Some((10, "Symbol.toPrimitive")),
+                "@@match" => Some((4, "Symbol.match")),
+                "@@matchAll" => Some((5, "Symbol.matchAll")),
+                "@@replace" => Some((6, "Symbol.replace")),
+                "@@search" => Some((7, "Symbol.search")),
+                "@@split" => Some((9, "Symbol.split")),
                 _ => None,
             };
             // Resolve "A.prototype" style owners through the registered roots.
@@ -621,7 +638,6 @@ impl Realm {
             ("WeakSet.prototype", "add", Builtin::WeakAdd),
             ("WeakSet.prototype", "has", Builtin::WeakHas),
             ("WeakSet.prototype", "delete", Builtin::WeakDelete),
-            ("RegExp.prototype", "test", Builtin::RegExpTest),
             ("Function.prototype", "call", Builtin::FunctionCall),
             ("Function.prototype", "bind", Builtin::FunctionBind),
             ("Object", "keys", Builtin::ObjectKeys),

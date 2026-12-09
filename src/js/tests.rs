@@ -843,7 +843,7 @@ fn regexp_constructor_tests_and_state() {
         ),
         Value::Bool(true)
     );
-    for source in ["RegExp('(')", "RegExp('(a+)+')", "RegExp('x', 'gg')"] {
+    for source in ["RegExp('(')", "RegExp('x', 'gg')"] {
         assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
     }
 }
@@ -856,23 +856,17 @@ fn map_identity_order_and_live_iteration() {
 }
 
 #[test]
-fn regexp_allows_only_deterministic_multiple_repetitions() {
+fn regexp_backtracks_and_stops_catastrophic_patterns_at_the_step_budget() {
     assert_eq!(
         evaluate(
-            r#"let r = RegExp('^[\\r\\n]*a[0-9]*b[ ]*:', 'i'); r.test('\nA123b :') && !r.test('\na123b x')"#
+            r#"let r = RegExp('^[\\r\\n]*a[0-9]*b[ ]*:', 'i'); r.test('\nA123b :') && !r.test('\na123b x') && RegExp('^[a]*a[b]*b$').test('aaabb') && RegExp('^(a+)+$').test('aaaa') && RegExp('^a*a*$').test('aaa')"#
         ),
         Value::Bool(true)
     );
-    for source in [
-        r#"RegExp('^[a]*a[b]*b$')"#,
-        r#"RegExp('^[a]*A[b]*c$', 'i')"#,
-        r#"RegExp('^[a]*b[a]*b$', 'm')"#,
-        r#"RegExp('^(a+)+$')"#,
-        r#"RegExp('^a*a*$')"#,
-        r#"RegExp('^[^a]*b[c]*d$')"#,
-    ] {
-        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
-    }
+    let hostile = r#"RegExp('^(a+)+$').test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!')"#;
+    assert!(Realm::new().eval(hostile, &mut ()).is_err());
+    let nested = format!("RegExp('{}')", "(".repeat(5000));
+    assert!(Realm::new().eval(&nested, &mut ()).is_err());
 }
 
 #[test]
@@ -1611,6 +1605,42 @@ out.join('|')
         ),
         Value::String(
             r#"2020-02-29T13:45:30.123Z|1582983930123|2020|1|29|6|13|45|30|123|Sat, 29 Feb 2020 13:45:30 GMT|{"d":"2020-02-29T13:45:30.123Z"}|number|946684800000|946677600500|946684800000|946807200000|NaN|NaN|Invalid Date|2002-03-13T02:02:02.001Z|+275760-09-13T00:00:00.000Z|NaN|0|1999|1969-12-31T23:59:59.999Z|-000001-01-01T00:00:00.000Z|49530123|true|[object Date]|true|7|true|true|true|string|true|2021|11|25|10|20|30|40|2020-02-29T13:45:30.123Z||1970|TypeError|RangeError"#.into()
+        )
+    );
+}
+
+#[test]
+fn regexp_captures_named_groups_lookaround_and_string_methods() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var m = /(\d+)-(?<word>[a-z]+)/.exec('xx 12-ab yy');
+out.push(m[0], m[1], m[2], m.index, m.groups.word, m.input, m.length);
+out.push(/a(b)?c/.exec('ac')[1], 'aaa'.replace(/a/g, 'b'), 'abc'.replace(/(b)/, '[$1$&$`$\']'));
+out.push('2020-01-02'.replace(/(\d+)-(\d+)-(\d+)/, '$3/$2/$1'), 'x'.replace(/(?<n>x)/, '<$<n>>'));
+out.push('a1b22c333'.match(/\d+/g).join(), 'abc'.match(/z/), 'abc'.search(/c/), 'abc'.search(/z/));
+out.push('a, b ,c'.split(/\s*,\s*/).join('|'), 'abc'.split(/(b)/).join('|'), 'abc'.split(/(?:)/).join('|'), ''.split(/x/).length, ''.split(/(?:)/).length);
+out.push([...'a1b2'.matchAll(/\d/g)].map(function (x) { return x[0] + x.index; }).join());
+var g = /a/g; out.push(g.test('aa'), g.lastIndex, g.test('aa'), g.lastIndex, g.test('aa'), g.lastIndex);
+out.push(/^b/m.test('a\nb'), /a.c/s.test('a\nc'), /a.c/.test('a\nc'), /A/i.test('a'), /\bfoo\b/.test('a foo b'));
+out.push(/(a+)+b/.test('aaaaaaaaaaaaaaac') , /(?<=\$)\d+/.exec('cost $42')[0], /(?<!\$)\b\d+/.exec('$42 17')[0]);
+out.push(/(\w)\1/.exec('abccd')[0], /\u{1F600}/u.test('\u{1F600}'), /^.$/u.test('\u{1F600}'), /^.$/.test('\u{1F600}'));
+out.push(String(/a\/b/g), new RegExp('a/b').source, new RegExp('').source, /x/gimsuy.flags, /x/dg.hasIndices, /x/g.global, /x/.sticky);
+out.push(/a(?=b)/.exec('ab')[0], /a(?!b)/.exec('abac').index, /[^]/.test('\n'), /[\d-x]/.test('-'), /\cJ/.test('\n'));
+var s = /x/y; s.lastIndex = 1; out.push(s.test('ax'), s.lastIndex, s.test('ax'), s.lastIndex);
+out.push('aBc'.replace(/b/i, function (m, o, str) { return '[' + m + o + str + ']'; }), 'abcabc'.replaceAll(/b/g, 'X'));
+try { 'a'.replaceAll(/a/, 'b'); } catch (e) { out.push(e.name); }
+try { new RegExp('('); } catch (e) { out.push(e.name); }
+try { new RegExp('a', 'gg'); } catch (e) { out.push(e.name); }
+out.push(Object.prototype.toString.call(/x/), /x/ instanceof RegExp, typeof /x/.exec, RegExp.prototype.toString.call(/a/g));
+out.push('x'.match({ [Symbol.match]: function (s) { return 'custom' + s; } }));
+var d = /(?<y>\d{4})/d.exec('in 2024'); out.push(d.indices[0].join(), d.indices.groups.y.join());
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"12-ab|12|ab|3|ab|xx 12-ab yy|3||bbb|a[bbac]c|02/01/2020|<x>|1,22,333||2|-1|a|b|c|a|b|c|a|b|c|1|0|11,23|true|1|true|2|false|0|true|true|false|true|true|false|42|17|cc|true|true|false|/a\/b/g|a\/b|(?:)|gimsuy|true|true|false|a|2|true|true|true|true|2|false|0|a[B1aBc]c|aXcaXc|TypeError|SyntaxError|SyntaxError|[object RegExp]|true|function|/a/g|customx|3,7|3,7"#.into()
         )
     );
 }
