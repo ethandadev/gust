@@ -1148,3 +1148,23 @@ fn navigation_responses_are_claimed_only_when_they_should_be_saved() {
     names.sort();
     assert_eq!(names, ["claimed (1).bin", "claimed.bin"]);
 }
+
+#[test]
+fn the_shared_manager_claims_nothing_until_the_browser_window_opts_in() {
+    // `gust fetch` must keep printing bodies. A null manager means the shared one, which
+    // stays untouched (no ~/Downloads writes) while claims are disabled.
+    let url = c_string("https://localhost/archive.zip");
+    let content_type = c_string("application/zip");
+    let disposition = c_string("attachment");
+    // SAFETY: all arguments are valid NUL terminated strings for the call.
+    let claimed = unsafe {
+        gust_downloads_claim_response(
+            std::ptr::null_mut(),
+            url.as_ptr(),
+            200,
+            content_type.as_ptr(),
+            disposition.as_ptr(),
+        )
+    };
+    assert_eq!(claimed, 0);
+}

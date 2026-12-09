@@ -2005,7 +2005,20 @@ void gust_downloads_free_string(char *text) {
 
 NSString *const GustDownloadHandedOffMessage = @"This file is being downloaded.";
 
+static volatile BOOL gNavigationClaimsEnabled = NO;
+
+void GustDownloadsEnableNavigationClaims(void) {
+    gNavigationClaimsEnabled = YES;
+}
+
+void gust_downloads_enable_navigation_claims(void) {
+    GustDownloadsEnableNavigationClaims();
+}
+
 BOOL GustDownloadsClaimResponse(NSHTTPURLResponse *response, GustDownloadManager *manager) {
+    if (manager == nil && !gNavigationClaimsEnabled) {
+        return NO;
+    }
     if (![response isKindOfClass:NSHTTPURLResponse.class] || response.URL == nil ||
         response.statusCode < 200 || response.statusCode >= 300 || response.statusCode == 204) {
         return NO;  // errors and empty responses show as normal pages

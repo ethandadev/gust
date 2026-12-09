@@ -139,8 +139,12 @@ FOUNDATION_EXPORT NSString *const GustDownloadHandedOffMessage;
 // attachment or a type the engine cannot display, this starts a download of `response.URL`
 // (on `manager`, or the shared one when nil) and returns YES; the caller then cancels its own
 // task and reports GustDownloadHandedOffMessage instead of a page.
+// With the shared manager (nil), nothing is claimed until the browser window calls
+// GustDownloadsEnableNavigationClaims(), so `gust fetch` and other headless commands keep
+// printing the response body instead of writing into ~/Downloads.
 FOUNDATION_EXPORT BOOL GustDownloadsClaimResponse(NSHTTPURLResponse *response,
                                                   GustDownloadManager *manager);
+FOUNDATION_EXPORT void GustDownloadsEnableNavigationClaims(void);
 #endif
 
 #ifdef __cplusplus
@@ -216,6 +220,8 @@ typedef struct GustDownloadInfo {
     char mime_type[128];
 } GustDownloadInfo;
 
+// Lets net.m start downloads on the shared manager. Call once from the browser window setup.
+void gust_downloads_enable_navigation_claims(void);
 // Test and C entry for GustDownloadsClaimResponse, building the response from its parts.
 int gust_downloads_claim_response(GustDownloadManagerRef manager, const char *url, int status,
                                   const char *content_type, const char *content_disposition);
