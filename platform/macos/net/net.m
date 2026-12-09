@@ -3,6 +3,7 @@
 #import <Security/SecProtocolTypes.h>
 #import <dispatch/dispatch.h>
 #import "downloads.h"
+#import "test-hooks.h"
 #include <stdint.h>
 #include <time.h>
 
@@ -976,13 +977,23 @@ static NSURLSession *PooledFetchSession(void) {
 // TEST ONLY. The packaged app trusts one extra DER root, for loopback hosts only, when it is
 // launched with GUST_TEST_FIXTURE_ROOT (see app.m). That lets a script drive the real window against
 // a local HTTPS fixture. It is read before the first load and never changes the system trust store.
+// Release builds (GUST_TEST_HOOKS 0) never set it: the setter below does nothing and the loaders
+// ignore any anchor a caller passes, so the extra trust cannot be enabled there.
 static NSData *gTestFixtureRoot;
 
 void gust_set_test_fixture_root(const uint8_t *der, size_t length) {
+#if GUST_TEST_HOOKS
     gTestFixtureRoot = der != NULL && length != 0 ? [NSData dataWithBytes:der length:length] : nil;
+#else
+    (void)der;
+    (void)length;
+#endif
 }
 
 const void *gust_create_browser_session(RustwebBytes fixtureRoot) {
+#if !GUST_TEST_HOOKS
+    fixtureRoot.len = 0;
+#endif
     @autoreleasepool {
         if (@available(macOS 12.0, *)) {
             GustBrowserSession *browser = [[GustBrowserSession alloc] init];
@@ -1011,6 +1022,9 @@ void gust_release_browser_session(const void *session) {
 void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebBytes fixtureRoot,
                    uint8_t loadsStylesheet, const void *browserHandle, RustwebBytes formBody,
                    uint8_t isFormPost, RustwebFetchResponse *out) {
+#if !GUST_TEST_HOOKS
+    fixtureRoot.len = 0;
+#endif
     @autoreleasepool {
         GustBrowserSession *browser = (__bridge GustBrowserSession *)browserHandle;
         NSURL *documentURL = nil;

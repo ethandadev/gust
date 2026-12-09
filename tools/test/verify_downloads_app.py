@@ -2,7 +2,8 @@
 """Drive the packaged Gust.app through a real download from a local HTTPS fixture.
 
 It starts tests/support/download_fixture.py (a loopback HTTPS server with a throwaway CA), launches
-Gust with GUST_TEST_FIXTURE_ROOT (trust for that CA, loopback hosts only) and GUST_DOWNLOAD_DIR (a
+Gust with GUST_TEST_FIXTURE_ROOT (trust for that CA, loopback hosts only; only an app built with
+the test hooks honors it) and GUST_DOWNLOAD_DIR (a
 temporary folder), then types an attachment URL into the address bar with real key events, and:
 
   * screenshots the window with the downloads popover while the file is still arriving,
@@ -15,7 +16,9 @@ temporary folder), then types an attachment URL into the address bar with real k
 
 Needs a logged-in desktop, Screen Recording permission (screencapture) and permission to post
 keyboard and mouse events, like tools/test/capture_window.py. Build and sign the app first with
-./tools/package/package.sh. Screenshots go to --output-dir (default target/downloads-app).
+./tools/package/package.sh --test-hooks (or pass --package). An ordinary release app ignores
+GUST_TEST_FIXTURE_ROOT, so this check needs the test-hooks app at target/test-hooks/release/Gust.app.
+Screenshots go to --output-dir (default target/downloads-app).
 """
 import argparse
 from contextlib import contextmanager
@@ -28,6 +31,13 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+# The app-driving scripts need the test-only trust hooks, which release builds compile out.
+TEST_HOOKS_APP = ROOT / 'target/test-hooks/release/Gust.app'
+
+
+def package_test_hooks_app():
+    """Builds and signs the app with the `test-hooks` feature (a separate target directory)."""
+    subprocess.run([str(ROOT / 'tools/package/package.sh'), '--test-hooks'], check=True)
 
 SWIFT = r'''import AppKit
 import Carbon.HIToolbox
@@ -296,12 +306,15 @@ class Session:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--app', type=Path, default=ROOT / 'target/release/Gust.app')
+    parser.add_argument('--app', type=Path, default=TEST_HOOKS_APP)
+    parser.add_argument('--package', action='store_true', help='build the test-hooks app first')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'target/downloads-app')
     args = parser.parse_args()
+    if args.package:
+        package_test_hooks_app()
     binary = args.app / 'Contents/MacOS/Gust'
     if not binary.is_file():
-        parser.error(f'{binary} not found. Run ./tools/package/package.sh first.')
+        parser.error(f'{binary} not found. Run ./tools/package/package.sh --test-hooks first (or pass --package).')
     out = args.output_dir.resolve()
     checks = []
 

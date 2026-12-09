@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "test-hooks.h"
+
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
@@ -99,8 +101,11 @@ typedef void (^GustDownloadEventHandler)(GustDownloadItem *item, GustDownloadEve
 @property(nonatomic, readonly, copy) NSString *directory;
 @property(nonatomic, readonly) NSUInteger maxConcurrent;
 @property(nonatomic, readonly) uint64_t maxFileBytes;
+#if GUST_TEST_HOOKS
 // TEST ONLY: trust one DER root certificate for loopback hosts, as net.m's fixture does.
+// Compiled out of release builds (see test-hooks.h).
 @property(copy) NSData *fixtureRootCertificate;
+#endif
 
 // Segmented (parallel) downloading. A download is split into byte ranges fetched over several
 // connections when the server answers with Accept-Ranges: bytes, a known Content-Length and a
@@ -271,7 +276,7 @@ void gust_downloads_set_retry_scale(GustDownloadManagerRef manager, double scale
 // Transactions made, how many reused a connection, and the latest protocol name (NUL terminated).
 void gust_downloads_connection_stats(GustDownloadManagerRef manager, uint64_t *requests,
                                      uint64_t *reused, char *protocol, size_t protocol_capacity);
-// TEST ONLY: see GustDownloadManager.fixtureRootCertificate.
+// TEST ONLY: see GustDownloadManager.fixtureRootCertificate. A no-op in release builds.
 void gust_downloads_set_fixture_root(GustDownloadManagerRef manager, const uint8_t *der,
                                      size_t length);
 int gust_downloads_start(GustDownloadManagerRef manager, const char *url, const char *suggested_name,

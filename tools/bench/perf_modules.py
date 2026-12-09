@@ -5,8 +5,10 @@ The fixture serves one page whose entry module imports a binary tree of modules.
 response is delayed by --delay-ms, as a distant server would be, so the time to first paint is
 dominated by how the loader schedules the 31 requests. It uses the same test-only trust hook as
 tools/test/verify_downloads_app.py (GUST_TEST_FIXTURE_ROOT: one extra root, loopback hosts only).
+Only an app built with the test hooks honors it: build one with
+./tools/package/package.sh --test-hooks (output: target/test-hooks/release/Gust.app).
 
-    python3 tools/bench/perf_modules.py --app base=/path/A/Gust.app --app new=target/release/Gust.app
+    python3 tools/bench/perf_modules.py --app base=/path/A/Gust.app --app new=target/test-hooks/release/Gust.app
 
 Bundles are interleaved so drift hits all of them equally.
 """
@@ -102,10 +104,13 @@ def sample(app, url, fixture_root, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--app", action="append", required=True, help="LABEL=path/to/Gust.app")
+    parser.add_argument("--package", action="store_true", help="build the test-hooks app first")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--delay-ms", type=float, default=60.0)
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
+    if args.package:
+        subprocess.run([str(ROOT / "tools/package/package.sh"), "--test-hooks"], check=True)
     apps = [tuple(spec.partition("=")[::2]) for spec in args.app]
 
     with tempfile.TemporaryDirectory(prefix="gust-modules-") as temporary:

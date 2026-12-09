@@ -2,7 +2,7 @@
 """Drive the packaged Gust.app against a local HTTPS page: memory and scroll behaviour.
 
 Serves a long article from a loopback HTTPS fixture (throwaway CA, trusted by Gust only through
-GUST_TEST_FIXTURE_ROOT), launches the app, waits for the first frame, then
+GUST_TEST_FIXTURE_ROOT, honored only by an app built with the test hooks), launches the app, waits for the first frame, then
 
   * reads the physical footprint and the lifetime peak footprint of the app and the XPC renderer,
   * posts Down / Page Down key events and records, per scroll frame, the time from the key event
@@ -10,7 +10,7 @@ GUST_TEST_FIXTURE_ROOT), launches the app, waits for the first frame, then
   * screenshots the window so orientation, scale and pixels can be checked by eye.
 
 Needs a logged-in desktop, Screen Recording permission and permission to post keyboard events,
-like tools/test/capture_window.py. Build the app first with ./tools/package/package.sh.
+like tools/test/capture_window.py. Build the app first with ./tools/package/package.sh --test-hooks (or pass --package).
 
   python3 tools/bench/perf_scroll.py                       # default presenter
   python3 tools/bench/perf_scroll.py --renderer cpu        # CPU presentation path only
@@ -93,7 +93,8 @@ def timings(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--app", type=Path, default=ROOT / "target/release/Gust.app")
+    p.add_argument("--app", type=Path, default=downloads.TEST_HOOKS_APP)
+    p.add_argument("--package", action="store_true", help="build the test-hooks app first")
     p.add_argument("--renderer", choices=["default", "cpu"], default="default")
     p.add_argument("--paragraphs", type=int, default=600)
     p.add_argument("--scrolls", type=int, default=40)
@@ -101,6 +102,8 @@ def main():
     p.add_argument("--keep-log", type=Path, default=None, help="copy the app's stderr here")
     p.add_argument("--output-dir", type=Path, default=ROOT / "target/perf-scroll")
     args = p.parse_args()
+    if args.package:
+        downloads.package_test_hooks_app()
     binary = args.app / "Contents/MacOS/Gust"
     bundle = str(args.app.resolve())
     Handler.paragraphs = args.paragraphs

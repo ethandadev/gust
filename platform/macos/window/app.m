@@ -18,8 +18,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#import "test-hooks.h"
+
+#if GUST_TEST_HOOKS
 // net.m: TEST ONLY loopback trust anchor for scripted runs (see GUST_TEST_FIXTURE_ROOT below).
 extern void gust_set_test_fixture_root(const uint8_t *der, size_t length);
+#endif
 
 static NSString *const rendererService = @"dev.gust.browser.renderer";
 static const NSUInteger maxHTMLBytes = 8u * 1024u * 1024u;
@@ -2790,15 +2794,18 @@ void gust_run_browser(const char *url, uint64_t setupNS) {
         NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
         browser.timing = [environment[@"GUST_TIMING"] isEqualToString:@"1"];
         browser.snapshotPath = environment[@"GUST_SNAPSHOT_PATH"];
+#if GUST_TEST_HOOKS
         // TEST ONLY: trust one extra DER root for loopback hosts, so a script can drive the real window
         // against a local HTTPS fixture. Without the variable nothing changes. While it is set the
-        // window can only load loopback addresses (net.m enforces this).
+        // window can only load loopback addresses (net.m enforces this). Release builds are compiled
+        // without this block and ignore the variable.
         NSString *fixtureRootPath = environment[@"GUST_TEST_FIXTURE_ROOT"];
         NSData *fixtureRoot = fixtureRootPath.isAbsolutePath ? [NSData dataWithContentsOfFile:fixtureRootPath] : nil;
         if (fixtureRoot.length) {
             gust_set_test_fixture_root(fixtureRoot.bytes, fixtureRoot.length);
             [GustDownloadManager sharedManager].fixtureRootCertificate = fixtureRoot;
         }
+#endif
         // Core Animation presents the renderer's CPU frame directly (see GustCanvas). The Metal blit path
         // adds a ~110 MiB transient, shows no latency benefit (scroll frames use the CPU path), and its
         // drawables were never presented in the sessions measured, so it is opt-in: GUST_RENDERER=metal.

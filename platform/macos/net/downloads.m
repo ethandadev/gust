@@ -1754,6 +1754,9 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     }
 }
 
+#if GUST_TEST_HOOKS
+// TEST ONLY. Without this delegate method every challenge gets the system's default handling,
+// which is what release builds do.
 - (void)URLSession:(NSURLSession *)session
     didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
       completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
@@ -1786,6 +1789,7 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     }
     completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
 }
+#endif
 
 // ---- Segmented downloads ---------------------------------------------------
 //
@@ -2843,7 +2847,13 @@ void gust_downloads_connection_stats(GustDownloadManagerRef ref, uint64_t *reque
 }
 
 void gust_downloads_set_fixture_root(GustDownloadManagerRef ref, const uint8_t *der, size_t length) {
+#if GUST_TEST_HOOKS
     ManagerFor(ref).fixtureRootCertificate = der && length ? [NSData dataWithBytes:der length:length] : nil;
+#else
+    (void)ref;
+    (void)der;
+    (void)length;
+#endif
 }
 
 int gust_downloads_start(GustDownloadManagerRef ref, const char *url, const char *suggested_name,

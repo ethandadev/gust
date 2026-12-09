@@ -2,6 +2,7 @@
 #import <Security/Security.h>
 #import <Security/SecProtocolTypes.h>
 #import <dispatch/dispatch.h>
+#import "test-hooks.h"
 #include <arpa/inet.h>
 #include <stdint.h>
 
@@ -191,6 +192,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 const void *gust_socket_connect(GustSocketBytes endpoint, GustSocketBytes documentOrigin,
                                 GustSocketBytes fixtureRoot, GustSocketResult *out) {
+#if !GUST_TEST_HOOKS
+    // Release builds never accept a caller-supplied trust anchor.
+    fixtureRoot.len = 0;
+#endif
     @autoreleasepool {
         NSURLComponents *url = SocketURL(endpoint, @"wss");
         if (url == nil) {
