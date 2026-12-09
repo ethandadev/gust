@@ -764,6 +764,8 @@ static NSString *encodeFormValue(NSString *value) {
 @property uint64_t navigationStart;
 @property(copy) NSString *loadError;
 @property BOOL secureConnection;
+@property BOOL loading;
+@property(strong) GustChromeTabItem *chromeItem;
 @property BOOL retriedRenderer;
 @property(copy) NSArray<NSOperation *> *resourceRequests;
 @property(strong) NSMutableDictionary<NSNumber *, GustPageSocket *> *pageSockets;
@@ -777,7 +779,10 @@ static NSString *encodeFormValue(NSString *value) {
 @end
 @implementation GustTab
 - (instancetype)init {
-    if ((self = [super init])) { _title = @"New Tab"; _url = @""; _history = [NSMutableArray array]; _historyIndex = -1; }
+    if ((self = [super init])) {
+        _title = @"New Tab"; _url = @""; _history = [NSMutableArray array]; _historyIndex = -1;
+        _chromeItem = [[GustChromeTabItem alloc] init];
+    }
     return self;
 }
 - (void)cancelResourceRequests {
@@ -803,6 +808,7 @@ static NSString *encodeFormValue(NSString *value) {
 @property(strong) NSMutableArray<GustTab *> *tabs;
 @property(strong) GustTab *activeTab;
 @property uint64_t nextNavigation;
+@property(strong) NSMutableArray<NSString *> *closedTabURLs;
 @property uint64_t tabSelection;
 @property BOOL navigatingHistory;
 @property(strong) NSWindow *window;
@@ -856,11 +862,14 @@ static NSString *encodeFormValue(NSString *value) {
     self.window.title = @"Gust";
     self.window.titlebarAppearsTransparent = YES;
     self.window.titleVisibility = NSWindowTitleHidden;
-    self.window.minSize = NSMakeSize(360, 260);
+    self.window.minSize = NSMakeSize(420, 260);
     self.window.delegate = self;
+    self.window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+    self.window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    self.closedTabURLs = [NSMutableArray array];
 
     NSView *root = self.window.contentView;
-    self.chrome = [[GustChromeView alloc] initWithFrame:NSMakeRect(0, 552, 920, 88)];
+    self.chrome = [[GustChromeView alloc] initWithFrame:NSMakeRect(0, 640 - GustChromeHeight, 920, GustChromeHeight)];
     self.chrome.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     self.chrome.delegate = self;
     [root addSubview:self.chrome];
@@ -869,12 +878,12 @@ static NSString *encodeFormValue(NSString *value) {
     self.address.action = @selector(openAddress:);
     self.chrome.backButton.target = self; self.chrome.backButton.action = @selector(goBack:);
     self.chrome.forwardButton.target = self; self.chrome.forwardButton.action = @selector(goForward:);
-    self.chrome.reloadButton.target = self; self.chrome.reloadButton.action = @selector(reload:);
+    self.chrome.reloadButton.target = self; self.chrome.reloadButton.action = @selector(reloadOrStop:);
     self.chrome.newTabButton.target = self; self.chrome.newTabButton.action = @selector(newTab:);
     self.chrome.bookmarkButton.target = self; self.chrome.bookmarkButton.action = @selector(bookmark:);
     self.chrome.menuButton.target = self; self.chrome.menuButton.action = @selector(showMenu:);
 
-    self.canvas = [[GustCanvas alloc] initWithFrame:NSMakeRect(0, 0, 920, 552)];
+    self.canvas = [[GustCanvas alloc] initWithFrame:NSMakeRect(0, 0, 920, 640 - GustChromeHeight)];
     self.canvas.clipsToBounds = YES;
     self.canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:self.canvas positioned:NSWindowBelow relativeTo:self.chrome];
@@ -926,12 +935,26 @@ static NSString *encodeFormValue(NSString *value) {
 }
 
 - (void)updateChrome {
-    NSMutableArray *titles = [NSMutableArray array];
-    for (GustTab *tab in self.tabs) [titles addObject:tab.title ?: @"New Tab"];
-    [self.chrome setTabs:titles activeIndex:[self.tabs indexOfObject:self.activeTab]];
+    NSMutableArray<GustChromeTabItem *> *items = [NSMutableArray array];
+    for (GustTab *tab in self.tabs) {
+        GustChromeTabItem *item = tab.chromeItem;
+        BOOL placeholder = !tab.title.length || [tab.title isEqualToString:@"New Tab"] ||
+            [tab.title isEqualToString:@"Loading…"] || [tab.title isEqualToString:tab.url];
+        item.title = placeholder ? @"" : tab.title;
+        item.URLString = tab.url ?: @"";
+        item.loading = tab.loading;
+        item.failed = tab.loadError.length > 0;
+        [items addObject:item];
+    }
+    NSUInteger activeIndex = [self.tabs indexOfObject:self.activeTab];
+    [self.chrome setTabItems:items activeIndex:activeIndex == NSNotFound ? 0 : activeIndex];
     self.chrome.backButton.enabled = self.activeTab.historyIndex > 0;
     self.chrome.forwardButton.enabled = self.activeTab.historyIndex + 1 < (NSInteger)self.activeTab.history.count;
-    self.chrome.secureConnection = self.activeTab.secureConnection;
+    self.chrome.addressStatus = !self.activeTab.url.length ? GustAddressStatusEmpty
+        : self.activeTab.loadError.length ? GustAddressStatusFailed
+        : self.activeTab.loading ? GustAddressStatusLoading
+        : self.activeTab.secureConnection ? GustAddressStatusSecure : GustAddressStatusEmpty;
+    self.chrome.loading = self.activeTab.loading;
     self.chrome.reloadButton.enabled = self.activeTab.url.length > 0;
     self.chrome.bookmarkButton.enabled = self.activeTab.url.length > 0;
     self.chrome.bookmarked = [[[NSUserDefaults standardUserDefaults] stringArrayForKey:@"GustBookmarks"]
@@ -995,8 +1018,13 @@ static NSString *encodeFormValue(NSString *value) {
     if (index >= self.tabs.count) return;
     GustTab *closing = self.tabs[index];
     if (self.tabs.count == 1) { [self.window close]; return; }
+    if (closing.url.length) {
+        [self.closedTabURLs addObject:closing.url];
+        if (self.closedTabURLs.count > 25) [self.closedTabURLs removeObjectAtIndex:0];
+    }
     BOOL active = closing == self.activeTab;
-    if (active) [self selectTab:self.tabs[index == 0 ? 1 : index - 1]];
+    // Like other browsers, closing the selected tab selects the one to its right.
+    if (active) [self selectTab:self.tabs[index + 1 < self.tabs.count ? index + 1 : index - 1]];
     [self.tabs removeObject:closing];
     [closing cancelResourceRequests];
     [closing cancelPageSockets];
@@ -1004,11 +1032,61 @@ static NSString *encodeFormValue(NSString *value) {
     [closing.renderer invalidate];
     [self updateChrome];
 }
+- (void)chromeView:(GustChromeView *)view didMoveTabFromIndex:(NSUInteger)from toIndex:(NSUInteger)to {
+    (void)view;
+    if (from >= self.tabs.count || to >= self.tabs.count || from == to) return;
+    GustTab *moving = self.tabs[from];
+    [self.tabs removeObjectAtIndex:from];
+    [self.tabs insertObject:moving atIndex:to];
+    [self updateChrome];
+}
+- (void)chromeView:(GustChromeView *)view didRequestAction:(GustTabAction)action forTabAtIndex:(NSUInteger)index {
+    (void)view;
+    if (index >= self.tabs.count) return;
+    GustTab *target = self.tabs[index];
+    if (action == GustTabActionDuplicate) {
+        NSString *url = target.url;
+        GustTab *tab = [[GustTab alloc] init];
+        [self.tabs insertObject:tab atIndex:index + 1];
+        [self selectTab:tab];
+        if (url.length) [self navigate:url];
+        return;
+    }
+    NSMutableArray<GustTab *> *doomed = [NSMutableArray array];
+    for (NSUInteger i = 0; i < self.tabs.count; i++) {
+        if (action == GustTabActionCloseOthers && i != index) [doomed addObject:self.tabs[i]];
+        if (action == GustTabActionCloseToRight && i > index) [doomed addObject:self.tabs[i]];
+    }
+    if (self.activeTab != target && [doomed containsObject:self.activeTab]) [self selectTab:target];
+    for (GustTab *tab in doomed) {
+        if (tab.url.length) [self.closedTabURLs addObject:tab.url];
+        [self.tabs removeObject:tab];
+        [tab cancelResourceRequests];
+        [tab cancelPageSockets];
+        [tab cancelModuleImports];
+        [tab.renderer invalidate];
+    }
+    [self updateChrome];
+}
+- (void)chromeViewDidCancelAddressEditing:(GustChromeView *)view {
+    (void)view;
+    [self.window makeFirstResponder:self.canvas];
+}
 - (void)newTab:(id)sender {
     (void)sender;
     GustTab *tab = [[GustTab alloc] init];
     [self.tabs addObject:tab];
     [self selectTab:tab];
+}
+- (void)reopenClosedTab:(id)sender {
+    (void)sender;
+    NSString *url = self.closedTabURLs.lastObject;
+    if (!url) return;
+    [self.closedTabURLs removeLastObject];
+    GustTab *tab = [[GustTab alloc] init];
+    [self.tabs addObject:tab];
+    [self selectTab:tab];
+    [self navigate:url];
 }
 - (void)closeTab:(id)sender {
     (void)sender; [self chromeView:self.chrome didCloseTabAtIndex:[self.tabs indexOfObject:self.activeTab]];
@@ -1039,6 +1117,25 @@ static NSString *encodeFormValue(NSString *value) {
     self.activeTab.historyIndex++; self.navigatingHistory = YES;
     [self navigate:self.activeTab.history[self.activeTab.historyIndex]]; self.navigatingHistory = NO;
 }
+- (void)stopLoading:(id)sender {
+    (void)sender;
+    GustTab *tab = self.activeTab;
+    if (!tab.loading) return;
+    // Bumping the navigation makes the in-flight load's completion a no-op.
+    [tab cancelResourceRequests];
+    [tab cancelPageSockets];
+    [tab cancelModuleImports];
+    tab.navigation = self.navigation = ++self.nextNavigation;
+    ++self.renderTicket;
+    tab.loading = NO;
+    tab.title = tab.url;
+    self.status.hidden = YES;
+    [self updateChrome];
+}
+- (void)reloadOrStop:(id)sender {
+    if (self.activeTab.loading) [self stopLoading:sender];
+    else [self reload:sender];
+}
 - (void)reload:(id)sender {
     (void)sender; if (!self.activeTab.url.length) return;
     self.navigatingHistory = YES; [self navigate:self.activeTab.url]; self.navigatingHistory = NO;
@@ -1054,49 +1151,120 @@ static NSString *encodeFormValue(NSString *value) {
 - (void)openBookmark:(NSMenuItem *)item { [self navigate:item.representedObject]; }
 - (void)showMenu:(NSButton *)sender {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Browser"];
+    NSMenuItem *newItem = [menu addItemWithTitle:@"New Tab" action:@selector(newTab:) keyEquivalent:@"t"];
+    newItem.target = self;
+    NSMenuItem *reopen = [menu addItemWithTitle:@"Reopen Closed Tab" action:@selector(reopenClosedTab:) keyEquivalent:@"t"];
+    reopen.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    reopen.target = self;
+    reopen.enabled = self.closedTabURLs.count > 0;
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:@"Bookmarks" action:nil keyEquivalent:@""];
+    header.enabled = NO;
+    [menu addItem:header];
     for (NSString *url in [[NSUserDefaults standardUserDefaults] stringArrayForKey:@"GustBookmarks"]) {
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:url action:@selector(openBookmark:) keyEquivalent:@""];
         item.target = self; item.representedObject = url; [menu addItem:item];
     }
-    if (!menu.numberOfItems) { NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"No bookmarks yet" action:nil keyEquivalent:@""]; item.enabled = NO; [menu addItem:item]; }
+    if (menu.numberOfItems == 4) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"No bookmarks yet" action:nil keyEquivalent:@""];
+        item.enabled = NO;
+        [menu addItem:item];
+    }
     [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *newItem = [[NSMenuItem alloc] initWithTitle:@"New Tab" action:@selector(newTab:) keyEquivalent:@""]; newItem.target = self; [menu addItem:newItem];
-    NSMenuItem *video = [menu addItemWithTitle:@"Open Video URL…" action:@selector(openVideoURL:) keyEquivalent:@""];
-    video.target = self;
-    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds)) inView:sender];
-}
-- (void)installMenu {
-    NSMenu *main = [[NSMenu alloc] initWithTitle:@"Main"];
-    NSMenuItem *appItem = [[NSMenuItem alloc] init]; [main addItem:appItem];
-    NSMenu *app = [[NSMenu alloc] initWithTitle:@"Gust"];
-    [app addItemWithTitle:@"Quit Gust" action:@selector(terminate:) keyEquivalent:@"q"]; appItem.submenu = app;
-    NSMenuItem *fileItem = [[NSMenuItem alloc] init]; [main addItem:fileItem];
-    NSMenu *file = [[NSMenu alloc] initWithTitle:@"File"]; fileItem.submenu = file;
-    NSArray *items = @[@[@"New Tab", @"newTab:", @"t"], @[@"Close Tab", @"closeTab:", @"w"], @[@"Focus Address", @"focusAddress:", @"l"], @[@"Reload", @"reload:", @"r"], @[@"Back", @"goBack:", @"["], @[@"Forward", @"goForward:", @"]"]];
-    for (NSArray *entry in items) { NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:entry[0] action:NSSelectorFromString(entry[1]) keyEquivalent:entry[2]]; item.target = self; [file addItem:item]; }
-    NSMenuItem *video = [file addItemWithTitle:@"Open Video URL…" action:@selector(openVideoURL:) keyEquivalent:@"v"];
+    NSMenuItem *video = [menu addItemWithTitle:@"Open Video URL…" action:@selector(openVideoURL:) keyEquivalent:@"v"];
     video.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     video.target = self;
-    NSMenuItem *editItem = [[NSMenuItem alloc] init]; [main addItem:editItem];
-    NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Edit"]; editItem.submenu = edit;
-    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
-    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
-    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
-    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSWidth(sender.bounds) - 220, NSHeight(sender.bounds) + 4)
+                            inView:sender];
+}
+static NSMenuItem *AddItem(NSMenu *menu, NSString *title, SEL action, NSString *key,
+                           NSEventModifierFlags modifiers, id target) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:key];
+    item.keyEquivalentModifierMask = modifiers;
+    item.target = target;
+    [menu addItem:item];
+    return item;
+}
+static NSMenu *AddSubmenu(NSMenu *main, NSString *title) {
+    NSMenuItem *item = [[NSMenuItem alloc] init];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    item.submenu = menu;
+    [main addItem:item];
+    return menu;
+}
+- (void)installMenu {
+    const NSEventModifierFlags cmd = NSEventModifierFlagCommand, shift = NSEventModifierFlagShift,
+        opt = NSEventModifierFlagOption, ctrl = NSEventModifierFlagControl;
+    NSMenu *main = [[NSMenu alloc] initWithTitle:@"Main"];
+    NSMenu *app = AddSubmenu(main, @"Gust");
+    AddItem(app, @"About Gust", @selector(orderFrontStandardAboutPanel:), @"", 0, nil);
+    [app addItem:NSMenuItem.separatorItem];
+    AddItem(app, @"Hide Gust", @selector(hide:), @"h", cmd, nil);
+    AddItem(app, @"Hide Others", @selector(hideOtherApplications:), @"h", cmd | opt, nil);
+    AddItem(app, @"Show All", @selector(unhideAllApplications:), @"", 0, nil);
+    [app addItem:NSMenuItem.separatorItem];
+    AddItem(app, @"Quit Gust", @selector(terminate:), @"q", cmd, nil);
 
-    NSMenuItem *windowItem = [[NSMenuItem alloc] init];
-    [main addItem:windowItem];
-    NSMenu *window = [[NSMenu alloc] initWithTitle:@"Window"];
-    windowItem.submenu = window;
+    NSMenu *file = AddSubmenu(main, @"File");
+    AddItem(file, @"New Tab", @selector(newTab:), @"t", cmd, self);
+    AddItem(file, @"Open Location", @selector(focusAddress:), @"l", cmd, self);
+    [file addItem:NSMenuItem.separatorItem];
+    AddItem(file, @"Close Tab", @selector(closeTab:), @"w", cmd, self);
+    AddItem(file, @"Reopen Closed Tab", @selector(reopenClosedTab:), @"t", cmd | shift, self);
+    AddItem(file, @"Close Window", @selector(performClose:), @"w", cmd | shift, nil);
+    [file addItem:NSMenuItem.separatorItem];
+    AddItem(file, @"Open Video URL…", @selector(openVideoURL:), @"v", cmd | opt, self);
+
+    NSMenu *edit = AddSubmenu(main, @"Edit");
+    AddItem(edit, @"Undo", @selector(undo:), @"z", cmd, nil);
+    AddItem(edit, @"Redo", @selector(redo:), @"z", cmd | shift, nil);
+    [edit addItem:NSMenuItem.separatorItem];
+    AddItem(edit, @"Cut", @selector(cut:), @"x", cmd, nil);
+    AddItem(edit, @"Copy", @selector(copy:), @"c", cmd, nil);
+    AddItem(edit, @"Paste", @selector(paste:), @"v", cmd, nil);
+    AddItem(edit, @"Select All", @selector(selectAll:), @"a", cmd, nil);
+
+    NSMenu *view = AddSubmenu(main, @"View");
+    AddItem(view, @"Reload Page", @selector(reload:), @"r", cmd, self);
+    AddItem(view, @"Stop", @selector(stopLoading:), @".", cmd, self);
+    [view addItem:NSMenuItem.separatorItem];
+    AddItem(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f", cmd | ctrl, nil);
+
+    NSMenu *history = AddSubmenu(main, @"History");
+    AddItem(history, @"Back", @selector(goBack:), @"[", cmd, self);
+    AddItem(history, @"Forward", @selector(goForward:), @"]", cmd, self);
+
+    NSMenu *bookmarks = AddSubmenu(main, @"Bookmarks");
+    AddItem(bookmarks, @"Bookmark This Page", @selector(bookmark:), @"d", cmd, self);
+
+    NSMenu *window = AddSubmenu(main, @"Window");
+    AddItem(window, @"Minimize", @selector(performMiniaturize:), @"m", cmd, nil);
+    AddItem(window, @"Zoom", @selector(performZoom:), @"", 0, nil);
+    [window addItem:NSMenuItem.separatorItem];
     NSString *leftArrow = [NSString stringWithFormat:@"%C", (unichar)NSLeftArrowFunctionKey];
     NSString *rightArrow = [NSString stringWithFormat:@"%C", (unichar)NSRightArrowFunctionKey];
-    NSMenuItem *previous = [window addItemWithTitle:@"Previous Tab" action:@selector(selectPreviousTab:) keyEquivalent:leftArrow];
-    NSMenuItem *next = [window addItemWithTitle:@"Next Tab" action:@selector(selectNextTab:) keyEquivalent:rightArrow];
-    for (NSMenuItem *item in @[previous, next]) {
-        item.target = self;
-        item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
-    }
+    AddItem(window, @"Select Previous Tab", @selector(selectPreviousTab:), leftArrow, cmd | opt, self);
+    AddItem(window, @"Select Next Tab", @selector(selectNextTab:), rightArrow, cmd | opt, self);
+    [window addItem:NSMenuItem.separatorItem];
+    AddItem(window, @"Bring All to Front", @selector(arrangeInFront:), @"", 0, nil);
     NSApp.mainMenu = main;
+    NSApp.windowsMenu = window;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    SEL action = item.action;
+    if (action == @selector(goBack:)) return self.activeTab.historyIndex > 0;
+    if (action == @selector(goForward:)) return self.activeTab.historyIndex + 1 < (NSInteger)self.activeTab.history.count;
+    if (action == @selector(reload:)) return self.activeTab.url.length > 0;
+    if (action == @selector(stopLoading:)) return self.activeTab.loading;
+    if (action == @selector(bookmark:)) {
+        item.title = [[[NSUserDefaults standardUserDefaults] stringArrayForKey:@"GustBookmarks"]
+            containsObject:self.activeTab.url] ? @"Remove Bookmark" : @"Bookmark This Page";
+        return self.activeTab.url.length > 0;
+    }
+    if (action == @selector(reopenClosedTab:)) return self.closedTabURLs.count > 0;
+    if (action == @selector(selectPreviousTab:) || action == @selector(selectNextTab:)) return self.tabs.count > 1;
+    return YES;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)application {
@@ -1111,12 +1279,13 @@ static NSString *encodeFormValue(NSString *value) {
     NSAlert *prompt = [[NSAlert alloc] init];
     prompt.messageText = @"Open Video URL";
     prompt.informativeText = @"Enter the HTTPS URL of a video or stream.";
-    NSTextField *address = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 360, 24)];
-    address.placeholderString = @"https://";
-    prompt.accessoryView = address;
+    GustPillField *pill = [[GustPillField alloc] initWithFrame:NSMakeRect(0, 0, 360, 32)];
+    pill.placeholder = @"https://";
+    NSTextField *address = pill.textField;
+    prompt.accessoryView = pill;
     [prompt addButtonWithTitle:@"Open"];
     [prompt addButtonWithTitle:@"Cancel"];
-    prompt.window.initialFirstResponder = address;
+    prompt.window.initialFirstResponder = pill.textField;
     [prompt beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
         if (response != NSAlertFirstButtonReturn) return;
         NSString *url = [address.stringValue stringByTrimmingCharactersInSet:
@@ -1500,6 +1669,7 @@ static NSRect inlineVideoRect(NSArray *entry) {
     [tab cancelModuleImports];
     tab.url = url;
     tab.title = @"Loading…";
+    tab.loading = YES;
     tab.loadError = nil;
     tab.secureConnection = NO;
     tab.retriedRenderer = NO;
@@ -1545,6 +1715,7 @@ static NSRect inlineVideoRect(NSArray *entry) {
             }
             if (tab.loadError) {
                 tab.title = tab.url;
+                tab.loading = NO;
                 [self updateChrome];
                 if (tab == self.activeTab) {
                     self.status.stringValue = tab.loadError;
@@ -1834,6 +2005,8 @@ static NSRect inlineVideoRect(NSArray *entry) {
 - (void)showPage:(GustPage *)page tab:(GustTab *)tab navigation:(uint64_t)navigation {
     if (tab.navigation != navigation || ![self.tabs containsObject:tab]) return;
     tab.page = page;
+    tab.loading = NO;
+    [self updateChrome];
     if (tab == self.activeTab) {
         self.page = page;
         [self render:self.renderTicket];
