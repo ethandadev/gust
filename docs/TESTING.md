@@ -237,9 +237,9 @@ to the timeout can flip between runs.
 ### Latest result
 
 Seed 1, 3000 cases, about 150 s on a 14-core Apple Silicon Mac with 6 jobs: no
-crashes, no panics, no stack overflows, no memory blowups (peak RSS 116 MB). 20
-timing findings, all on 300 KB to 2 MB generated documents. The ones timed
-alone finished in 11 to 21 s (`slow`); six did not finish within the 30 s
+crashes, no panics, no stack overflows, no memory blowups (peak RSS 116 MB). 21
+timing findings (the known list; one near the 10 s threshold does not reproduce every run), all on 300 KB to 2 MB generated documents. The ones timed
+alone finished in 11 to 21 s (`slow`); five did not finish within the 30 s
 re-run allowance (`hang`) and were not run longer, so they are not proven
 infinite. The pattern is superlinear layout rather than a runaway loop:
 
