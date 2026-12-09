@@ -531,7 +531,10 @@ fn reports_errors_and_bounds_work() {
         ("[].length = -1", "RangeError"),
         ("while (true);", "execution steps"),
         ("for (;;);", "execution steps"),
-        ("function recur() { return recur(); } recur()", "RangeError: Maximum call stack"),
+        (
+            "function recur() { return recur(); } recur()",
+            "RangeError: Maximum call stack",
+        ),
     ] {
         let error = realm.eval(source, &mut ()).unwrap_err();
         assert!(error.to_string().contains(message), "{source}: {error}");
@@ -1249,7 +1252,13 @@ fn destructuring_patterns_defaults_rest_and_spread_calls() {
         ),
         Value::Bool(true)
     );
-    for source in ["let [a] = null;", "let {a} = undefined;", "let [a];", "const {a};", "({a: 1} = {});"] {
+    for source in [
+        "let [a] = null;",
+        "let {a} = undefined;",
+        "let [a];",
+        "const {a};",
+        "({a: 1} = {});",
+    ] {
         assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
     }
 }
@@ -1485,7 +1494,10 @@ fn strict_mode_changes_receivers_failed_writes_and_early_errors() {
         "function f() { 'use strict'; arguments = 1; }",
     ] {
         let error = Realm::new().eval(source, &mut ()).unwrap_err();
-        assert!(error.to_string().starts_with("SyntaxError"), "{source}: {error}");
+        assert!(
+            error.to_string().starts_with("SyntaxError"),
+            "{source}: {error}"
+        );
     }
 }
 
@@ -1840,7 +1852,10 @@ fn hostile_inputs_fail_cleanly_within_bounded_time() {
         "[".repeat(200_000),
         "]".repeat(200_000)
     );
-    let many_alternations = format!("new RegExp('{}x', 'g').test('y'.repeat(10000))", "(a|".repeat(5_000) + &")".repeat(5_000));
+    let many_alternations = format!(
+        "new RegExp('{}x', 'g').test('y'.repeat(10000))",
+        "(a|".repeat(5_000) + &")".repeat(5_000)
+    );
     let cases: Vec<String> = vec![
         deep_parens,
         deep_array,
@@ -1887,7 +1902,11 @@ fn hostile_inputs_fail_cleanly_within_bounded_time() {
         let shown: String = case.chars().take(60).collect();
         assert!(survives(case), "panicked on {shown}");
     }
-    assert!(started.elapsed().as_secs() < 60, "hostile inputs took {:?}", started.elapsed());
+    assert!(
+        started.elapsed().as_secs() < 60,
+        "hostile inputs took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -1910,11 +1929,67 @@ fn mutated_programs_never_panic_the_parser_or_runtime() {
         "\\u0061bc = 1; var \\u{62}\\u0063 = 2; ({ \\u0069f: 1 }).if;",
     ];
     const SNIPPETS: &[&str] = &[
-        "(", ")", "{", "}", "[", "]", ";", ",", "=>", "...", "?.", "??", "`", "${", "'", "\"", "/", "/(",
-        "\\u", "\\", "#", "@", "yield", "await", "async", "function", "class", "super", "new.target",
-        "import(", "x => x", "let ", "var ", "const ", "delete ", "typeof ", "in ", "of ", "static ",
-        "get ", "set ", "*", "**", "<<", ">>>", "0x", "1e", "1_", ".5", "08", "\u{2028}", "\u{feff}",
-        "\0", "\u{1f600}", "é", "\u{d7ff}", "/*", "*/", "//", "<!--", "-->",
+        "(",
+        ")",
+        "{",
+        "}",
+        "[",
+        "]",
+        ";",
+        ",",
+        "=>",
+        "...",
+        "?.",
+        "??",
+        "`",
+        "${",
+        "'",
+        "\"",
+        "/",
+        "/(",
+        "\\u",
+        "\\",
+        "#",
+        "@",
+        "yield",
+        "await",
+        "async",
+        "function",
+        "class",
+        "super",
+        "new.target",
+        "import(",
+        "x => x",
+        "let ",
+        "var ",
+        "const ",
+        "delete ",
+        "typeof ",
+        "in ",
+        "of ",
+        "static ",
+        "get ",
+        "set ",
+        "*",
+        "**",
+        "<<",
+        ">>>",
+        "0x",
+        "1e",
+        "1_",
+        ".5",
+        "08",
+        "\u{2028}",
+        "\u{feff}",
+        "\0",
+        "\u{1f600}",
+        "é",
+        "\u{d7ff}",
+        "/*",
+        "*/",
+        "//",
+        "<!--",
+        "-->",
     ];
     // xorshift: deterministic so a failure reproduces.
     let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -1938,7 +2013,9 @@ fn mutated_programs_never_panic_the_parser_or_runtime() {
                 }
                 2 => {
                     let snippet = SNIPPETS[next(SNIPPETS.len())];
-                    text = chars[..at].iter().collect::<String>() + snippet + &chars[at..].iter().collect::<String>();
+                    text = chars[..at].iter().collect::<String>()
+                        + snippet
+                        + &chars[at..].iter().collect::<String>();
                 }
                 _ => {
                     let other = SEEDS[next(SEEDS.len())];
@@ -1948,7 +2025,11 @@ fn mutated_programs_never_panic_the_parser_or_runtime() {
         }
         assert!(survives(&text), "round {round} panicked on {text:?}");
     }
-    assert!(started.elapsed().as_secs() < 120, "fuzzing took {:?}", started.elapsed());
+    assert!(
+        started.elapsed().as_secs() < 120,
+        "fuzzing took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

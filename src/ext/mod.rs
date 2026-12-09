@@ -12,12 +12,12 @@
 // The module is intentionally ahead of its callers; they land in later changes.
 #![allow(dead_code)]
 
-pub mod json;
-pub mod match_patterns;
-pub mod manifest;
+pub mod api;
 pub mod content_scripts;
-pub mod storage;
+pub mod json;
+pub mod manifest;
+pub mod match_patterns;
 pub mod messaging;
 pub mod permissions;
-pub mod api;
+pub mod storage;
 pub mod zip;

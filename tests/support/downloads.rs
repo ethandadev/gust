@@ -27,7 +27,10 @@ fn sanitizes_path_traversal_and_separators() {
 #[test]
 fn strips_bidirectional_overrides_that_spoof_extensions() {
     // U+202E (right-to-left override) makes "exe.txt" display like "txt.exe" and vice versa.
-    assert_eq!(sanitize_filename("invoice\u{202E}txt.exe"), "invoicetxt.exe");
+    assert_eq!(
+        sanitize_filename("invoice\u{202E}txt.exe"),
+        "invoicetxt.exe"
+    );
     assert!(is_dangerous(&sanitize_filename("photo\u{202E}gpj.exe"), ""));
     assert_eq!(sanitize_filename("a\u{200B}b\u{FEFF}c.txt"), "abc.txt");
 }
@@ -52,18 +55,34 @@ fn normalizes_unicode_to_composed_form() {
 #[test]
 fn parses_content_disposition_filenames() {
     let cases: &[(&str, Option<&str>, bool)] = &[
-        ("attachment; filename=\"report.pdf\"", Some("report.pdf"), true),
+        (
+            "attachment; filename=\"report.pdf\"",
+            Some("report.pdf"),
+            true,
+        ),
         ("attachment; filename=report.pdf", Some("report.pdf"), true),
-        ("ATTACHMENT; FILENAME=\"Report.PDF\"", Some("Report.PDF"), true),
+        (
+            "ATTACHMENT; FILENAME=\"Report.PDF\"",
+            Some("Report.PDF"),
+            true,
+        ),
         ("inline; filename=\"page.html\"", Some("page.html"), false),
         ("attachment", None, true),
         ("inline", None, false),
         ("", None, false),
         // quoted semicolons and escaped quotes
         (r#"attachment; filename="a;b.txt""#, Some("a;b.txt"), true),
-        (r#"attachment; filename="say \"hi\".txt""#, Some("say \"hi\".txt"), true),
+        (
+            r#"attachment; filename="say \"hi\".txt""#,
+            Some("say \"hi\".txt"),
+            true,
+        ),
         // traversal is returned raw; sanitizing is a separate, mandatory step
-        ("attachment; filename=\"../../etc/passwd\"", Some("../../etc/passwd"), true),
+        (
+            "attachment; filename=\"../../etc/passwd\"",
+            Some("../../etc/passwd"),
+            true,
+        ),
         // RFC 5987 extended value wins over the plain fallback, in either order
         (
             "attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC%20rates.txt",
@@ -75,12 +94,32 @@ fn parses_content_disposition_filenames() {
             Some("\u{20ac} rates.txt"),
             true,
         ),
-        ("attachment; filename*=iso-8859-1'en'%A3%20rates", Some("\u{a3} rates"), true),
-        ("attachment; filename*=UTF-8'en'na%C3%AFve.txt", Some("na\u{ef}ve.txt"), true),
+        (
+            "attachment; filename*=iso-8859-1'en'%A3%20rates",
+            Some("\u{a3} rates"),
+            true,
+        ),
+        (
+            "attachment; filename*=UTF-8'en'na%C3%AFve.txt",
+            Some("na\u{ef}ve.txt"),
+            true,
+        ),
         // unsupported charset or malformed escapes fall back to the plain filename
-        ("attachment; filename=\"plain.txt\"; filename*=koi8-r''abc", Some("plain.txt"), true),
-        ("attachment; filename=\"plain.txt\"; filename*=UTF-8''%ZZ", Some("plain.txt"), true),
-        ("attachment; filename=\"plain.txt\"; filename*=UTF-8''%E2%82", Some("plain.txt"), true),
+        (
+            "attachment; filename=\"plain.txt\"; filename*=koi8-r''abc",
+            Some("plain.txt"),
+            true,
+        ),
+        (
+            "attachment; filename=\"plain.txt\"; filename*=UTF-8''%ZZ",
+            Some("plain.txt"),
+            true,
+        ),
+        (
+            "attachment; filename=\"plain.txt\"; filename*=UTF-8''%E2%82",
+            Some("plain.txt"),
+            true,
+        ),
         ("attachment; filename*=UTF-8''%E2%82", None, true),
         // RFC 2047 encoded word and raw UTF-8 read as Latin-1
         (
@@ -93,10 +132,22 @@ fn parses_content_disposition_filenames() {
             Some("caf\u{e9} menu.txt"),
             true,
         ),
-        ("attachment; filename=\"caf\u{c3}\u{a9}.txt\"", Some("caf\u{e9}.txt"), true),
+        (
+            "attachment; filename=\"caf\u{c3}\u{a9}.txt\"",
+            Some("caf\u{e9}.txt"),
+            true,
+        ),
         // unquoted values with spaces, extra whitespace, duplicate parameters
-        ("attachment;   filename=my file.txt ", Some("my file.txt"), true),
-        ("attachment; filename=\"first.txt\"; filename=\"second.txt\"", Some("first.txt"), true),
+        (
+            "attachment;   filename=my file.txt ",
+            Some("my file.txt"),
+            true,
+        ),
+        (
+            "attachment; filename=\"first.txt\"; filename=\"second.txt\"",
+            Some("first.txt"),
+            true,
+        ),
     ];
     for (header, name, attachment) in cases {
         let (parsed, is_attachment) = parse_content_disposition(header);
@@ -221,5 +272,8 @@ fn speed_meter_ignores_a_backwards_clock_and_tiny_spans() {
     // Two samples almost at once must not produce an absurd spike.
     meter.record(10.001, 1000);
     let rate = meter.bytes_per_second(10.001);
-    assert!(rate.is_finite() && rate <= 1000.0 / 0.25 + 1.0, "rate {rate}");
+    assert!(
+        rate.is_finite() && rate <= 1000.0 / 0.25 + 1.0,
+        "rate {rate}"
+    );
 }

@@ -62,7 +62,11 @@ pub struct JsonError {
 
 impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (line {}, column {})", self.message, self.line, self.column)
+        write!(
+            f,
+            "{} (line {}, column {})",
+            self.message, self.line, self.column
+        )
     }
 }
 
@@ -72,12 +76,21 @@ pub fn parse(input: &str, limits: Limits) -> Result<Json, JsonError> {
     let text = input.strip_prefix('\u{feff}').unwrap_or(input);
     if text.len() > limits.max_bytes {
         return Err(JsonError {
-            message: format!("document is {} bytes, limit is {}", text.len(), limits.max_bytes),
+            message: format!(
+                "document is {} bytes, limit is {}",
+                text.len(),
+                limits.max_bytes
+            ),
             line: 1,
             column: 1,
         });
     }
-    let mut parser = Parser { text, bytes: text.as_bytes(), pos: 0, limits };
+    let mut parser = Parser {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        limits,
+    };
     parser.skip_ws()?;
     let value = parser.value(0)?;
     parser.skip_ws()?;
@@ -100,8 +113,15 @@ impl<'a> Parser<'a> {
         let upto = &self.bytes[..pos];
         let line = upto.iter().filter(|b| **b == b'\n').count() + 1;
         let line_start = upto.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let column = String::from_utf8_lossy(&self.bytes[line_start..pos]).chars().count() + 1;
-        JsonError { message: message.to_string(), line, column }
+        let column = String::from_utf8_lossy(&self.bytes[line_start..pos])
+            .chars()
+            .count()
+            + 1;
+        JsonError {
+            message: message.to_string(),
+            line,
+            column,
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -246,7 +266,9 @@ impl<'a> Parser<'a> {
                 }
                 '\\' => {
                     self.pos += 1;
-                    let esc = self.peek().ok_or_else(|| self.error("unterminated string"))?;
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| self.error("unterminated string"))?;
                     self.pos += 1;
                     match esc {
                         b'"' => out.push('"'),
@@ -527,8 +549,26 @@ mod tests {
     #[test]
     fn rejects_malformed_documents() {
         for bad in [
-            "", "{", "[1,]", "{\"a\":1,}", "01", "1.", "-", "1e", "tru", "\"abc", "\"\\x\"",
-            "{a:1}", "[1 2]", "1 2", "\"\u{1}\"", "NaN", "+1", "'a'", "{\"a\" 1}", "\"\\u12\"",
+            "",
+            "{",
+            "[1,]",
+            "{\"a\":1,}",
+            "01",
+            "1.",
+            "-",
+            "1e",
+            "tru",
+            "\"abc",
+            "\"\\x\"",
+            "{a:1}",
+            "[1 2]",
+            "1 2",
+            "\"\u{1}\"",
+            "NaN",
+            "+1",
+            "'a'",
+            "{\"a\" 1}",
+            "\"\\u12\"",
         ] {
             assert!(p(bad).is_err(), "should reject {bad:?}");
         }
@@ -559,11 +599,23 @@ mod tests {
     fn limits_are_enforced() {
         let deep = "[".repeat(100) + &"]".repeat(100);
         assert!(p(&deep).unwrap_err().message.contains("deep"));
-        let limits = Limits { max_bytes: 4, ..Limits::DEFAULT };
-        assert!(parse("[1,2,3]", limits).unwrap_err().message.contains("limit"));
-        let limits = Limits { max_string: 3, ..Limits::DEFAULT };
+        let limits = Limits {
+            max_bytes: 4,
+            ..Limits::DEFAULT
+        };
+        assert!(parse("[1,2,3]", limits)
+            .unwrap_err()
+            .message
+            .contains("limit"));
+        let limits = Limits {
+            max_string: 3,
+            ..Limits::DEFAULT
+        };
         assert!(parse("\"abcdef\"", limits).is_err());
-        let limits = Limits { max_items: 2, ..Limits::DEFAULT };
+        let limits = Limits {
+            max_items: 2,
+            ..Limits::DEFAULT
+        };
         assert!(parse("[1,2,3]", limits).is_err());
         assert!(parse("{\"a\":1,\"b\":2,\"c\":3}", limits).is_err());
     }
@@ -577,7 +629,10 @@ mod tests {
     #[test]
     fn serialises_like_json_stringify() {
         let v = p(r#"{"b":[1,2.5,-0,"q\"\u0001"],"a":null}"#).unwrap();
-        assert_eq!(v.to_json_string(), r#"{"a":null,"b":[1,2.5,0,"q\"\u0001"]}"#);
+        assert_eq!(
+            v.to_json_string(),
+            r#"{"a":null,"b":[1,2.5,0,"q\"\u0001"]}"#
+        );
         assert_eq!(Json::Num(f64::NAN).to_json_string(), "null");
         assert!(Json::Num(1e300).serialized_len() > 10);
         assert_eq!(p(&v.to_json_string()).unwrap(), v);

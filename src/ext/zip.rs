@@ -62,7 +62,11 @@ fn crc_table() -> [u32; 256] {
     for (i, slot) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *slot = c;
     }
@@ -84,17 +88,23 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 const MAX_BITS: usize = 15;
 const LENGTH_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
-const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
 const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
-    8193, 12289, 16385, 24577,
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
-const CODE_LENGTH_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+const CODE_LENGTH_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
 
 struct Huffman {
     count: [u16; MAX_BITS + 1],
@@ -108,7 +118,10 @@ impl Huffman {
         for &l in lengths {
             count[l as usize] += 1;
         }
-        let mut table = Huffman { count, symbol: vec![0; lengths.len()] };
+        let mut table = Huffman {
+            count,
+            symbol: vec![0; lengths.len()],
+        };
         if count[0] as usize == lengths.len() {
             return (table, 0);
         }
@@ -178,7 +191,10 @@ impl<'a> Inflater<'a> {
     fn stored(&mut self) -> Result<(), UnpackError> {
         self.bitbuf = 0;
         self.bitcnt = 0;
-        let header = self.input.get(self.pos..self.pos + 4).ok_or_else(|| UnpackError("truncated stored block".into()))?;
+        let header = self
+            .input
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| UnpackError("truncated stored block".into()))?;
         let len = u16::from_le_bytes([header[0], header[1]]);
         let nlen = u16::from_le_bytes([header[2], header[3]]);
         if len != !nlen {
@@ -186,7 +202,10 @@ impl<'a> Inflater<'a> {
         }
         self.pos += 4;
         let len = len as usize;
-        let body = self.input.get(self.pos..self.pos + len).ok_or_else(|| UnpackError("truncated stored block".into()))?;
+        let body = self
+            .input
+            .get(self.pos..self.pos + len)
+            .ok_or_else(|| UnpackError("truncated stored block".into()))?;
         if self.out.len() + len > self.max_out {
             return err("decompressed data exceeds the declared size");
         }
@@ -210,12 +229,14 @@ impl<'a> Inflater<'a> {
                 if symbol >= 29 {
                     return err("invalid length symbol in deflate stream");
                 }
-                let len = LENGTH_BASE[symbol] as usize + self.bits(u32::from(LENGTH_EXTRA[symbol]))? as usize;
+                let len = LENGTH_BASE[symbol] as usize
+                    + self.bits(u32::from(LENGTH_EXTRA[symbol]))? as usize;
                 let dsym = self.decode(distcode)? as usize;
                 if dsym >= 30 {
                     return err("invalid distance symbol in deflate stream");
                 }
-                let dist = DIST_BASE[dsym] as usize + self.bits(u32::from(DIST_EXTRA[dsym]))? as usize;
+                let dist =
+                    DIST_BASE[dsym] as usize + self.bits(u32::from(DIST_EXTRA[dsym]))? as usize;
                 if dist > self.out.len() {
                     return err("deflate distance reaches before the start of the data");
                 }
@@ -304,7 +325,14 @@ impl<'a> Inflater<'a> {
 
 /// Inflate a raw deflate stream, refusing to produce more than `max_out` bytes.
 pub fn inflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, UnpackError> {
-    let mut state = Inflater { input: data, pos: 0, bitbuf: 0, bitcnt: 0, out: Vec::new(), max_out };
+    let mut state = Inflater {
+        input: data,
+        pos: 0,
+        bitbuf: 0,
+        bitcnt: 0,
+        out: Vec::new(),
+        max_out,
+    };
     loop {
         let last = state.bits(1)?;
         match state.bits(2)? {
@@ -365,8 +393,17 @@ pub fn strip_crx(data: &[u8]) -> Result<(CrxHeader, &[u8]), UnpackError> {
         }
         other => return err(format!("unsupported CRX version {other}")),
     };
-    let zip = data.get(zip_offset..).filter(|z| !z.is_empty()).ok_or_else(|| UnpackError("CRX header runs past the end of the file".into()))?;
-    Ok((CrxHeader { version, zip_offset }, zip))
+    let zip = data
+        .get(zip_offset..)
+        .filter(|z| !z.is_empty())
+        .ok_or_else(|| UnpackError("CRX header runs past the end of the file".into()))?;
+    Ok((
+        CrxHeader {
+            version,
+            zip_offset,
+        },
+        zip,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -382,11 +419,15 @@ pub struct Unpacked {
 }
 
 fn u16_at(d: &[u8], o: usize) -> Result<u16, UnpackError> {
-    d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or_else(|| UnpackError("truncated ZIP structure".into()))
+    d.get(o..o + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .ok_or_else(|| UnpackError("truncated ZIP structure".into()))
 }
 
 fn u32_at(d: &[u8], o: usize) -> Result<u32, UnpackError> {
-    d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| UnpackError("truncated ZIP structure".into()))
+    d.get(o..o + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| UnpackError("truncated ZIP structure".into()))
 }
 
 struct CentralEntry {
@@ -418,13 +459,18 @@ fn find_eocd(data: &[u8]) -> Result<usize, UnpackError> {
 }
 
 fn escape(name: &[u8]) -> String {
-    String::from_utf8_lossy(name).chars().take(120).flat_map(char::escape_default).collect()
+    String::from_utf8_lossy(name)
+        .chars()
+        .take(120)
+        .flat_map(char::escape_default)
+        .collect()
 }
 
 /// Validate an entry name and return `(canonical path, is_dir)`.
 fn check_entry_name(raw: &[u8]) -> Result<(String, bool), UnpackError> {
     let shown = escape(raw);
-    let name = std::str::from_utf8(raw).map_err(|_| UnpackError(format!("entry name \"{shown}\" is not valid UTF-8")))?;
+    let name = std::str::from_utf8(raw)
+        .map_err(|_| UnpackError(format!("entry name \"{shown}\" is not valid UTF-8")))?;
     if name.is_empty() {
         return err("entry with an empty name");
     }
@@ -435,16 +481,23 @@ fn check_entry_name(raw: &[u8]) -> Result<(String, bool), UnpackError> {
         Some(p) => (p, true),
         None => (name, false),
     };
-    let canonical = normalize_ext_path(path).map_err(|m| UnpackError(format!("entry \"{shown}\": {m}")))?;
+    let canonical =
+        normalize_ext_path(path).map_err(|m| UnpackError(format!("entry \"{shown}\": {m}")))?;
     if canonical != path {
-        return err(format!("entry \"{shown}\" is not in canonical form (\"{canonical}\")"));
+        return err(format!(
+            "entry \"{shown}\" is not in canonical form (\"{canonical}\")"
+        ));
     }
     Ok((canonical, is_dir))
 }
 
 pub fn unpack_zip(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, UnpackError> {
     if data.len() > limits.max_archive_bytes {
-        return err(format!("archive is {} bytes, limit is {}", data.len(), limits.max_archive_bytes));
+        return err(format!(
+            "archive is {} bytes, limit is {}",
+            data.len(),
+            limits.max_archive_bytes
+        ));
     }
     let eocd = find_eocd(data)?;
     let disk = u16_at(data, eocd + 4)?;
@@ -464,7 +517,10 @@ pub fn unpack_zip(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, Unpack
         return err("central directory lies outside the archive");
     }
     if entries_total as usize > limits.max_entries {
-        return err(format!("archive has {entries_total} entries, limit is {}", limits.max_entries));
+        return err(format!(
+            "archive has {entries_total} entries, limit is {}",
+            limits.max_entries
+        ));
     }
 
     // Central directory.
@@ -533,9 +589,13 @@ pub fn unpack_zip(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, Unpack
         }
         let lower = path.to_lowercase();
         match seen.get(&lower) {
-            Some(existing) if *existing == path => return err(format!("duplicate entry \"{shown}\"")),
+            Some(existing) if *existing == path => {
+                return err(format!("duplicate entry \"{shown}\""))
+            }
             Some(existing) => {
-                return err(format!("entries \"{existing}\" and \"{path}\" collide on case-insensitive filesystems"))
+                return err(format!(
+                    "entries \"{existing}\" and \"{path}\" collide on case-insensitive filesystems"
+                ))
             }
             None => {
                 seen.insert(lower, path.clone());
@@ -550,7 +610,9 @@ pub fn unpack_zip(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, Unpack
             prefix.push_str(part);
             match names.get(&prefix.to_lowercase()) {
                 Some(existing) if *existing != prefix => {
-                    return err(format!("\"{existing}\" and \"{prefix}\" collide on case-insensitive filesystems"))
+                    return err(format!(
+                        "\"{existing}\" and \"{prefix}\" collide on case-insensitive filesystems"
+                    ))
                 }
                 Some(_) => {}
                 None => {
@@ -566,11 +628,17 @@ pub fn unpack_zip(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, Unpack
             continue;
         }
         if entry.uncompressed > limits.max_file_bytes {
-            return err(format!("entry \"{shown}\" is {} bytes, per-file limit is {}", entry.uncompressed, limits.max_file_bytes));
+            return err(format!(
+                "entry \"{shown}\" is {} bytes, per-file limit is {}",
+                entry.uncompressed, limits.max_file_bytes
+            ));
         }
         total = total.saturating_add(entry.uncompressed);
         if total > limits.max_total_bytes {
-            return err(format!("archive expands beyond {} bytes", limits.max_total_bytes));
+            return err(format!(
+                "archive expands beyond {} bytes",
+                limits.max_total_bytes
+            ));
         }
 
         // Local header.
@@ -585,7 +653,9 @@ pub fn unpack_zip(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, Unpack
         let name_len = u16_at(data, lo + 26)? as usize;
         let extra_len = u16_at(data, lo + 28)? as usize;
         let start = lo + 30 + name_len + extra_len;
-        let end = start.checked_add(entry.compressed).filter(|e| *e <= cd_offset);
+        let end = start
+            .checked_add(entry.compressed)
+            .filter(|e| *e <= cd_offset);
         let Some(end) = end else {
             return err(format!("entry \"{shown}\" data lies outside the archive"));
         };
@@ -601,11 +671,20 @@ pub fn unpack_zip(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, Unpack
                 }
                 compressed.to_vec()
             }
-            8 => inflate(compressed, entry.uncompressed).map_err(|e| UnpackError(format!("entry \"{shown}\": {}", e.0)))?,
-            other => return err(format!("entry \"{shown}\" uses unsupported compression method {other}")),
+            8 => inflate(compressed, entry.uncompressed)
+                .map_err(|e| UnpackError(format!("entry \"{shown}\": {}", e.0)))?,
+            other => {
+                return err(format!(
+                    "entry \"{shown}\" uses unsupported compression method {other}"
+                ))
+            }
         };
         if content.len() != entry.uncompressed {
-            return err(format!("entry \"{shown}\" is {} bytes but declares {}", content.len(), entry.uncompressed));
+            return err(format!(
+                "entry \"{shown}\" is {} bytes but declares {}",
+                content.len(),
+                entry.uncompressed
+            ));
         }
         if crc32(&content) != entry.crc {
             return err(format!("entry \"{shown}\" fails its CRC-32 check"));
@@ -652,7 +731,10 @@ pub fn unpack_extension(data: &[u8], limits: &UnpackLimits) -> Result<Unpacked, 
     let mut unpacked = unpack_zip(zip, limits)?;
     unpacked.crx = crx;
     if !unpacked.files.contains_key("manifest.json") {
-        let nested = unpacked.files.keys().find(|p| p.ends_with("/manifest.json"));
+        let nested = unpacked
+            .files
+            .keys()
+            .find(|p| p.ends_with("/manifest.json"));
         return err(match nested {
             Some(p) => format!("manifest.json is not at the archive root (found \"{p}\"); zip the folder's contents, not the folder"),
             None => "manifest.json not found at the archive root".to_string(),
@@ -677,15 +759,24 @@ impl LocaleProvider for Unpacked {
     }
 
     fn read_messages(&self, locale: &str) -> Option<String> {
-        let bytes = self.files.get(&format!("_locales/{locale}/messages.json"))?;
+        let bytes = self
+            .files
+            .get(&format!("_locales/{locale}/messages.json"))?;
         String::from_utf8(bytes.clone()).ok()
     }
 }
 
 impl Unpacked {
     pub fn parse_manifest(&self, ui_locale: &str) -> Result<Manifest, ManifestError> {
-        let bytes = self.files.get("manifest.json").map(Vec::as_slice).unwrap_or(&[]);
-        let text = std::str::from_utf8(bytes).map_err(|_| ManifestError { field: String::new(), message: "manifest.json is not valid UTF-8".into() })?;
+        let bytes = self
+            .files
+            .get("manifest.json")
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let text = std::str::from_utf8(bytes).map_err(|_| ManifestError {
+            field: String::new(),
+            message: "manifest.json is not valid UTF-8".into(),
+        })?;
         Manifest::parse(text, self, ui_locale)
     }
 
@@ -705,19 +796,26 @@ pub fn extract_to_dir(unpacked: &Unpacked, dest: &Path) -> Result<(), UnpackErro
             if !meta.is_dir() {
                 return err(format!("{} exists and is not a directory", dest.display()));
             }
-            let mut listing = fs::read_dir(dest).map_err(|e| UnpackError(format!("cannot read {}: {e}", dest.display())))?;
+            let mut listing = fs::read_dir(dest)
+                .map_err(|e| UnpackError(format!("cannot read {}: {e}", dest.display())))?;
             if listing.next().is_some() {
                 return err(format!("{} is not empty", dest.display()));
             }
         }
-        Err(_) => fs::create_dir_all(dest).map_err(|e| UnpackError(format!("cannot create {}: {e}", dest.display())))?,
+        Err(_) => fs::create_dir_all(dest)
+            .map_err(|e| UnpackError(format!("cannot create {}: {e}", dest.display())))?,
     }
-    let plain = |p: &str| Path::new(p).components().all(|c| matches!(c, Component::Normal(_)));
+    let plain = |p: &str| {
+        Path::new(p)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    };
     for dir in &unpacked.dirs {
         if !plain(dir) {
             return err(format!("refusing unsafe directory path \"{dir}\""));
         }
-        fs::create_dir_all(dest.join(dir)).map_err(|e| UnpackError(format!("cannot create \"{dir}\": {e}")))?;
+        fs::create_dir_all(dest.join(dir))
+            .map_err(|e| UnpackError(format!("cannot create \"{dir}\": {e}")))?;
     }
     for (path, content) in &unpacked.files {
         if !plain(path) {
@@ -725,14 +823,16 @@ pub fn extract_to_dir(unpacked: &Unpacked, dest: &Path) -> Result<(), UnpackErro
         }
         let target = dest.join(path);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| UnpackError(format!("cannot create directory for \"{path}\": {e}")))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| UnpackError(format!("cannot create directory for \"{path}\": {e}")))?;
         }
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&target)
             .map_err(|e| UnpackError(format!("cannot create \"{path}\": {e}")))?;
-        file.write_all(content).map_err(|e| UnpackError(format!("cannot write \"{path}\": {e}")))?;
+        file.write_all(content)
+            .map_err(|e| UnpackError(format!("cannot write \"{path}\": {e}")))?;
     }
     Ok(())
 }
@@ -749,7 +849,9 @@ mod tests {
     const REAL_ZIP: &str = "504b030414000000080000002100708a22372c000000310000000d0000006d616e69666573742e6a736f6eab56ca4dcccb4c4b2d2e892f4b2d2acecccf53b232d651ca4bcc4d55b2528a52d251820b2b19ea1928d50200504b0304140000000000ca74895d000000000000000000000000040000006469722f504b0304140000000800ca74895d7c8f74e256010000bc020000080000006469722f612e6a732d928b8d034108435ba135031e3efd1770667352b4c94cc03c9b7510743d020803388c8539e006d209dd8533dd9ecefd7c11754dc576926993c4e39aab38555eea6d24dbccc37b71129a21955103d1d516819386ff1ead833b6cf3fb2190e10d597bba2ed6fd676675b0aae7e4ec7ccd9a438ab5ab52e0b611f374dfa696cfc092133ae2e7b35d6c7128876bc8a7aa538017599d0799cc793d1aa4be73456bb984ec4c080b211057240935636da52eca6fcef05d6afa16032c65dc7f76e5ad8474e012cb8105f5e12a5ec5fc4b0fd6279e48df95b6dfe1e2f0db929494fd6bd726a4a1da779b52386cf24bd3f8e56c754fa188b32e0af55dc1111cb56e32d1d8412a79c75ce462d29abf8d68ebdf32ca303730247290e68373318a7eceeccbe2b5a7fb5bad48de710abdf9bf63ad271499f4f660cf4a8e22c553de8831dbef3599c7d245293bb57d397eafa7e7b225b6effcc761e20f504b0304140000000000ca74895dcf622019050000000500000005000000622e747874706c61696e504b0102140314000000080000002100708a22372c000000310000000d00000000000000000000008001000000006d616e69666573742e6a736f6e504b01021403140000000000ca74895d000000000000000000000000040000000000000000001000fd41570000006469722f504b01021403140000000800ca74895d7c8f74e256010000bc0200000800000000000000000000008001790000006469722f612e6a73504b01021403140000000000ca74895dcf62201905000000050000000500000000000000000000008001f5010000622e747874504b05060000000004000400d60000001d0200000000";
 
     fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
     }
 
     // ---- CRC and inflate ------------------------------------------------------------------------
@@ -763,15 +865,27 @@ mod tests {
 
     #[test]
     fn inflate_fixed_dynamic_and_stored_blocks() {
-        assert_eq!(inflate(&unhex(FIXED), 1000).unwrap(), b"hello hello hello hello");
-        assert_eq!(inflate(&unhex(DYNAMIC), 10_000).unwrap(), unhex(DYNAMIC_PLAIN));
+        assert_eq!(
+            inflate(&unhex(FIXED), 1000).unwrap(),
+            b"hello hello hello hello"
+        );
+        assert_eq!(
+            inflate(&unhex(DYNAMIC), 10_000).unwrap(),
+            unhex(DYNAMIC_PLAIN)
+        );
         assert_eq!(inflate(&unhex(STORED), 1000).unwrap(), b"stored data");
     }
 
     #[test]
     fn inflate_enforces_output_limit() {
-        assert!(inflate(&unhex(FIXED), 22).unwrap_err().0.contains("exceeds"));
-        assert!(inflate(&unhex(STORED), 10).unwrap_err().0.contains("exceeds"));
+        assert!(inflate(&unhex(FIXED), 22)
+            .unwrap_err()
+            .0
+            .contains("exceeds"));
+        assert!(inflate(&unhex(STORED), 10)
+            .unwrap_err()
+            .0
+            .contains("exceeds"));
         // A 100 kB run of zeros stays within its limit...
         assert_eq!(inflate(&unhex(ZEROS), 100_000).unwrap().len(), 100_000);
         // ...and a bomb is cut off long before it is fully expanded.
@@ -786,7 +900,7 @@ mod tests {
         assert!(inflate(&[0x07], 10).is_err()); // block type 3
         assert!(inflate(&[0x01, 0x05, 0x00, 0x00, 0x00], 10).is_err()); // bad stored length complement
         assert!(inflate(&[0x01, 0x05, 0x00, 0xfa, 0xff, b'a'], 10).is_err()); // stored body truncated
-        // Distance before start: fixed block, literal 'a', then match with distance 2.
+                                                                              // Distance before start: fixed block, literal 'a', then match with distance 2.
         assert!(inflate(&[0x4b, 0x04, 0x42, 0x00], 100).is_err());
         let mut flipped = good.clone();
         for i in 0..flipped.len() {
@@ -881,7 +995,10 @@ mod tests {
     }
 
     fn manifest_entry() -> E {
-        stored("manifest.json", br#"{"manifest_version":3,"name":"Z","version":"1.0"}"#)
+        stored(
+            "manifest.json",
+            br#"{"manifest_version":3,"name":"Z","version":"1.0"}"#,
+        )
     }
 
     fn unpack(entries: &[E]) -> Result<Unpacked, UnpackError> {
@@ -923,13 +1040,31 @@ mod tests {
     #[test]
     fn rejects_dangerous_names() {
         for name in [
-            "../evil.js", "a/../../evil", "/etc/passwd", "a/../b", "./a.js", "a/./b.js", "a//b", "a\\b", "..\\evil",
-            "C:/Windows/x", "C:\\x", "a/..", "%2e%2e/x", "a/%2E%2e/b", "", "a\u{0}b", "dir/\u{7}x",
+            "../evil.js",
+            "a/../../evil",
+            "/etc/passwd",
+            "a/../b",
+            "./a.js",
+            "a/./b.js",
+            "a//b",
+            "a\\b",
+            "..\\evil",
+            "C:/Windows/x",
+            "C:\\x",
+            "a/..",
+            "%2e%2e/x",
+            "a/%2E%2e/b",
+            "",
+            "a\u{0}b",
+            "dir/\u{7}x",
         ] {
             let mut e = stored(name, b"x");
             e.name = name.as_bytes().to_vec();
             let message = rejected(&[manifest_entry(), e]);
-            assert!(message.contains("entry") || message.contains("empty"), "{name:?}: {message}");
+            assert!(
+                message.contains("entry") || message.contains("empty"),
+                "{name:?}: {message}"
+            );
         }
     }
 
@@ -942,15 +1077,30 @@ mod tests {
 
     #[test]
     fn rejects_duplicates_and_case_collisions() {
-        assert!(rejected(&[manifest_entry(), stored("a.js", b"1"), stored("a.js", b"2")]).contains("duplicate"));
-        assert!(rejected(&[manifest_entry(), stored("a.js", b"1"), stored("A.JS", b"2")]).contains("case-insensitive"));
-        assert!(rejected(&[manifest_entry(), stored("Dir/", b""), stored("dir/x", b"2")]).contains("case-insensitive"));
+        assert!(
+            rejected(&[manifest_entry(), stored("a.js", b"1"), stored("a.js", b"2")])
+                .contains("duplicate")
+        );
+        assert!(
+            rejected(&[manifest_entry(), stored("a.js", b"1"), stored("A.JS", b"2")])
+                .contains("case-insensitive")
+        );
+        assert!(
+            rejected(&[manifest_entry(), stored("Dir/", b""), stored("dir/x", b"2")])
+                .contains("case-insensitive")
+        );
     }
 
     #[test]
     fn rejects_file_directory_conflicts() {
-        assert!(rejected(&[manifest_entry(), stored("a", b"1"), stored("a/b", b"2")]).contains("lies under the file"));
-        assert!(rejected(&[manifest_entry(), stored("a/", b""), stored("a", b"2")]).contains("duplicate"));
+        assert!(
+            rejected(&[manifest_entry(), stored("a", b"1"), stored("a/b", b"2")])
+                .contains("lies under the file")
+        );
+        assert!(
+            rejected(&[manifest_entry(), stored("a/", b""), stored("a", b"2")])
+                .contains("duplicate")
+        );
         let mut dir_with_data = stored("d/", b"x");
         dir_with_data.uncompressed = 1;
         assert!(rejected(&[manifest_entry(), dir_with_data]).contains("has data"));
@@ -1004,7 +1154,11 @@ mod tests {
 
     #[test]
     fn enforces_limits() {
-        let entries = [manifest_entry(), stored("a", &[1u8; 100]), stored("b", &[2u8; 100])];
+        let entries = [
+            manifest_entry(),
+            stored("a", &[1u8; 100]),
+            stored("b", &[2u8; 100]),
+        ];
         let zip = build(&entries, b"");
         let tight = |f: fn(&mut UnpackLimits)| {
             let mut l = UnpackLimits::default();
@@ -1029,32 +1183,50 @@ mod tests {
             let at = first_len + second_len + 42;
             cd[at..at + 4].copy_from_slice(&offsets[1].to_le_bytes());
         });
-        assert!(unpack_zip(&zip, &UnpackLimits::default()).unwrap_err().0.contains("overlap"));
+        assert!(unpack_zip(&zip, &UnpackLimits::default())
+            .unwrap_err()
+            .0
+            .contains("overlap"));
     }
 
     #[test]
     fn rejects_structural_damage() {
         let good = build(&[manifest_entry(), stored("a", b"data")], b"");
         for cut in [0, 10, 21, good.len() - 1] {
-            assert!(unpack_zip(&good[..cut], &UnpackLimits::default()).is_err(), "cut {cut}");
+            assert!(
+                unpack_zip(&good[..cut], &UnpackLimits::default()).is_err(),
+                "cut {cut}"
+            );
         }
         let mut trailing = good.clone();
         trailing.extend_from_slice(b"junk");
-        assert!(unpack_zip(&trailing, &UnpackLimits::default()).unwrap_err().0.contains("end-of-central-directory"));
+        assert!(unpack_zip(&trailing, &UnpackLimits::default())
+            .unwrap_err()
+            .0
+            .contains("end-of-central-directory"));
         // Bad central signature.
         let mut bad = good.clone();
         let eocd = find_eocd(&bad).unwrap();
         let cd_off = u32_at(&bad, eocd + 16).unwrap() as usize;
         bad[cd_off] = 0;
-        assert!(unpack_zip(&bad, &UnpackLimits::default()).unwrap_err().0.contains("signature"));
+        assert!(unpack_zip(&bad, &UnpackLimits::default())
+            .unwrap_err()
+            .0
+            .contains("signature"));
         // ZIP64 marker, multi-disk.
         let mut z64 = good.clone();
         let e = find_eocd(&z64).unwrap();
         z64[e + 10..e + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        assert!(unpack_zip(&z64, &UnpackLimits::default()).unwrap_err().0.contains("ZIP64"));
+        assert!(unpack_zip(&z64, &UnpackLimits::default())
+            .unwrap_err()
+            .0
+            .contains("ZIP64"));
         let mut disks = good.clone();
         disks[e + 4] = 1;
-        assert!(unpack_zip(&disks, &UnpackLimits::default()).unwrap_err().0.contains("multi-disk"));
+        assert!(unpack_zip(&disks, &UnpackLimits::default())
+            .unwrap_err()
+            .0
+            .contains("multi-disk"));
         // Local header pointing outside the file.
         let mut lost = good.clone();
         let cd_off = u32_at(&lost, e + 16).unwrap() as usize;
@@ -1074,11 +1246,22 @@ mod tests {
 
     #[test]
     fn manifest_must_be_at_the_root() {
-        let nested = build(&[stored("ext/manifest.json", b"{}"), stored("ext/a.js", b"1")], b"");
-        let message = unpack_extension(&nested, &UnpackLimits::default()).unwrap_err().0;
-        assert!(message.contains("not at the archive root") && message.contains("ext/manifest.json"), "{message}");
+        let nested = build(
+            &[stored("ext/manifest.json", b"{}"), stored("ext/a.js", b"1")],
+            b"",
+        );
+        let message = unpack_extension(&nested, &UnpackLimits::default())
+            .unwrap_err()
+            .0;
+        assert!(
+            message.contains("not at the archive root") && message.contains("ext/manifest.json"),
+            "{message}"
+        );
         let none = build(&[stored("a.js", b"1")], b"");
-        assert!(unpack_extension(&none, &UnpackLimits::default()).unwrap_err().0.contains("not found"));
+        assert!(unpack_extension(&none, &UnpackLimits::default())
+            .unwrap_err()
+            .0
+            .contains("not found"));
     }
 
     // ---- CRX ---------------------------------------------------------------------------------------------
@@ -1107,12 +1290,27 @@ mod tests {
     fn unpacks_crx2_and_crx3() {
         let zip = build(&[manifest_entry(), stored("a.js", b"1")], b"");
         let u = unpack_extension(&crx3(&[7u8; 40], &zip), &UnpackLimits::default()).unwrap();
-        assert_eq!(u.crx, Some(CrxHeader { version: 3, zip_offset: 52 }));
+        assert_eq!(
+            u.crx,
+            Some(CrxHeader {
+                version: 3,
+                zip_offset: 52
+            })
+        );
         assert_eq!(u.files.len(), 2);
-        let u = unpack_extension(&crx2(&[1u8; 30], &[2u8; 20], &zip), &UnpackLimits::default()).unwrap();
+        let u = unpack_extension(
+            &crx2(&[1u8; 30], &[2u8; 20], &zip),
+            &UnpackLimits::default(),
+        )
+        .unwrap();
         assert_eq!(u.crx.unwrap().version, 2);
         assert_eq!(u.crx.unwrap().zip_offset, 66);
-        assert_eq!(unpack_extension(&zip, &UnpackLimits::default()).unwrap().crx, None);
+        assert_eq!(
+            unpack_extension(&zip, &UnpackLimits::default())
+                .unwrap()
+                .crx,
+            None
+        );
     }
 
     #[test]
@@ -1141,12 +1339,19 @@ mod tests {
 
     #[test]
     fn unpacked_serves_locales_to_the_manifest_parser() {
-        let manifest = br#"{"manifest_version":3,"name":"__MSG_n__","version":"1","default_locale":"en"}"#;
+        let manifest =
+            br#"{"manifest_version":3,"name":"__MSG_n__","version":"1","default_locale":"en"}"#;
         let zip = build(
             &[
                 stored("manifest.json", manifest),
-                stored("_locales/en/messages.json", br#"{"n":{"message":"English name"}}"#),
-                stored("_locales/de/messages.json", br#"{"n":{"message":"Deutscher Name"}}"#),
+                stored(
+                    "_locales/en/messages.json",
+                    br#"{"n":{"message":"English name"}}"#,
+                ),
+                stored(
+                    "_locales/de/messages.json",
+                    br#"{"n":{"message":"Deutscher Name"}}"#,
+                ),
                 stored("_locales/readme.txt", b"ignored"),
             ],
             b"",
@@ -1163,7 +1368,8 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> TempDir {
-            let dir = std::env::temp_dir().join(format!("gust-ext-zip-{}-{tag}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("gust-ext-zip-{}-{tag}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
@@ -1185,17 +1391,26 @@ mod tests {
         let dest = tmp.0.join("out");
         extract_to_dir(&u, &dest).unwrap();
         assert_eq!(fs::read(dest.join("b.txt")).unwrap(), b"plain");
-        assert_eq!(fs::read(dest.join("dir/a.js")).unwrap(), unhex(DYNAMIC_PLAIN));
+        assert_eq!(
+            fs::read(dest.join("dir/a.js")).unwrap(),
+            unhex(DYNAMIC_PLAIN)
+        );
         assert!(dest.join("manifest.json").is_file());
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
         // A populated destination is refused, and nothing is overwritten.
-        assert!(extract_to_dir(&u, &dest).unwrap_err().0.contains("not empty"));
+        assert!(extract_to_dir(&u, &dest)
+            .unwrap_err()
+            .0
+            .contains("not empty"));
         // An existing empty directory is fine.
         let empty = tmp.0.join("empty");
         fs::create_dir(&empty).unwrap();
         extract_to_dir(&u, &empty).unwrap();
         // A file at the destination is refused.
-        assert!(extract_to_dir(&u, &sentinel).unwrap_err().0.contains("not a directory"));
+        assert!(extract_to_dir(&u, &sentinel)
+            .unwrap_err()
+            .0
+            .contains("not a directory"));
     }
 
     #[test]
@@ -1203,7 +1418,10 @@ mod tests {
         let tmp = TempDir::new("unsafe");
         let mut u = Unpacked::default();
         u.files.insert("../escape.txt".into(), b"x".to_vec());
-        assert!(extract_to_dir(&u, &tmp.0.join("a")).unwrap_err().0.contains("unsafe"));
+        assert!(extract_to_dir(&u, &tmp.0.join("a"))
+            .unwrap_err()
+            .0
+            .contains("unsafe"));
         assert!(!tmp.0.join("escape.txt").exists());
         let mut u = Unpacked::default();
         u.files.insert("/abs.txt".into(), b"x".to_vec());

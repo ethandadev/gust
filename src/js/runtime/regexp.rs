@@ -16,14 +16,21 @@ thread_local! {
 
 pub(super) fn compile(source: &str, flags: &str) -> Result<(Rc<Regex>, Flags), Error> {
     let Some(parsed) = Flags::parse(flags) else {
-        return Err(Error::runtime("SyntaxError", "invalid regular expression flags"));
+        return Err(Error::runtime(
+            "SyntaxError",
+            "invalid regular expression flags",
+        ));
     };
     let key = format!("{flags}/{source}");
     if let Some(found) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
         return Ok((found, parsed));
     }
-    let regex = Regex::new(source, parsed)
-        .map_err(|detail| Error::runtime("SyntaxError", format_args!("invalid regular expression: {detail}")))?;
+    let regex = Regex::new(source, parsed).map_err(|detail| {
+        Error::runtime(
+            "SyntaxError",
+            format_args!("invalid regular expression: {detail}"),
+        )
+    })?;
     let regex = Rc::new(regex);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -40,7 +47,9 @@ fn units_of(text: &str) -> Vec<u16> {
 }
 
 fn slice(units: &[u16], from: usize, to: usize) -> String {
-    String::from_utf16_lossy(&units[from.min(units.len())..to.min(units.len()).max(from.min(units.len()))])
+    String::from_utf16_lossy(
+        &units[from.min(units.len())..to.min(units.len()).max(from.min(units.len()))],
+    )
 }
 
 fn advance(units: &[u16], index: usize, unicode: bool) -> usize {
@@ -130,7 +139,9 @@ impl Evaluator<'_> {
         if matches!(value, Value::Object(_)) {
             Ok(())
         } else {
-            Err(Error::type_error(format_args!("{what} requires an object receiver")))
+            Err(Error::type_error(format_args!(
+                "{what} requires an object receiver"
+            )))
         }
     }
 
@@ -139,7 +150,12 @@ impl Evaluator<'_> {
         Ok(number.clamp(0.0, MAX_LENGTH) as usize)
     }
 
-    fn symbol_method(&mut self, target: &Value, id: u64, name: &str) -> Result<Option<Value>, Error> {
+    fn symbol_method(
+        &mut self,
+        target: &Value,
+        id: u64,
+        name: &str,
+    ) -> Result<Option<Value>, Error> {
         if matches!(target, Value::Undefined | Value::Null) {
             return Ok(None);
         }
@@ -147,7 +163,9 @@ impl Evaluator<'_> {
         match method {
             Value::Undefined | Value::Null => Ok(None),
             method if self.is_callable(&method) => Ok(Some(method)),
-            _ => Err(Error::type_error(format_args!("Symbol.{name} is not a function"))),
+            _ => Err(Error::type_error(format_args!(
+                "Symbol.{name} is not a function"
+            ))),
         }
     }
 
@@ -164,15 +182,12 @@ impl Evaluator<'_> {
 
     fn is_builtin_exec(&self, function: &Value) -> bool {
         match function {
-            Value::Object(id) => self
-                .realm
-                .check_object(*id)
-                .is_ok_and(|index| {
-                    matches!(
-                        self.realm.objects[index].kind,
-                        ObjectKind::Native(Native::RegExpExec)
-                    )
-                }),
+            Value::Object(id) => self.realm.check_object(*id).is_ok_and(|index| {
+                matches!(
+                    self.realm.objects[index].kind,
+                    ObjectKind::Native(Native::RegExpExec)
+                )
+            }),
             _ => false,
         }
     }
@@ -186,7 +201,11 @@ impl Evaluator<'_> {
         Ok(self.is_builtin_exec(&exec).then_some(id))
     }
 
-    pub(super) fn create_regexp(&mut self, pattern: &Value, flags: Option<&str>) -> Result<Value, Error> {
+    pub(super) fn create_regexp(
+        &mut self,
+        pattern: &Value,
+        flags: Option<&str>,
+    ) -> Result<Value, Error> {
         let source = match pattern {
             Value::Undefined => String::new(),
             other => self.to_text(other)?,
@@ -237,7 +256,12 @@ impl Evaluator<'_> {
         }
     }
 
-    fn groups_object(&mut self, regex: &Regex, found: &Match, units: &[u16]) -> Result<Value, Error> {
+    fn groups_object(
+        &mut self,
+        regex: &Regex,
+        found: &Match,
+        units: &[u16],
+    ) -> Result<Value, Error> {
         if regex.names.is_empty() {
             return Ok(Value::Undefined);
         }
@@ -255,7 +279,13 @@ impl Evaluator<'_> {
         Ok(object)
     }
 
-    fn match_array(&mut self, id: ObjectId, text: &str, units: &[u16], found: &Match) -> Result<Value, Error> {
+    fn match_array(
+        &mut self,
+        id: ObjectId,
+        text: &str,
+        units: &[u16],
+        found: &Match,
+    ) -> Result<Value, Error> {
         let (regex, flags) = self.regexp_parts(id)?;
         let items = found
             .groups
@@ -292,9 +322,10 @@ impl Evaluator<'_> {
                 }
                 for (name, index) in &regex.names {
                     let value = match found.groups.get(*index).copied().flatten() {
-                        Some((from, to)) => {
-                            self.new_array(vec![Value::Number(from as f64), Value::Number(to as f64)])?
-                        }
+                        Some((from, to)) => self.new_array(vec![
+                            Value::Number(from as f64),
+                            Value::Number(to as f64),
+                        ])?,
                         None => Value::Undefined,
                     };
                     self.set_property(&object, name, value)?;
@@ -309,7 +340,9 @@ impl Evaluator<'_> {
 
     fn builtin_exec(&mut self, target: &Value, text: &str, units: &[u16]) -> Result<Value, Error> {
         let Some(id) = self.regex_id(target)? else {
-            return Err(Error::type_error("RegExp.prototype.exec requires a RegExp receiver"));
+            return Err(Error::type_error(
+                "RegExp.prototype.exec requires a RegExp receiver",
+            ));
         };
         match self.match_at_last_index(id, units)? {
             None => Ok(Value::Null),
@@ -335,13 +368,27 @@ impl Evaluator<'_> {
         self.to_text(&flags)
     }
 
-    fn advance_last_index(&mut self, rx: &Value, units: &[u16], unicode: bool) -> Result<(), Error> {
+    fn advance_last_index(
+        &mut self,
+        rx: &Value,
+        units: &[u16],
+        unicode: bool,
+    ) -> Result<(), Error> {
         let stored = self.get_property(rx, "lastIndex")?;
         let index = self.to_length(&stored)?;
-        self.set_property(rx, "lastIndex", Value::Number(advance(units, index, unicode) as f64))
+        self.set_property(
+            rx,
+            "lastIndex",
+            Value::Number(advance(units, index, unicode) as f64),
+        )
     }
 
-    pub(super) fn call_regexp_native(&mut self, native: Native, this: Value, args: &[Value]) -> Result<Value, Error> {
+    pub(super) fn call_regexp_native(
+        &mut self,
+        native: Native,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Undefined);
         match native {
             Native::RegExpExec => {
@@ -356,7 +403,9 @@ impl Evaluator<'_> {
                 if let Some(id) = self.has_builtin_exec(&this)? {
                     return Ok(Value::Bool(self.match_at_last_index(id, &units)?.is_some()));
                 }
-                Ok(Value::Bool(self.regexp_exec(&this, &text, &units)? != Value::Null))
+                Ok(Value::Bool(
+                    self.regexp_exec(&this, &text, &units)? != Value::Null,
+                ))
             }
             Native::RegExpToString => {
                 self.require_receiver(&this, "RegExp.prototype.toString")?;
@@ -372,7 +421,9 @@ impl Evaluator<'_> {
             Native::RegExpSplit => self.regexp_split(this, arg(0), arg(1)),
             Native::StringMatch | Native::StringMatchAll | Native::StringSearch => {
                 if matches!(this, Value::Undefined | Value::Null) {
-                    return Err(Error::type_error("String.prototype method called on null or undefined"));
+                    return Err(Error::type_error(
+                        "String.prototype method called on null or undefined",
+                    ));
                 }
                 let pattern = arg(0);
                 let (id, name, flags): (u64, &str, Option<&str>) = match native {
@@ -396,7 +447,8 @@ impl Evaluator<'_> {
                 }
                 let text = self.to_text(&this)?;
                 let regexp = self.create_regexp(&pattern, flags)?;
-                let method = self.get_key(&regexp, &Value::Symbol(id, Some(format!("Symbol.{name}"))))?;
+                let method =
+                    self.get_key(&regexp, &Value::Symbol(id, Some(format!("Symbol.{name}"))))?;
                 self.invoke(method, regexp, &[Value::String(text)])
             }
             _ => Err(Error::type_error("not a RegExp function")),
@@ -508,7 +560,14 @@ impl Evaluator<'_> {
         self.get_property(&result, "index")
     }
 
-    fn collect_hits(&mut self, rx: &Value, text: &str, units: &[u16], global: bool, unicode: bool) -> Result<Vec<Hit>, Error> {
+    fn collect_hits(
+        &mut self,
+        rx: &Value,
+        text: &str,
+        units: &[u16],
+        global: bool,
+        unicode: bool,
+    ) -> Result<Vec<Hit>, Error> {
         let mut hits = Vec::new();
         if let Some(id) = self.has_builtin_exec(rx)? {
             let (regex, _) = self.regexp_parts(id)?;
@@ -580,12 +639,21 @@ impl Evaluator<'_> {
         Ok(hits)
     }
 
-    fn regexp_replace(&mut self, rx: Value, string: Value, replacement: Value) -> Result<Value, Error> {
+    fn regexp_replace(
+        &mut self,
+        rx: Value,
+        string: Value,
+        replacement: Value,
+    ) -> Result<Value, Error> {
         self.require_receiver(&rx, "RegExp.prototype[Symbol.replace]")?;
         let text = self.to_text(&string)?;
         let units = units_of(&text);
         let callable = self.is_callable(&replacement);
-        let template = if callable { String::new() } else { self.to_text(&replacement)? };
+        let template = if callable {
+            String::new()
+        } else {
+            self.to_text(&replacement)?
+        };
         let flags = self.flags_of(&rx)?;
         let global = flags.contains('g');
         let unicode = flags.contains('u') || flags.contains('v');
@@ -697,7 +765,8 @@ impl Evaluator<'_> {
                             index += 1;
                         }
                         Some(length) => {
-                            let name: String = chars[index + 2..index + 2 + length].iter().collect();
+                            let name: String =
+                                chars[index + 2..index + 2 + length].iter().collect();
                             let value = self.get_property(groups, &name)?;
                             if value != Value::Undefined {
                                 output.push_str(&self.to_text(&value)?);
@@ -752,7 +821,9 @@ impl Evaluator<'_> {
             let (mut p, mut q) = (0usize, 0usize);
             while q < size {
                 self.step()?;
-                let Some(found) = run(q, &mut budget)? else { break };
+                let Some(found) = run(q, &mut budget)? else {
+                    break;
+                };
                 let (start, end) = found.groups[0].unwrap_or((0, 0));
                 if start >= size {
                     break;
@@ -785,7 +856,11 @@ impl Evaluator<'_> {
             realm: self.realm.id,
             index: Builtin::RegExp as usize,
         });
-        let new_flags = if flags.contains('y') { flags } else { format!("{flags}y") };
+        let new_flags = if flags.contains('y') {
+            flags
+        } else {
+            format!("{flags}y")
+        };
         let splitter = self.construct(constructor, &[rx.clone(), Value::String(new_flags)])?;
         if size == 0 {
             let result = self.regexp_exec(&splitter, &text, &units)?;

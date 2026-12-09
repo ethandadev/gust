@@ -30,7 +30,10 @@ pub(super) enum Suspend {
 }
 
 pub(super) enum Work {
-    Body { function: Rc<Function>, frame: Frame },
+    Body {
+        function: Rc<Function>,
+        frame: Frame,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -78,7 +81,9 @@ fn task_entry(task: *mut Task) {
             task.base_calls,
             task.base_nesting,
             task.steps,
-            task.coroutine.as_ref().map_or(0, |coroutine| coroutine.stack_base()),
+            task.coroutine
+                .as_ref()
+                .map_or(0, |coroutine| coroutine.stack_base()),
         )
     };
     let mut evaluator = Evaluator::new(realm, host);
@@ -166,16 +171,17 @@ impl Evaluator<'_> {
     /// Runs a task until it suspends or finishes.
     pub(super) fn resume_task(&mut self, id: TaskId, resume: Resume) -> Result<Suspend, Error> {
         let Some(Some(task)) = self.realm.tasks.get_mut(id) else {
-            return Err(Error::type_error("the suspended function is no longer running"));
+            return Err(Error::type_error(
+                "the suspended function is no longer running",
+            ));
         };
         let task: *mut Task = &mut **task;
         let realm: *mut Realm = &mut *self.realm;
         let host = &mut *self.host as *mut (dyn Host + '_);
         // SAFETY: the host outlives the resume call; the body only uses the pointer while
         // this call is on the stack.
-        let host = unsafe {
-            std::mem::transmute::<*mut (dyn Host + '_), *mut (dyn Host + 'static)>(host)
-        };
+        let host =
+            unsafe { std::mem::transmute::<*mut (dyn Host + '_), *mut (dyn Host + 'static)>(host) };
         let coroutine: *mut Coroutine;
         // SAFETY: `task` points into a live box owned by the realm's task table.
         unsafe {
@@ -187,7 +193,11 @@ impl Evaluator<'_> {
             task.base_calls = self.calls;
             task.base_nesting = self.nesting;
             coroutine = &mut **task.coroutine.as_mut().expect("task coroutine");
-            if task.coroutine.as_ref().is_some_and(|coroutine| coroutine.is_finished()) {
+            if task
+                .coroutine
+                .as_ref()
+                .is_some_and(|coroutine| coroutine.is_finished())
+            {
                 return Err(Error::type_error("the suspended function already finished"));
             }
         }
@@ -204,7 +214,9 @@ impl Evaluator<'_> {
     /// Suspends the running task body, returning how it was resumed.
     pub(super) fn task_suspend(&mut self, out: Suspend) -> Result<Resume, Error> {
         let Some(task) = self.task else {
-            return Err(Error::syntax_detail("cannot suspend outside a suspendable function"));
+            return Err(Error::syntax_detail(
+                "cannot suspend outside a suspendable function",
+            ));
         };
         // Environments created by this body must outlive the call that resumed it.
         self.realm.capture_epoch += 1;
@@ -310,7 +322,9 @@ impl Evaluator<'_> {
                     Some(method) => (self.invoke(method, iterator.clone(), &[value])?, false),
                     None => {
                         let _ = self.iterator_close(&record);
-                        return Err(Error::type_error("the iterator does not have a throw method"));
+                        return Err(Error::type_error(
+                            "the iterator does not have a throw method",
+                        ));
                     }
                 },
                 Resume::Return(value) => match self.get_method(&iterator, "return")? {
@@ -357,11 +371,13 @@ impl Evaluator<'_> {
         self.realm.capture(frame.env);
         let prototype = match self.get_property(function, "prototype")? {
             Value::Object(id) => id,
-            _ => self.realm.intrinsics[if asynchronous {
-                "%AsyncGeneratorPrototype%"
-            } else {
-                "%GeneratorPrototype%"
-            }],
+            _ => {
+                self.realm.intrinsics[if asynchronous {
+                    "%AsyncGeneratorPrototype%"
+                } else {
+                    "%GeneratorPrototype%"
+                }]
+            }
         };
         let kind = if asynchronous {
             ObjectKind::AsyncGenerator {
@@ -394,9 +410,8 @@ impl Evaluator<'_> {
             },
         )?;
         match &mut self.realm.objects[id.index].kind {
-            ObjectKind::Generator { task: slot, .. } | ObjectKind::AsyncGenerator { task: slot, .. } => {
-                *slot = Some(task)
-            }
+            ObjectKind::Generator { task: slot, .. }
+            | ObjectKind::AsyncGenerator { task: slot, .. } => *slot = Some(task),
             _ => unreachable!(),
         }
         Ok(generator)
@@ -422,7 +437,11 @@ impl Evaluator<'_> {
         }
     }
 
-    pub(super) fn generator_resume(&mut self, generator: &Value, resume: Resume) -> Result<Value, Error> {
+    pub(super) fn generator_resume(
+        &mut self,
+        generator: &Value,
+        resume: Resume,
+    ) -> Result<Value, Error> {
         let Value::Object(id) = generator else {
             return Err(Error::type_error("not a generator object"));
         };
@@ -506,7 +525,12 @@ impl Evaluator<'_> {
     }
 
     /// Runs an async function body until it awaits again or finishes.
-    fn drive_async(&mut self, task: TaskId, promise: ObjectId, mut resume: Resume) -> Result<(), Error> {
+    fn drive_async(
+        &mut self,
+        task: TaskId,
+        promise: ObjectId,
+        mut resume: Resume,
+    ) -> Result<(), Error> {
         loop {
             match self.resume_task(task, resume) {
                 Ok(Suspend::Await(value)) => {
@@ -539,7 +563,12 @@ impl Evaluator<'_> {
     }
 
     /// A promise awaited by a task settled.
-    pub(super) fn task_settled(&mut self, task: TaskId, rejected: bool, value: Value) -> Result<(), Error> {
+    pub(super) fn task_settled(
+        &mut self,
+        task: TaskId,
+        rejected: bool,
+        value: Value,
+    ) -> Result<(), Error> {
         let resume = if rejected {
             Resume::Throw(value)
         } else {
@@ -557,13 +586,20 @@ impl Evaluator<'_> {
 
     // ---- async generators ----
 
-    pub(super) fn async_generator_enqueue(&mut self, this: Value, resume: Resume) -> Result<Value, Error> {
+    pub(super) fn async_generator_enqueue(
+        &mut self,
+        this: Value,
+        resume: Resume,
+    ) -> Result<Value, Error> {
         let promise = self.new_promise()?;
         let generator = match &this {
             Value::Object(id) => {
                 let index = self.realm.check_object(*id)?;
-                matches!(self.realm.objects[index].kind, ObjectKind::AsyncGenerator { .. })
-                    .then_some(*id)
+                matches!(
+                    self.realm.objects[index].kind,
+                    ObjectKind::AsyncGenerator { .. }
+                )
+                .then_some(*id)
             }
             _ => None,
         };
@@ -573,14 +609,19 @@ impl Evaluator<'_> {
             self.settle_promise(promise, true, reason)?;
             return Ok(Value::Object(promise));
         };
-        if let ObjectKind::AsyncGenerator { queue, .. } = &mut self.realm.objects[generator.index].kind {
+        if let ObjectKind::AsyncGenerator { queue, .. } =
+            &mut self.realm.objects[generator.index].kind
+        {
             queue.push_back((resume, promise));
         }
         self.async_generator_drain(generator)?;
         Ok(Value::Object(promise))
     }
 
-    fn async_generator_parts(&self, generator: ObjectId) -> Option<(Option<TaskId>, GeneratorStatus)> {
+    fn async_generator_parts(
+        &self,
+        generator: ObjectId,
+    ) -> Option<(Option<TaskId>, GeneratorStatus)> {
         match &self.realm.objects[generator.index].kind {
             ObjectKind::AsyncGenerator { task, status, .. } => Some((*task, *status)),
             _ => None,
@@ -604,7 +645,9 @@ impl Evaluator<'_> {
     }
 
     fn async_generator_pop(&mut self, generator: ObjectId) {
-        if let ObjectKind::AsyncGenerator { queue, .. } = &mut self.realm.objects[generator.index].kind {
+        if let ObjectKind::AsyncGenerator { queue, .. } =
+            &mut self.realm.objects[generator.index].kind
+        {
             queue.pop_front();
         }
     }
@@ -627,30 +670,28 @@ impl Evaluator<'_> {
                     self.set_generator_state(generator, GeneratorStatus::Running, false);
                     self.async_generator_run(generator, task.expect("generator task"), resume)?;
                 }
-                GeneratorStatus::Done => {
-                    match resume {
-                        Resume::Next(_) => {
+                GeneratorStatus::Done => match resume {
+                    Resume::Next(_) => {
+                        self.async_generator_pop(generator);
+                        let result = self.iter_result(Value::Undefined, true)?;
+                        self.resolve_promise(promise, result)?;
+                    }
+                    Resume::Throw(value) => {
+                        self.async_generator_pop(generator);
+                        self.settle_promise(promise, true, value)?;
+                    }
+                    Resume::Return(value) => {
+                        self.set_generator_state(generator, GeneratorStatus::AwaitingReturn, false);
+                        if let Err(error) =
+                            self.await_promise(value, Reaction::AsyncGeneratorReturn(generator))
+                        {
+                            let reason = self.exception_value(error)?;
+                            self.set_generator_state(generator, GeneratorStatus::Done, false);
                             self.async_generator_pop(generator);
-                            let result = self.iter_result(Value::Undefined, true)?;
-                            self.resolve_promise(promise, result)?;
-                        }
-                        Resume::Throw(value) => {
-                            self.async_generator_pop(generator);
-                            self.settle_promise(promise, true, value)?;
-                        }
-                        Resume::Return(value) => {
-                            self.set_generator_state(generator, GeneratorStatus::AwaitingReturn, false);
-                            if let Err(error) =
-                                self.await_promise(value, Reaction::AsyncGeneratorReturn(generator))
-                            {
-                                let reason = self.exception_value(error)?;
-                                self.set_generator_state(generator, GeneratorStatus::Done, false);
-                                self.async_generator_pop(generator);
-                                self.settle_promise(promise, true, reason)?;
-                            }
+                            self.settle_promise(promise, true, reason)?;
                         }
                     }
-                }
+                },
             }
         }
     }
@@ -676,18 +717,25 @@ impl Evaluator<'_> {
     }
 
     /// Runs the body until it awaits, yields or finishes, settling the front request.
-    fn async_generator_run(&mut self, generator: ObjectId, task: TaskId, mut resume: Resume) -> Result<(), Error> {
+    fn async_generator_run(
+        &mut self,
+        generator: ObjectId,
+        task: TaskId,
+        mut resume: Resume,
+    ) -> Result<(), Error> {
         loop {
             let outcome = self.resume_task(task, resume);
             let (status, value, done, failed) = match outcome {
-                Ok(Suspend::Await(value)) => match self.await_promise(value, Reaction::Task(task)) {
-                    Ok(()) => return Ok(()),
-                    Err(error) if error.catchable() => {
-                        resume = Resume::Throw(self.exception_value(error)?);
-                        continue;
+                Ok(Suspend::Await(value)) => {
+                    match self.await_promise(value, Reaction::Task(task)) {
+                        Ok(()) => return Ok(()),
+                        Err(error) if error.catchable() => {
+                            resume = Resume::Throw(self.exception_value(error)?);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                },
+                }
                 Ok(Suspend::Yield(value) | Suspend::YieldResult(value)) => {
                     (GeneratorStatus::Suspended, value, false, false)
                 }

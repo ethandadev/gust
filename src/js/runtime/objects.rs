@@ -87,9 +87,10 @@ impl Evaluator<'_> {
             .remove(&key)
             .unwrap_or((Value::Undefined, Value::Undefined));
         object.properties.insert(key.clone(), Value::Undefined);
-        object
-            .accessors
-            .insert(key.clone(), (getter.unwrap_or(old.0), setter.unwrap_or(old.1)));
+        object.accessors.insert(
+            key.clone(),
+            (getter.unwrap_or(old.0), setter.unwrap_or(old.1)),
+        );
         if enumerable {
             object.non_enumerable.remove(&key);
         } else {
@@ -113,7 +114,12 @@ impl Evaluator<'_> {
     }
 
     /// Names an accessor function `get key` or `set key`.
-    pub(super) fn name_accessor(&mut self, value: &Value, key: &Value, prefix: &str) -> Result<(), Error> {
+    pub(super) fn name_accessor(
+        &mut self,
+        value: &Value,
+        key: &Value,
+        prefix: &str,
+    ) -> Result<(), Error> {
         let base = match key {
             Value::Symbol(_, Some(description)) => format!("[{description}]"),
             Value::Symbol(_, None) => String::new(),
@@ -303,13 +309,17 @@ impl Evaluator<'_> {
                     if item == Value::Undefined {
                         if let Some(default) = &element.default {
                             item = match &element.target {
-                                Pattern::Name(name) => {
-                                    self.named_expression(default, frame, &Value::String(name.clone()))?
-                                }
+                                Pattern::Name(name) => self.named_expression(
+                                    default,
+                                    frame,
+                                    &Value::String(name.clone()),
+                                )?,
                                 Pattern::Target(target) => match &target.kind {
-                                    ExprKind::Variable(name) => {
-                                        self.named_expression(default, frame, &Value::String(name.clone()))?
-                                    }
+                                    ExprKind::Variable(name) => self.named_expression(
+                                        default,
+                                        frame,
+                                        &Value::String(name.clone()),
+                                    )?,
                                     _ => self.expression(default, frame)?,
                                 },
                                 _ => self.expression(default, frame)?,
@@ -321,7 +331,12 @@ impl Evaluator<'_> {
                 if let Some(rest) = rest {
                     let array = self.realm.new_object(ObjectKind::Array { length: 0 })?;
                     for (offset, item) in values.iter().skip(elements.len()).enumerate() {
-                        self.define_data(&array, &Value::String(offset.to_string()), item.clone(), true)?;
+                        self.define_data(
+                            &array,
+                            &Value::String(offset.to_string()),
+                            item.clone(),
+                            true,
+                        )?;
                     }
                     self.bind_pattern(rest, array, frame, declare)?;
                 }
@@ -341,13 +356,17 @@ impl Evaluator<'_> {
                     if item == Value::Undefined {
                         if let Some(default) = &property.default {
                             item = match &property.target {
-                                Pattern::Name(name) => {
-                                    self.named_expression(default, frame, &Value::String(name.clone()))?
-                                }
+                                Pattern::Name(name) => self.named_expression(
+                                    default,
+                                    frame,
+                                    &Value::String(name.clone()),
+                                )?,
                                 Pattern::Target(target) => match &target.kind {
-                                    ExprKind::Variable(name) => {
-                                        self.named_expression(default, frame, &Value::String(name.clone()))?
-                                    }
+                                    ExprKind::Variable(name) => self.named_expression(
+                                        default,
+                                        frame,
+                                        &Value::String(name.clone()),
+                                    )?,
                                     _ => self.expression(default, frame)?,
                                 },
                                 _ => self.expression(default, frame)?,

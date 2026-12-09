@@ -501,8 +501,8 @@ extern "C" fn gust_rust_provide_script_url(document: *mut c_void, slot: usize, u
         return;
     };
     let Some(document) = document_mut(document) else {
-            return;
-        };
+        return;
+    };
     document.provide_script_url(slot, url);
 }
 
@@ -652,7 +652,8 @@ extern "C" fn gust_rust_provide_resource(
 ) {
     if len > 0 && len <= 256 * 1024 {
         let _ = catch_unwind(|| {
-            let Some(source) = byte_slice(source, len).and_then(|bytes| std::str::from_utf8(bytes).ok())
+            let Some(source) =
+                byte_slice(source, len).and_then(|bytes| std::str::from_utf8(bytes).ok())
             else {
                 return;
             };
@@ -1009,7 +1010,8 @@ mod png_tests {
     }
 
     fn roundtrip(name: &str, width: u32, height: u32, alpha: impl Fn(usize) -> u8, exact: bool) {
-        let directory = std::env::temp_dir().join(format!("gust-png-{}-{name}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("gust-png-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let png = directory.join("frame.png");
         let pixels = frame(width, height, alpha);
@@ -1029,7 +1031,8 @@ mod png_tests {
             } else if a == 0 {
                 [0, 0, 0]
             } else {
-                let up = |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                let up =
+                    |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
                 [up(r), up(g), up(b)]
             };
             if exact || a == 255 {
@@ -1052,8 +1055,20 @@ mod png_tests {
     fn translucent_frames_keep_their_alpha_path() {
         // Only fully opaque pixels are compared byte for byte; the system decoder
         // premultiplies translucent pixels again before writing a BMP.
-        roundtrip("translucent", 64, 64, |i| if i % 3 == 0 { 255 } else { 128 }, false);
-        roundtrip("translucent-banded", 800, 603, |i| if i % 5 == 0 { 255 } else { 200 }, false);
+        roundtrip(
+            "translucent",
+            64,
+            64,
+            |i| if i % 3 == 0 { 255 } else { 128 },
+            false,
+        );
+        roundtrip(
+            "translucent-banded",
+            800,
+            603,
+            |i| if i % 5 == 0 { 255 } else { 200 },
+            false,
+        );
     }
 
     #[test]

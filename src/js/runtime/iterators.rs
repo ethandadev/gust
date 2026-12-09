@@ -67,7 +67,10 @@ impl Evaluator<'_> {
     }
 
     /// Advances an iterator, returning `None` when it is exhausted.
-    pub(super) fn iterator_step(&mut self, record: &IteratorRecord) -> Result<Option<Value>, Error> {
+    pub(super) fn iterator_step(
+        &mut self,
+        record: &IteratorRecord,
+    ) -> Result<Option<Value>, Error> {
         self.step()?;
         let mut result = self.invoke(record.next.clone(), record.iterator.clone(), &[])?;
         if record.asynchronous {
@@ -117,7 +120,12 @@ impl Evaluator<'_> {
     pub(super) fn iter_result(&mut self, value: Value, done: bool) -> Result<Value, Error> {
         let result = self.realm.new_object(ObjectKind::Ordinary)?;
         self.define_data(&result, &Value::String("value".into()), value, true)?;
-        self.define_data(&result, &Value::String("done".into()), Value::Bool(done), true)?;
+        self.define_data(
+            &result,
+            &Value::String("done".into()),
+            Value::Bool(done),
+            true,
+        )?;
         Ok(result)
     }
 
@@ -178,12 +186,16 @@ impl Evaluator<'_> {
                 }
                 let length = self.length_of(&target)?;
                 if position >= length {
-                    if let ObjectKind::ArrayIterator { done, .. } = &mut self.realm.objects[index].kind {
+                    if let ObjectKind::ArrayIterator { done, .. } =
+                        &mut self.realm.objects[index].kind
+                    {
                         *done = true;
                     }
                     return self.iter_result(Value::Undefined, true);
                 }
-                if let ObjectKind::ArrayIterator { index: stored, .. } = &mut self.realm.objects[index].kind {
+                if let ObjectKind::ArrayIterator { index: stored, .. } =
+                    &mut self.realm.objects[index].kind
+                {
                     *stored = position + 1;
                 }
                 let value = match mode {
@@ -203,14 +215,16 @@ impl Evaluator<'_> {
                     }
                     other => self.to_text(other)?,
                 };
-                self.realm.new_object(ObjectKind::StringIterator { text, position: 0 })
+                self.realm
+                    .new_object(ObjectKind::StringIterator { text, position: 0 })
             }
             Native::StringIteratorNext => {
                 let Value::Object(id) = &this else {
                     return Err(Error::type_error("not a string iterator"));
                 };
                 let index = self.realm.check_object(*id)?;
-                let ObjectKind::StringIterator { text, position } = &mut self.realm.objects[index].kind
+                let ObjectKind::StringIterator { text, position } =
+                    &mut self.realm.objects[index].kind
                 else {
                     return Err(Error::type_error("not a string iterator"));
                 };
@@ -223,7 +237,9 @@ impl Evaluator<'_> {
                     None => self.iter_result(Value::Undefined, true),
                 }
             }
-            other => Err(Error::type_error(format_args!("{other:?} is not an iterator function"))),
+            other => Err(Error::type_error(format_args!(
+                "{other:?} is not an iterator function"
+            ))),
         }
     }
 }

@@ -10,7 +10,14 @@ impl Fixture {
     /// Fetches a fixture URL with curl and returns the body.
     fn curl_text(&self, path: &str) -> String {
         let output = Command::new("/usr/bin/curl")
-            .args(["--disable", "--silent", "--fail", "--noproxy", "*", "--cacert"])
+            .args([
+                "--disable",
+                "--silent",
+                "--fail",
+                "--noproxy",
+                "*",
+                "--cacert",
+            ])
             .arg(&self.ca_pem)
             .arg(self.url(path))
             .output()
@@ -83,7 +90,10 @@ fn timed(manager: &Manager, fixture: &Fixture, path: &str) -> (Duration, Info) {
 /// Numbers of one saved `"segments"` entry in the list file: [(start, pos, end), ...].
 fn saved_segments(state: &Path) -> Vec<(i64, i64, i64)> {
     let text = std::fs::read_to_string(state).expect("state");
-    let after = text.split("\"segments\"").nth(1).expect("segments in the saved list");
+    let after = text
+        .split("\"segments\"")
+        .nth(1)
+        .expect("segments in the saved list");
     let list = &after[after.find('[').expect("[")..];
     let mut depth = 0;
     let mut end = list.len();
@@ -105,7 +115,10 @@ fn saved_segments(state: &Path) -> Vec<(i64, i64, i64)> {
         .filter(|piece| !piece.is_empty())
         .map(|piece| piece.parse().expect("number"))
         .collect();
-    numbers.chunks(3).map(|piece| (piece[0], piece[1], piece[2])).collect()
+    numbers
+        .chunks(3)
+        .map(|piece| (piece[0], piece[1], piece[2]))
+        .collect()
 }
 
 #[test]
@@ -113,22 +126,36 @@ fn four_connections_download_about_three_times_faster_than_one() {
     let fixture = Fixture::start();
     let size = 4_000_000;
     // Every connection is held to 1 MB/s, like a server that limits each stream.
-    let path = |name: &str| format!("/file/{size}?rate=1000000&cd=attachment%3B%20filename%3D{name}");
+    let path =
+        |name: &str| format!("/file/{size}?rate=1000000&cd=attachment%3B%20filename%3D{name}");
 
     let single_directory = TempDir::new("one-connection");
     let single = quick_manager(&fixture, &single_directory, 1);
     let (one, info) = timed(&single, &fixture, &path("single.bin"));
     assert_eq!(info.received, size as i64);
-    assert_eq!(std::fs::read(single_directory.join("single.bin")).expect("read"), expected(size));
-    assert!(fixture.ranges("/file/").iter().all(Option::is_none), "one connection sends no Range");
+    assert_eq!(
+        std::fs::read(single_directory.join("single.bin")).expect("read"),
+        expected(size)
+    );
+    assert!(
+        fixture.ranges("/file/").iter().all(Option::is_none),
+        "one connection sends no Range"
+    );
 
     fixture.reset_stats();
     let directory = TempDir::new("four-connections");
     let manager = quick_manager(&fixture, &directory, 4);
     let (four, info) = timed(&manager, &fixture, &path("segmented.bin"));
     assert_eq!(info.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("segmented.bin")).expect("read"), expected(size));
-    assert_eq!(directory.files(), ["segmented.bin"], "no partial file is left behind");
+    assert_eq!(
+        std::fs::read(directory.join("segmented.bin")).expect("read"),
+        expected(size)
+    );
+    assert_eq!(
+        directory.files(),
+        ["segmented.bin"],
+        "no partial file is left behind"
+    );
     assert!(info.quarantined);
 
     let speedup = one.as_secs_f64() / four.as_secs_f64();
@@ -139,11 +166,27 @@ fn four_connections_download_about_three_times_faster_than_one() {
         four.as_secs_f64(),
         size as f64 / four.as_secs_f64() / 1e6,
     );
-    assert!(speedup >= 2.5, "4 connections at 1 MB/s each took {four:?} against {one:?} for one");
-    assert!(one.as_secs_f64() >= 3.5, "the throttle did not hold the single stream to 1 MB/s: {one:?}");
-    assert!(fixture.max_active() >= 3, "the server never saw parallel connections");
-    let ranged: Vec<_> = fixture.ranges("segmented.bin").into_iter().flatten().collect();
-    assert!(ranged.len() >= 3, "the other pieces were not requested with Range: {ranged:?}");
+    assert!(
+        speedup >= 2.5,
+        "4 connections at 1 MB/s each took {four:?} against {one:?} for one"
+    );
+    assert!(
+        one.as_secs_f64() >= 3.5,
+        "the throttle did not hold the single stream to 1 MB/s: {one:?}"
+    );
+    assert!(
+        fixture.max_active() >= 3,
+        "the server never saw parallel connections"
+    );
+    let ranged: Vec<_> = fixture
+        .ranges("segmented.bin")
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        ranged.len() >= 3,
+        "the other pieces were not requested with Range: {ranged:?}"
+    );
 }
 
 #[test]
@@ -153,7 +196,12 @@ fn reports_aggregate_speed_eta_and_connections_while_segmented() {
     let manager = quick_manager(&fixture, &directory, 4);
     let size = 6_000_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dagg.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dagg.bin"
+            )),
+            None,
+        )
         .expect("start");
 
     let began = Instant::now();
@@ -177,17 +225,33 @@ fn reports_aggregate_speed_eta_and_connections_while_segmented() {
     });
     let finished = began.elapsed();
 
-    assert!(peak_connections >= 3, "connections never reached 3: {peak_connections}");
-    assert!(peak_segments >= 3, "segments never reached 3: {peak_segments}");
+    assert!(
+        peak_connections >= 3,
+        "connections never reached 3: {peak_connections}"
+    );
+    assert!(
+        peak_segments >= 3,
+        "segments never reached 3: {peak_segments}"
+    );
     // The meter adds up every connection: about 4 MB/s, not the 1 MB/s of one of them.
     assert!(peak_speed > 2.5e6, "aggregate speed was only {peak_speed}");
-    assert!(peak_speed < 5.5e6, "aggregate speed is too high: {peak_speed}");
+    assert!(
+        peak_speed < 5.5e6,
+        "aggregate speed is too high: {peak_speed}"
+    );
     let (at, sample) = middle.expect("a sample from the middle of the transfer");
     let remaining = (size - sample.received) as f64;
-    assert!(sample.eta_seconds > 0.0, "no ETA in the middle of a transfer");
+    assert!(
+        sample.eta_seconds > 0.0,
+        "no ETA in the middle of a transfer"
+    );
     // ETA is the remaining bytes over the aggregate speed...
     let implied = remaining / sample.bytes_per_second;
-    assert!((sample.eta_seconds - implied).abs() / implied < 0.2, "{} vs {implied}", sample.eta_seconds);
+    assert!(
+        (sample.eta_seconds - implied).abs() / implied < 0.2,
+        "{} vs {implied}",
+        sample.eta_seconds
+    );
     // ... and it lands close to what really remained.
     let real = (finished - at).as_secs_f64();
     assert!(
@@ -196,7 +260,11 @@ fn reports_aggregate_speed_eta_and_connections_while_segmented() {
         sample.eta_seconds
     );
     let done = manager.info(&id).expect("info");
-    assert_eq!((done.connections, done.segments), (0, 0), "a finished download holds no connections");
+    assert_eq!(
+        (done.connections, done.segments),
+        (0, 0),
+        "a finished download holds no connections"
+    );
 }
 
 #[test]
@@ -212,15 +280,27 @@ fn an_idle_connection_steals_from_a_slow_piece() {
         &format!("/file/{size}?rate=2000000&rate0=250000&cd=attachment%3B%20filename%3Dsteal.bin"),
     );
     assert_eq!(info.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("steal.bin")).expect("read"), expected(size));
-    assert!(took.as_secs_f64() < 2.8, "the slow piece was not shared: {took:?}");
+    assert_eq!(
+        std::fs::read(directory.join("steal.bin")).expect("read"),
+        expected(size)
+    );
+    assert!(
+        took.as_secs_f64() < 2.8,
+        "the slow piece was not shared: {took:?}"
+    );
 
     // Three other pieces plus at least one piece cut out of the slow first one.
-    let starts: std::collections::BTreeSet<u64> =
-        fixture.ranges("steal.bin").into_iter().flatten().map(|(first, _)| first).collect();
+    let starts: std::collections::BTreeSet<u64> = fixture
+        .ranges("steal.bin")
+        .into_iter()
+        .flatten()
+        .map(|(first, _)| first)
+        .collect();
     assert!(starts.len() >= 4, "no piece was stolen: {starts:?}");
     assert!(
-        starts.iter().any(|start| *start > 0 && *start < size as u64 / 4),
+        starts
+            .iter()
+            .any(|start| *start > 0 && *start < size as u64 / 4),
         "nothing was taken from inside the first piece: {starts:?}"
     );
 }
@@ -235,13 +315,21 @@ fn dropped_connections_are_retried_piece_by_piece() {
     let (_, info) = timed(
         &manager,
         &fixture,
-        &format!("/file/{size}?rate=2000000&dropranged=2:100000&cd=attachment%3B%20filename%3Ddrop.bin"),
+        &format!(
+            "/file/{size}?rate=2000000&dropranged=2:100000&cd=attachment%3B%20filename%3Ddrop.bin"
+        ),
     );
     assert_eq!(info.state, State::Completed);
-    assert_eq!(std::fs::read(directory.join("drop.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("drop.bin")).expect("read"),
+        expected(size)
+    );
     let ranged: Vec<_> = fixture.ranges("drop.bin").into_iter().flatten().collect();
     // Three other pieces, plus a request that resumes each dropped piece where it stopped.
-    assert!(ranged.len() >= 5, "dropped pieces were not asked for again: {ranged:?}");
+    assert!(
+        ranged.len() >= 5,
+        "dropped pieces were not asked for again: {ranged:?}"
+    );
     // Pieces start on 4 KiB boundaries; a request that continues a dropped piece does not.
     assert!(
         ranged.iter().any(|(first, _)| first % 4096 != 0),
@@ -262,9 +350,16 @@ fn a_server_that_pushes_back_with_503_is_asked_again_later() {
         &format!("/file/{size}?rate=2000000&fail503=2&cd=attachment%3B%20filename%3Dbusy.bin"),
     );
     assert_eq!(info.state, State::Completed);
-    assert_eq!(std::fs::read(directory.join("busy.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("busy.bin")).expect("read"),
+        expected(size)
+    );
     // Retry-After: 1 second was honoured before the pieces were requested again.
-    assert!(began.elapsed() >= Duration::from_millis(900), "{:?}", began.elapsed());
+    assert!(
+        began.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        began.elapsed()
+    );
     let ranged: Vec<_> = fixture.ranges("busy.bin").into_iter().flatten().collect();
     assert!(ranged.len() >= 3, "{ranged:?}");
 }
@@ -290,10 +385,25 @@ fn expect_single_stream_fallback(query: &str, name: &str) {
     );
     assert_eq!(directory.files(), [format!("{name}.bin")]);
     let ranges = fixture.ranges(&format!("{name}.bin"));
-    assert!(ranges.iter().any(Option::is_some), "segmenting was never tried: {ranges:?}");
-    assert_eq!(ranges.first(), Some(&None), "the first request carries no Range");
-    assert_eq!(ranges.last(), Some(&None), "the file was fetched again on one stream: {ranges:?}");
-    assert_eq!(ranges.iter().filter(|range| range.is_none()).count(), 2, "{ranges:?}");
+    assert!(
+        ranges.iter().any(Option::is_some),
+        "segmenting was never tried: {ranges:?}"
+    );
+    assert_eq!(
+        ranges.first(),
+        Some(&None),
+        "the first request carries no Range"
+    );
+    assert_eq!(
+        ranges.last(),
+        Some(&None),
+        "the file was fetched again on one stream: {ranges:?}"
+    );
+    assert_eq!(
+        ranges.iter().filter(|range| range.is_none()).count(),
+        2,
+        "{ranges:?}"
+    );
 }
 
 #[test]
@@ -322,19 +432,26 @@ fn only_servers_that_can_prove_the_file_is_the_same_get_segmented() {
     let manager = quick_manager(&fixture, &directory, 4);
     let size = 3_000_000;
     for (name, query) in [
-        ("noranges", "ranges=0"),                 // no Accept-Ranges
-        ("weak", "weak=1"),                       // a weak ETag proves nothing about bytes
-        ("lmonly", "etag=0&lm=1"),                // Last-Modified only
-        ("chunked", "chunked=1"),                 // no Content-Length
-        ("small", "x=1"),                         // below the threshold, see below
+        ("noranges", "ranges=0"),  // no Accept-Ranges
+        ("weak", "weak=1"),        // a weak ETag proves nothing about bytes
+        ("lmonly", "etag=0&lm=1"), // Last-Modified only
+        ("chunked", "chunked=1"),  // no Content-Length
+        ("small", "x=1"),          // below the threshold, see below
     ] {
         let length = if name == "small" { 500_000 } else { size };
         let path = format!("/file/{length}?{query}&cd=attachment%3B%20filename%3D{name}.bin");
         let (_, info) = timed(&manager, &fixture, &path);
         assert_eq!(info.state, State::Completed, "{name}");
-        assert_eq!(std::fs::read(directory.join(&format!("{name}.bin"))).expect("read"), expected(length), "{name}");
+        assert_eq!(
+            std::fs::read(directory.join(&format!("{name}.bin"))).expect("read"),
+            expected(length),
+            "{name}"
+        );
         assert!(
-            fixture.ranges(&format!("{name}.bin")).iter().all(Option::is_none),
+            fixture
+                .ranges(&format!("{name}.bin"))
+                .iter()
+                .all(Option::is_none),
             "{name} must stay on one stream: {:?}",
             fixture.ranges(&format!("{name}.bin"))
         );
@@ -348,7 +465,12 @@ fn the_per_host_limit_caps_connections_across_the_download() {
     let manager = manager_with(&fixture, &directory, None, 8, 3, 128 * 1024);
     let size = 6_000_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dhost.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dhost.bin"
+            )),
+            None,
+        )
         .expect("start");
     let mut peak = 0;
     wait_until("completion", || {
@@ -359,8 +481,15 @@ fn the_per_host_limit_caps_connections_across_the_download() {
     });
     assert_eq!(peak, 3, "three connections were allowed and wanted");
     // A cancelled connection can still be winding down on the server for a few milliseconds.
-    assert!(fixture.max_active() <= 4, "server saw {} at once", fixture.max_active());
-    assert_eq!(std::fs::read(directory.join("host.bin")).expect("read"), expected(size));
+    assert!(
+        fixture.max_active() <= 4,
+        "server saw {} at once",
+        fixture.max_active()
+    );
+    assert_eq!(
+        std::fs::read(directory.join("host.bin")).expect("read"),
+        expected(size)
+    );
 }
 
 #[test]
@@ -370,7 +499,12 @@ fn pausing_and_resuming_a_segmented_download_continues_every_piece() {
     let manager = quick_manager(&fixture, &directory, 4);
     let size = 4_000_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dseg.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dseg.bin"
+            )),
+            None,
+        )
         .expect("start");
     wait_for_bytes(&manager, &id, 1_200_000);
     assert!(manager.pause(&id));
@@ -379,24 +513,46 @@ fn pausing_and_resuming_a_segmented_download_continues_every_piece() {
     assert!(paused.resumable);
     assert_eq!(paused.connections, 0);
     // The file already has its full size (sparse); progress is counted from the pieces.
-    assert_eq!(partial_size(&directory.join("seg.bin.download")), size as u64);
+    assert_eq!(
+        partial_size(&directory.join("seg.bin.download")),
+        size as u64
+    );
     assert!(paused.received >= 1_200_000 && paused.received < size as i64);
     std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(manager.info(&id).expect("info").received, paused.received, "nothing arrives while paused");
+    assert_eq!(
+        manager.info(&id).expect("info").received,
+        paused.received,
+        "nothing arrives while paused"
+    );
 
     let before = fixture.requests().len();
     assert!(manager.resume(&id));
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("seg.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("seg.bin")).expect("read"),
+        expected(size)
+    );
     // Resuming asked only for what was missing, each piece from where it stopped, guarded by If-Range.
     let after: Vec<String> = fixture.requests().into_iter().skip(before).collect();
-    assert!(!after.is_empty() && after.iter().all(|line| line.contains("range=bytes=")), "{after:?}");
-    assert!(after.iter().all(|line| line.contains("if-range=\"fixture-")), "{after:?}");
+    assert!(
+        !after.is_empty() && after.iter().all(|line| line.contains("range=bytes=")),
+        "{after:?}"
+    );
+    assert!(
+        after
+            .iter()
+            .all(|line| line.contains("if-range=\"fixture-")),
+        "{after:?}"
+    );
     let refetched: u64 = after
         .iter()
         .filter_map(|line| {
-            let range = line.split("range=bytes=").nth(1)?.split_whitespace().next()?;
+            let range = line
+                .split("range=bytes=")
+                .nth(1)?
+                .split_whitespace()
+                .next()?;
             let (first, last) = range.split_once('-')?;
             Some(last.parse::<u64>().ok()? + 1 - first.parse::<u64>().ok()?)
         })
@@ -430,25 +586,51 @@ fn resumes_in_the_middle_of_each_piece_after_a_relaunch() {
     assert!(pieces.len() >= 4, "{pieces:?}");
     assert_eq!(pieces.first().map(|piece| piece.0), Some(0));
     assert_eq!(pieces.last().map(|piece| piece.2), Some(size as i64));
-    assert!(pieces.windows(2).all(|pair| pair[0].2 == pair[1].0), "pieces must tile the file: {pieces:?}");
+    assert!(
+        pieces.windows(2).all(|pair| pair[0].2 == pair[1].0),
+        "pieces must tile the file: {pieces:?}"
+    );
     let saved: i64 = pieces.iter().map(|(start, pos, _)| pos - start).sum();
-    assert!(pieces.iter().filter(|(_, pos, end)| pos < end && *pos > 0).count() >= 2, "{pieces:?}");
+    assert!(
+        pieces
+            .iter()
+            .filter(|(_, pos, end)| pos < end && *pos > 0)
+            .count()
+            >= 2,
+        "{pieces:?}"
+    );
     assert!(saved >= 1_600_000, "saved {saved}");
-    assert!(received_before <= saved, "positions were saved after the last byte counted");
-    assert_eq!(partial_size(&directory.join("relaunch.bin.download")), size as u64);
+    assert!(
+        received_before <= saved,
+        "positions were saved after the last byte counted"
+    );
+    assert_eq!(
+        partial_size(&directory.join("relaunch.bin.download")),
+        size as u64
+    );
 
     let requests_before = fixture.requests().len();
     let manager = manager_with(&fixture, &directory, Some(&state), 4, 6, 256 * 1024);
     let restored = manager.info(&id).expect("the entry survives");
-    assert_eq!(restored.state, State::Paused, "an interrupted transfer comes back paused");
-    assert_eq!(restored.received, saved, "progress is the sum of the pieces, not the file size");
+    assert_eq!(
+        restored.state,
+        State::Paused,
+        "an interrupted transfer comes back paused"
+    );
+    assert_eq!(
+        restored.received, saved,
+        "progress is the sum of the pieces, not the file size"
+    );
     assert!(restored.resumable);
     assert_eq!(restored.total, size as i64);
 
     assert!(manager.resume(&id));
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("relaunch.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("relaunch.bin")).expect("read"),
+        expected(size)
+    );
     assert_eq!(directory.files(), ["relaunch.bin"]);
 
     // After the relaunch every request starts inside a piece at or beyond what that piece had.
@@ -464,13 +646,21 @@ fn resumes_in_the_middle_of_each_piece_after_a_relaunch() {
             .iter()
             .find(|(start, _, end)| (*start as u64) <= *first && *first < *end as u64)
             .unwrap_or_else(|| panic!("{first} is outside every piece {pieces:?}"));
-        assert!(*first >= piece.1 as u64, "re-downloaded bytes {first} already saved at {}", piece.1);
+        assert!(
+            *first >= piece.1 as u64,
+            "re-downloaded bytes {first} already saved at {}",
+            piece.1
+        );
     }
     // Pieces that had work left were asked for at exactly the saved position.
     for (_, pos, end) in pieces.iter().filter(|(_, pos, end)| pos < end) {
         assert!(
-            after.iter().any(|(first, last)| *first == *pos as u64 && *last == *end as u64 - 1)
-                || after.iter().any(|(first, _)| *first >= *pos as u64 && *first < *end as u64),
+            after
+                .iter()
+                .any(|(first, last)| *first == *pos as u64 && *last == *end as u64 - 1)
+                || after
+                    .iter()
+                    .any(|(first, _)| *first >= *pos as u64 && *first < *end as u64),
             "piece at {pos} was not continued: {after:?}"
         );
     }
@@ -487,14 +677,26 @@ fn a_damaged_piece_list_starts_the_download_again_instead_of_trusting_it() {
     {
         let manager = manager_with(&fixture, &directory, Some(&state), 4, 6, 256 * 1024);
         id = manager
-            .start(&fixture.url(&format!("/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Ddamaged.bin")), None)
+            .start(
+                &fixture.url(&format!(
+                    "/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Ddamaged.bin"
+                )),
+                None,
+            )
             .expect("start");
         wait_for_bytes(&manager, &id, 900_000);
     }
     // Make the pieces stop short of the announced length, as a truncated or forged list would.
     let text = std::fs::read_to_string(&state).expect("state");
-    let forged = text.replacen(&format!("\"total\" : {size}"), &format!("\"total\" : {}", size + 4096), 1);
-    assert_ne!(text, forged, "the saved list has the total in the format the test expects");
+    let forged = text.replacen(
+        &format!("\"total\" : {size}"),
+        &format!("\"total\" : {}", size + 4096),
+        1,
+    );
+    assert_ne!(
+        text, forged,
+        "the saved list has the total in the format the test expects"
+    );
     std::fs::write(&state, forged).expect("write");
 
     let manager = manager_with(&fixture, &directory, Some(&state), 4, 6, 256 * 1024);
@@ -505,7 +707,10 @@ fn a_damaged_piece_list_starts_the_download_again_instead_of_trusting_it() {
     assert!(manager.resume(&id));
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("damaged.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("damaged.bin")).expect("read"),
+        expected(size)
+    );
 }
 
 #[test]
@@ -515,7 +720,12 @@ fn cancel_stops_every_connection_and_deletes_the_partial_file() {
     let manager = quick_manager(&fixture, &directory, 4);
     let size = 4_000_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dgone.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?rate=1000000&cd=attachment%3B%20filename%3Dgone.bin"
+            )),
+            None,
+        )
         .expect("start");
     wait_for_bytes(&manager, &id, 600_000);
     assert!(manager.cancel(&id));
@@ -536,7 +746,10 @@ fn the_size_limit_applies_before_any_piece_is_requested() {
     manager.set_fixture_root(&fixture.ca_der);
     manager.set_segment_options(MIB, 256 * 1024, 4, 6);
     let id = manager
-        .start(&fixture.url("/file/4000000?cd=attachment%3B%20filename%3Dbig.bin"), None)
+        .start(
+            &fixture.url("/file/4000000?cd=attachment%3B%20filename%3Dbig.bin"),
+            None,
+        )
         .expect("start");
     let failed = wait_for_state(&manager, &id, State::Failed);
     assert!(failed.error.contains("larger"), "{}", failed.error);
@@ -554,30 +767,46 @@ fn a_piece_that_never_succeeds_fails_the_download_but_keeps_the_pieces_for_a_res
     // Every ranged request is refused with 503: only the original connection can deliver.
     let id = manager
         .start(
-            &fixture.url(&format!("/file/{size}?rate=2000000&fail503=100000&cd=attachment%3B%20filename%3Dgiveup.bin")),
+            &fixture.url(&format!(
+                "/file/{size}?rate=2000000&fail503=100000&cd=attachment%3B%20filename%3Dgiveup.bin"
+            )),
             None,
         )
         .expect("start");
     let failed = wait_for_state(&manager, &id, State::Failed);
     assert!(failed.error.contains("503"), "{}", failed.error);
-    assert!(failed.received > 0 && failed.received < size as i64, "{}", failed.received);
+    assert!(
+        failed.received > 0 && failed.received < size as i64,
+        "{}",
+        failed.received
+    );
     assert!(failed.resumable);
     assert_eq!(failed.connections, 0);
     // The partial file is kept for a resume, at full length.
-    assert_eq!(partial_size(&directory.join("giveup.bin.download")), size as u64);
+    assert_eq!(
+        partial_size(&directory.join("giveup.bin.download")),
+        size as u64
+    );
     // Asked again a bounded number of times, not forever: the pieces gave up.
     let attempts = fixture.ranges("giveup.bin").into_iter().flatten().count();
     assert!(attempts <= 6 * 12, "{attempts} ranged requests");
     let quiet = fixture.requests().len();
     std::thread::sleep(Duration::from_millis(600));
-    assert_eq!(fixture.requests().len(), quiet, "nothing may retry after the download failed");
+    assert_eq!(
+        fixture.requests().len(),
+        quiet,
+        "nothing may retry after the download failed"
+    );
 
     // Once the server recovers, a resume continues the same pieces and finishes the file.
     fixture.curl("/__heal");
     assert!(manager.resume(&id));
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("giveup.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("giveup.bin")).expect("read"),
+        expected(size)
+    );
 }
 
 #[test]
@@ -588,7 +817,9 @@ fn a_file_that_changed_while_paused_is_fetched_again_from_the_start() {
     let size = 3_000_000;
     let id = manager
         .start(
-            &fixture.url(&format!("/file/{size}?rate=1000000&versioned=1&cd=attachment%3B%20filename%3Dchanged.bin")),
+            &fixture.url(&format!(
+                "/file/{size}?rate=1000000&versioned=1&cd=attachment%3B%20filename%3Dchanged.bin"
+            )),
             None,
         )
         .expect("start");
@@ -599,10 +830,17 @@ fn a_file_that_changed_while_paused_is_fetched_again_from_the_start() {
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
     // Not one byte of the old version may be left in the file.
-    assert_eq!(std::fs::read(directory.join("changed.bin")).expect("read"), expected_version(size, 1));
+    assert_eq!(
+        std::fs::read(directory.join("changed.bin")).expect("read"),
+        expected_version(size, 1)
+    );
     let ranges = fixture.ranges("changed.bin");
     assert!(ranges.iter().any(Option::is_some));
-    assert_eq!(ranges.last(), Some(&None), "the new version was fetched on one stream: {ranges:?}");
+    assert_eq!(
+        ranges.last(),
+        Some(&None),
+        "the new version was fetched on one stream: {ranges:?}"
+    );
 }
 
 #[test]
@@ -611,16 +849,36 @@ fn default_settings_segment_files_of_eight_mebibytes_and_more() {
     let directory = TempDir::new("defaults");
     let manager = manager_for(&fixture, &directory);
     let big = 9 * MIB as usize;
-    let (_, info) = timed(&manager, &fixture, &format!("/file/{big}?cd=attachment%3B%20filename%3Dbig.bin"));
+    let (_, info) = timed(
+        &manager,
+        &fixture,
+        &format!("/file/{big}?cd=attachment%3B%20filename%3Dbig.bin"),
+    );
     assert_eq!(info.received, big as i64);
-    assert_eq!(std::fs::read(directory.join("big.bin")).expect("read"), expected(big));
-    assert!(fixture.ranges("big.bin").iter().any(Option::is_some), "9 MiB should be split");
+    assert_eq!(
+        std::fs::read(directory.join("big.bin")).expect("read"),
+        expected(big)
+    );
+    assert!(
+        fixture.ranges("big.bin").iter().any(Option::is_some),
+        "9 MiB should be split"
+    );
 
     let small = 7 * MIB as usize;
-    let (_, info) = timed(&manager, &fixture, &format!("/file/{small}?cd=attachment%3B%20filename%3Dsmall.bin"));
+    let (_, info) = timed(
+        &manager,
+        &fixture,
+        &format!("/file/{small}?cd=attachment%3B%20filename%3Dsmall.bin"),
+    );
     assert_eq!(info.received, small as i64);
-    assert_eq!(std::fs::read(directory.join("small.bin")).expect("read"), expected(small));
-    assert!(fixture.ranges("small.bin").iter().all(Option::is_none), "7 MiB stays on one stream");
+    assert_eq!(
+        std::fs::read(directory.join("small.bin")).expect("read"),
+        expected(small)
+    );
+    assert!(
+        fixture.ranges("small.bin").iter().all(Option::is_none),
+        "7 MiB stays on one stream"
+    );
 }
 
 #[test]
@@ -671,7 +929,11 @@ fn bench_single_versus_segmented_throughput() {
                 let manager = Manager::new(directory.path(), None, 4, 1 << 34);
                 manager.set_fixture_root(&fixture.ca_der);
                 manager.set_segment_options(8 * MIB, MIB, conns as u32, 6);
-                let throttle = if rate > 0 { format!("&rate={rate}") } else { String::new() };
+                let throttle = if rate > 0 {
+                    format!("&rate={rate}")
+                } else {
+                    String::new()
+                };
                 let (took, info) = timed(
                     &manager,
                     &fixture,

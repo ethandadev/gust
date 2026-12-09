@@ -76,7 +76,9 @@ fn zone_name(t: f64) -> String {
         if localtime_r(&seconds, &mut tm).is_null() || tm.zone.is_null() {
             return "UTC".into();
         }
-        std::ffi::CStr::from_ptr(tm.zone).to_string_lossy().into_owned()
+        std::ffi::CStr::from_ptr(tm.zone)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -271,7 +273,11 @@ fn to_iso_string(t: f64) -> String {
     let year = if (0..=9999).contains(&f.year) {
         pad(f.year, 4)
     } else {
-        format!("{}{}", if f.year < 0 { '-' } else { '+' }, pad(f.year.abs(), 6))
+        format!(
+            "{}{}",
+            if f.year < 0 { '-' } else { '+' },
+            pad(f.year.abs(), 6)
+        )
     };
     format!(
         "{year}-{}-{}T{}:{}:{}.{}Z",
@@ -330,7 +336,11 @@ impl Scanner<'_> {
             return None;
         }
         self.position = end;
-        Some(slice.iter().fold(0i64, |acc, digit| acc * 10 + i64::from(digit - b'0')))
+        Some(
+            slice
+                .iter()
+                .fold(0i64, |acc, digit| acc * 10 + i64::from(digit - b'0')),
+        )
     }
 
     fn done(&self) -> bool {
@@ -388,7 +398,8 @@ fn parse_iso(text: &str) -> Option<f64> {
                 }
                 let mut value = 0;
                 for index in 0..3 {
-                    value = value * 10 + digits.get(index).map_or(0, |digit| i64::from(digit - b'0'));
+                    value =
+                        value * 10 + digits.get(index).map_or(0, |digit| i64::from(digit - b'0'));
                 }
                 millisecond = value;
             }
@@ -412,15 +423,37 @@ fn parse_iso(text: &str) -> Option<f64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    if hour > 24 || minute > 59 || second > 59 || (hour == 24 && (minute > 0 || second > 0 || millisecond > 0)) {
+    if hour > 24
+        || minute > 59
+        || second > 59
+        || (hour == 24 && (minute > 0 || second > 0 || millisecond > 0))
+    {
         return None;
     }
-    let days_in_month = [31, if is_leap(year) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days_in_month = [
+        31,
+        if is_leap(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     if day > days_in_month[month as usize - 1] {
         return None;
     }
     let date = days_from_civil(year, month, day) as f64;
-    let time = make_time(hour as f64, minute as f64, second as f64, millisecond as f64);
+    let time = make_time(
+        hour as f64,
+        minute as f64,
+        second as f64,
+        millisecond as f64,
+    );
     let value = make_date(date, time);
     let value = match offset {
         Some(minutes) => value - minutes as f64 * 60_000.0,
@@ -471,7 +504,9 @@ fn parse_informal(text: &str) -> Option<f64> {
                 continue;
             }
         }
-        if DAY_NAMES.iter().any(|name| lower.starts_with(&name.to_ascii_lowercase()))
+        if DAY_NAMES
+            .iter()
+            .any(|name| lower.starts_with(&name.to_ascii_lowercase()))
             && lower.chars().all(|ch| ch.is_ascii_alphabetic())
         {
             continue;
@@ -491,11 +526,15 @@ fn parse_informal(text: &str) -> Option<f64> {
             }
             _ => {}
         }
-        if let Some(rest) = lower.strip_prefix("gmt").or_else(|| lower.strip_prefix("utc")) {
+        if let Some(rest) = lower
+            .strip_prefix("gmt")
+            .or_else(|| lower.strip_prefix("utc"))
+        {
             offset = Some(parse_offset(rest)?);
             continue;
         }
-        if (lower.starts_with('+') || lower.starts_with('-')) && lower.len() >= 5 && year.is_some() {
+        if (lower.starts_with('+') || lower.starts_with('-')) && lower.len() >= 5 && year.is_some()
+        {
             offset = Some(parse_offset(&lower)?);
             continue;
         }
@@ -623,10 +662,12 @@ impl Evaluator<'_> {
             [] => current_time(),
             [single] => {
                 let existing = match single {
-                    Value::Object(id) => match self.realm.objects[self.realm.check_object(*id)?].kind {
-                        ObjectKind::Date(time) => Some(time),
-                        _ => None,
-                    },
+                    Value::Object(id) => {
+                        match self.realm.objects[self.realm.check_object(*id)?].kind {
+                            ObjectKind::Date(time) => Some(time),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 };
                 match existing {
@@ -908,7 +949,9 @@ impl Evaluator<'_> {
             }
             Native::DateToPrimitive => {
                 if !matches!(this, Value::Object(_)) {
-                    return Err(Error::type_error("Date.prototype[Symbol.toPrimitive] requires an object"));
+                    return Err(Error::type_error(
+                        "Date.prototype[Symbol.toPrimitive] requires an object",
+                    ));
                 }
                 let hint = match &argument {
                     Value::String(hint) if hint == "string" || hint == "default" => "string",
@@ -929,9 +972,13 @@ impl Evaluator<'_> {
                         }
                     }
                 }
-                Err(Error::type_error("cannot convert object to primitive value"))
+                Err(Error::type_error(
+                    "cannot convert object to primitive value",
+                ))
             }
-            other => Err(Error::type_error(format_args!("{other:?} is not a date function"))),
+            other => Err(Error::type_error(format_args!(
+                "{other:?} is not a date function"
+            ))),
         }
     }
 }

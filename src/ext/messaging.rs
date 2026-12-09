@@ -114,8 +114,12 @@ pub enum MessagingError {
 impl fmt::Display for MessagingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MessagingError::NoReceiver => f.write_str("Could not establish connection. Receiving end does not exist."),
-            MessagingError::PortClosed => f.write_str("The message port closed before a response was received."),
+            MessagingError::NoReceiver => {
+                f.write_str("Could not establish connection. Receiving end does not exist.")
+            }
+            MessagingError::PortClosed => {
+                f.write_str("The message port closed before a response was received.")
+            }
             MessagingError::UnknownContext => f.write_str("Extension context is no longer valid."),
             MessagingError::MessageTooLarge { size } => {
                 write!(f, "Message length exceeded maximum allowed length ({size} bytes, limit {MAX_MESSAGE_BYTES}).")
@@ -124,7 +128,9 @@ impl fmt::Display for MessagingError {
             MessagingError::TooManyPorts => f.write_str("Too many open ports."),
             MessagingError::TooManyPending => f.write_str("Too many messages awaiting a response."),
             MessagingError::NotAllowed(m) | MessagingError::InvalidArgument(m) => f.write_str(m),
-            MessagingError::DisconnectedPort => f.write_str("Attempting to use a disconnected port object"),
+            MessagingError::DisconnectedPort => {
+                f.write_str("Attempting to use a disconnected port object")
+            }
         }
     }
 }
@@ -144,13 +150,37 @@ pub enum ReplyOutcome {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delivery {
     /// Invoke `onMessage` (or `onMessageExternal`) listeners in `to`.
-    Message { to: ContextId, message_id: MessageId, message: Json, sender: SenderInfo, external: bool },
+    Message {
+        to: ContextId,
+        message_id: MessageId,
+        message: Json,
+        sender: SenderInfo,
+        external: bool,
+    },
     /// Settle the sender's pending `sendMessage` promise or callback.
-    Reply { to: ContextId, message_id: MessageId, outcome: ReplyOutcome },
+    Reply {
+        to: ContextId,
+        message_id: MessageId,
+        outcome: ReplyOutcome,
+    },
     /// Invoke `onConnect` (or `onConnectExternal`) listeners in `to` with a new port.
-    PortConnect { to: ContextId, port: PortId, name: String, sender: SenderInfo, external: bool },
-    PortMessage { to: ContextId, port: PortId, message: Json },
-    PortDisconnect { to: ContextId, port: PortId, error: Option<MessagingError> },
+    PortConnect {
+        to: ContextId,
+        port: PortId,
+        name: String,
+        sender: SenderInfo,
+        external: bool,
+    },
+    PortMessage {
+        to: ContextId,
+        port: PortId,
+        message: Json,
+    },
+    PortDisconnect {
+        to: ContextId,
+        port: PortId,
+        error: Option<MessagingError>,
+    },
 }
 
 #[derive(Debug)]
@@ -215,10 +245,14 @@ impl Router {
             return Err(MessagingError::TooManyContexts);
         }
         if kind != ContextKind::WebPage && ext_id.is_empty() {
-            return Err(MessagingError::InvalidArgument("extension contexts need an extension id".into()));
+            return Err(MessagingError::InvalidArgument(
+                "extension contexts need an extension id".into(),
+            ));
         }
         if kind == ContextKind::ContentScript && tab_id.is_none() {
-            return Err(MessagingError::InvalidArgument("content script contexts need a tab id".into()));
+            return Err(MessagingError::InvalidArgument(
+                "content script contexts need a tab id".into(),
+            ));
         }
         self.next_context += 1;
         let id = ContextId(self.next_context);
@@ -253,8 +287,16 @@ impl Router {
         self.pending.len()
     }
 
-    pub fn set_listener(&mut self, ctx: ContextId, which: Listener, enabled: bool) -> Result<(), MessagingError> {
-        let c = self.contexts.get_mut(&ctx).ok_or(MessagingError::UnknownContext)?;
+    pub fn set_listener(
+        &mut self,
+        ctx: ContextId,
+        which: Listener,
+        enabled: bool,
+    ) -> Result<(), MessagingError> {
+        let c = self
+            .contexts
+            .get_mut(&ctx)
+            .ok_or(MessagingError::UnknownContext)?;
         match which {
             Listener::OnMessage => c.listeners.on_message = enabled,
             Listener::OnConnect => c.listeners.on_connect = enabled,
@@ -267,7 +309,12 @@ impl Router {
     /// The context went away (page unloaded, worker terminated): close its ports
     /// and release any message it was supposed to answer.
     pub fn unregister_context(&mut self, ctx: ContextId) {
-        let owned: Vec<PortId> = self.ports.iter().filter(|(_, p)| p.owner == ctx).map(|(id, _)| *id).collect();
+        let owned: Vec<PortId> = self
+            .ports
+            .iter()
+            .filter(|(_, p)| p.owner == ctx)
+            .map(|(id, _)| *id)
+            .collect();
         for port in owned {
             self.close_port(port, ctx);
         }
@@ -285,7 +332,9 @@ impl Router {
     }
 
     fn sender_info(&self, ctx: &Context) -> SenderInfo {
-        let origin = parse_url(&ctx.url).filter(|u| u.is_hierarchical()).map(|u| u.origin());
+        let origin = parse_url(&ctx.url)
+            .filter(|u| u.is_hierarchical())
+            .map(|u| u.origin());
         SenderInfo {
             ext_id: (!ctx.ext_id.is_empty()).then(|| ctx.ext_id.clone()),
             kind: ctx.kind,
@@ -305,7 +354,12 @@ impl Router {
     }
 
     /// Resolve a target to its receiving contexts (sorted by id) and whether the call is external.
-    fn receivers(&self, from: &Context, target: &Target, connect: bool) -> Result<(Vec<ContextId>, bool), MessagingError> {
+    fn receivers(
+        &self,
+        from: &Context,
+        target: &Target,
+        connect: bool,
+    ) -> Result<(Vec<ContextId>, bool), MessagingError> {
         let has_listener = |c: &Context, external: bool| match (connect, external) {
             (false, false) => c.listeners.on_message,
             (true, false) => c.listeners.on_connect,
@@ -325,7 +379,10 @@ impl Router {
                     .filter(|c| {
                         c.ext_id == from.ext_id
                             && c.id != from.id
-                            && matches!(c.kind, ContextKind::Background | ContextKind::ExtensionPage)
+                            && matches!(
+                                c.kind,
+                                ContextKind::Background | ContextKind::ExtensionPage
+                            )
                             && has_listener(c, false)
                     })
                     .map(|c| c.id)
@@ -333,7 +390,10 @@ impl Router {
                 Ok((list, false))
             }
             Target::Tab { tab_id, frame_id } => {
-                if !matches!(from.kind, ContextKind::Background | ContextKind::ExtensionPage) {
+                if !matches!(
+                    from.kind,
+                    ContextKind::Background | ContextKind::ExtensionPage
+                ) {
                     return Err(MessagingError::NotAllowed(
                         "tabs.sendMessage is only available to extension pages.".into(),
                     ));
@@ -367,7 +427,10 @@ impl Router {
                     .values()
                     .filter(|c| {
                         &c.ext_id == target_id
-                            && matches!(c.kind, ContextKind::Background | ContextKind::ExtensionPage)
+                            && matches!(
+                                c.kind,
+                                ContextKind::Background | ContextKind::ExtensionPage
+                            )
                             && has_listener(c, true)
                     })
                     .map(|c| c.id)
@@ -377,7 +440,11 @@ impl Router {
         }
     }
 
-    fn check_external_allowed(&self, from: &Context, target_id: &str) -> Result<(), MessagingError> {
+    fn check_external_allowed(
+        &self,
+        from: &Context,
+        target_id: &str,
+    ) -> Result<(), MessagingError> {
         let policy = self.external_policy.get(target_id);
         let denied = || {
             Err(MessagingError::NotAllowed(format!(
@@ -406,9 +473,18 @@ impl Router {
 
     /// `runtime.sendMessage` / `tabs.sendMessage`. Errors are returned synchronously so the
     /// caller can reject on its own microtask; on success a [`Delivery::Reply`] follows later.
-    pub fn send_message(&mut self, from: ContextId, target: Target, message: Json) -> Result<MessageId, MessagingError> {
+    pub fn send_message(
+        &mut self,
+        from: ContextId,
+        target: Target,
+        message: Json,
+    ) -> Result<MessageId, MessagingError> {
         Self::check_size(&message)?;
-        let sender_ctx = self.contexts.get(&from).ok_or(MessagingError::UnknownContext)?.clone();
+        let sender_ctx = self
+            .contexts
+            .get(&from)
+            .ok_or(MessagingError::UnknownContext)?
+            .clone();
         let (receivers, external) = self.receivers(&sender_ctx, &target, false)?;
         if receivers.is_empty() {
             return Err(MessagingError::NoReceiver);
@@ -428,13 +504,23 @@ impl Router {
                 external,
             });
         }
-        self.pending.insert(id, Pending { sender: from, awaiting: receivers.into_iter().collect() });
+        self.pending.insert(
+            id,
+            Pending {
+                sender: from,
+                awaiting: receivers.into_iter().collect(),
+            },
+        );
         Ok(id)
     }
 
     /// A listener called `sendResponse(value)` (or returned a promise that resolved).
     pub fn respond(&mut self, message: MessageId, by: ContextId, response: Json) {
-        if self.pending.get(&message).is_some_and(|p| p.awaiting.contains(&by)) {
+        if self
+            .pending
+            .get(&message)
+            .is_some_and(|p| p.awaiting.contains(&by))
+        {
             if let Some(p) = self.pending.remove(&message) {
                 self.outbox.push(Delivery::Reply {
                     to: p.sender,
@@ -457,15 +543,28 @@ impl Router {
         };
         if done {
             if let Some(p) = self.pending.remove(&message) {
-                self.outbox.push(Delivery::Reply { to: p.sender, message_id: message, outcome: ReplyOutcome::NoResponse });
+                self.outbox.push(Delivery::Reply {
+                    to: p.sender,
+                    message_id: message,
+                    outcome: ReplyOutcome::NoResponse,
+                });
             }
         }
     }
 
     /// `runtime.connect` / `tabs.connect`. Like Chrome, a connection with no receiver still
     /// returns a port; it disconnects asynchronously with an error.
-    pub fn connect(&mut self, from: ContextId, target: Target, name: &str) -> Result<PortId, MessagingError> {
-        let sender_ctx = self.contexts.get(&from).ok_or(MessagingError::UnknownContext)?.clone();
+    pub fn connect(
+        &mut self,
+        from: ContextId,
+        target: Target,
+        name: &str,
+    ) -> Result<PortId, MessagingError> {
+        let sender_ctx = self
+            .contexts
+            .get(&from)
+            .ok_or(MessagingError::UnknownContext)?
+            .clone();
         let (receivers, external) = self.receivers(&sender_ctx, &target, true)?;
         if self.ports.len() + receivers.len() + 1 > MAX_OPEN_PORTS {
             return Err(MessagingError::TooManyPorts);
@@ -482,13 +581,27 @@ impl Router {
             });
             return Ok(sender_port);
         }
-        self.ports.insert(sender_port, Port { channel: channel_id, owner: from, is_sender: true });
+        self.ports.insert(
+            sender_port,
+            Port {
+                channel: channel_id,
+                owner: from,
+                is_sender: true,
+            },
+        );
         let sender = self.sender_info(&sender_ctx);
         let mut receiver_ports = BTreeSet::new();
         for to in receivers {
             self.next_port += 1;
             let port = PortId(self.next_port);
-            self.ports.insert(port, Port { channel: channel_id, owner: to, is_sender: false });
+            self.ports.insert(
+                port,
+                Port {
+                    channel: channel_id,
+                    owner: to,
+                    is_sender: false,
+                },
+            );
             receiver_ports.insert(port);
             self.outbox.push(Delivery::PortConnect {
                 to,
@@ -498,26 +611,51 @@ impl Router {
                 external,
             });
         }
-        self.channels.insert(channel_id, Channel { sender_port, receivers: receiver_ports });
+        self.channels.insert(
+            channel_id,
+            Channel {
+                sender_port,
+                receivers: receiver_ports,
+            },
+        );
         Ok(sender_port)
     }
 
-    pub fn post_message(&mut self, port: PortId, from: ContextId, message: Json) -> Result<(), MessagingError> {
+    pub fn post_message(
+        &mut self,
+        port: PortId,
+        from: ContextId,
+        message: Json,
+    ) -> Result<(), MessagingError> {
         Self::check_size(&message)?;
-        let info = self.ports.get(&port).ok_or(MessagingError::DisconnectedPort)?;
+        let info = self
+            .ports
+            .get(&port)
+            .ok_or(MessagingError::DisconnectedPort)?;
         if info.owner != from {
             return Err(MessagingError::DisconnectedPort);
         }
-        let channel = self.channels.get(&info.channel).ok_or(MessagingError::DisconnectedPort)?;
+        let channel = self
+            .channels
+            .get(&info.channel)
+            .ok_or(MessagingError::DisconnectedPort)?;
         if info.is_sender {
             for receiver in &channel.receivers {
                 let to = self.ports[receiver].owner;
-                self.outbox.push(Delivery::PortMessage { to, port: *receiver, message: message.clone() });
+                self.outbox.push(Delivery::PortMessage {
+                    to,
+                    port: *receiver,
+                    message: message.clone(),
+                });
             }
         } else {
             let sender_port = channel.sender_port;
             let to = self.ports[&sender_port].owner;
-            self.outbox.push(Delivery::PortMessage { to, port: sender_port, message });
+            self.outbox.push(Delivery::PortMessage {
+                to,
+                port: sender_port,
+                message,
+            });
         }
         Ok(())
     }
@@ -530,14 +668,22 @@ impl Router {
     }
 
     fn close_port(&mut self, port: PortId, _by: ContextId) {
-        let Some(info) = self.ports.remove(&port) else { return };
-        let Some(channel) = self.channels.get_mut(&info.channel) else { return };
+        let Some(info) = self.ports.remove(&port) else {
+            return;
+        };
+        let Some(channel) = self.channels.get_mut(&info.channel) else {
+            return;
+        };
         if info.is_sender {
             let receivers = std::mem::take(&mut channel.receivers);
             self.channels.remove(&info.channel);
             for receiver in receivers {
                 if let Some(p) = self.ports.remove(&receiver) {
-                    self.outbox.push(Delivery::PortDisconnect { to: p.owner, port: receiver, error: None });
+                    self.outbox.push(Delivery::PortDisconnect {
+                        to: p.owner,
+                        port: receiver,
+                        error: None,
+                    });
                 }
             }
         } else {
@@ -546,7 +692,11 @@ impl Router {
                 let sender_port = channel.sender_port;
                 self.channels.remove(&info.channel);
                 if let Some(p) = self.ports.remove(&sender_port) {
-                    self.outbox.push(Delivery::PortDisconnect { to: p.owner, port: sender_port, error: None });
+                    self.outbox.push(Delivery::PortDisconnect {
+                        to: p.owner,
+                        port: sender_port,
+                        error: None,
+                    });
                 }
             }
         }
@@ -575,15 +725,53 @@ mod tests {
 
     fn world() -> World {
         let mut r = Router::new();
-        let bg = r.register_context(EXT, ContextKind::Background, None, None, "chrome-extension://ext-a/bg.js").unwrap();
-        let popup = r.register_context(EXT, ContextKind::ExtensionPage, None, None, "chrome-extension://ext-a/popup.html").unwrap();
-        let cs1 = r.register_context(EXT, ContextKind::ContentScript, Some(1), Some(0), "https://a.com/page").unwrap();
-        let cs2 = r.register_context(EXT, ContextKind::ContentScript, Some(1), Some(7), "https://ads.com/frame").unwrap();
+        let bg = r
+            .register_context(
+                EXT,
+                ContextKind::Background,
+                None,
+                None,
+                "chrome-extension://ext-a/bg.js",
+            )
+            .unwrap();
+        let popup = r
+            .register_context(
+                EXT,
+                ContextKind::ExtensionPage,
+                None,
+                None,
+                "chrome-extension://ext-a/popup.html",
+            )
+            .unwrap();
+        let cs1 = r
+            .register_context(
+                EXT,
+                ContextKind::ContentScript,
+                Some(1),
+                Some(0),
+                "https://a.com/page",
+            )
+            .unwrap();
+        let cs2 = r
+            .register_context(
+                EXT,
+                ContextKind::ContentScript,
+                Some(1),
+                Some(7),
+                "https://ads.com/frame",
+            )
+            .unwrap();
         for ctx in [bg, popup, cs1, cs2] {
             r.set_listener(ctx, Listener::OnMessage, true).unwrap();
             r.set_listener(ctx, Listener::OnConnect, true).unwrap();
         }
-        World { router: r, bg, popup, cs1, cs2 }
+        World {
+            router: r,
+            bg,
+            popup,
+            cs1,
+            cs2,
+        }
     }
 
     fn s(text: &str) -> Json {
@@ -593,7 +781,10 @@ mod tests {
     #[test]
     fn runtime_message_reaches_other_extension_pages_not_content_scripts_or_self() {
         let mut w = world();
-        let id = w.router.send_message(w.cs1, Target::Runtime, s("hi")).unwrap();
+        let id = w
+            .router
+            .send_message(w.cs1, Target::Runtime, s("hi"))
+            .unwrap();
         let out = w.router.drain();
         let targets: Vec<ContextId> = out
             .iter()
@@ -604,7 +795,13 @@ mod tests {
             .collect();
         assert_eq!(targets, vec![w.bg, w.popup]); // deterministic: ascending context id
         match &out[0] {
-            Delivery::Message { message_id, sender, message, external, .. } => {
+            Delivery::Message {
+                message_id,
+                sender,
+                message,
+                external,
+                ..
+            } => {
                 assert_eq!(*message_id, id);
                 assert_eq!(message, &s("hi"));
                 assert!(!external);
@@ -617,7 +814,9 @@ mod tests {
             _ => unreachable!(),
         }
         // From the background, the popup is the only target (a context never receives its own message).
-        w.router.send_message(w.bg, Target::Runtime, s("x")).unwrap();
+        w.router
+            .send_message(w.bg, Target::Runtime, s("x"))
+            .unwrap();
         let out = w.router.drain();
         assert_eq!(out.len(), 1);
         assert!(matches!(&out[0], Delivery::Message { to, .. } if *to == w.popup));
@@ -626,24 +825,44 @@ mod tests {
     #[test]
     fn first_response_wins_and_later_ones_are_ignored() {
         let mut w = world();
-        let id = w.router.send_message(w.cs1, Target::Runtime, s("q")).unwrap();
+        let id = w
+            .router
+            .send_message(w.cs1, Target::Runtime, s("q"))
+            .unwrap();
         w.router.drain();
         w.router.respond(id, w.popup, s("from popup"));
         w.router.respond(id, w.bg, s("too late"));
         let out = w.router.drain();
-        assert_eq!(out, vec![Delivery::Reply { to: w.cs1, message_id: id, outcome: ReplyOutcome::Response(s("from popup")) }]);
+        assert_eq!(
+            out,
+            vec![Delivery::Reply {
+                to: w.cs1,
+                message_id: id,
+                outcome: ReplyOutcome::Response(s("from popup"))
+            }]
+        );
         assert_eq!(w.router.pending_count(), 0);
     }
 
     #[test]
     fn no_response_once_every_listener_declined() {
         let mut w = world();
-        let id = w.router.send_message(w.cs1, Target::Runtime, s("q")).unwrap();
+        let id = w
+            .router
+            .send_message(w.cs1, Target::Runtime, s("q"))
+            .unwrap();
         w.router.drain();
         w.router.decline(id, w.bg);
         assert!(w.router.drain().is_empty());
         w.router.decline(id, w.popup);
-        assert_eq!(w.router.drain(), vec![Delivery::Reply { to: w.cs1, message_id: id, outcome: ReplyOutcome::NoResponse }]);
+        assert_eq!(
+            w.router.drain(),
+            vec![Delivery::Reply {
+                to: w.cs1,
+                message_id: id,
+                outcome: ReplyOutcome::NoResponse
+            }]
+        );
         // A late response after resolution is ignored.
         w.router.respond(id, w.bg, s("late"));
         assert!(w.router.drain().is_empty());
@@ -652,7 +871,10 @@ mod tests {
     #[test]
     fn response_from_a_context_that_was_not_asked_is_ignored() {
         let mut w = world();
-        let id = w.router.send_message(w.bg, Target::Runtime, s("q")).unwrap();
+        let id = w
+            .router
+            .send_message(w.bg, Target::Runtime, s("q"))
+            .unwrap();
         w.router.drain();
         w.router.respond(id, w.cs1, s("forged"));
         assert!(w.router.drain().is_empty());
@@ -662,10 +884,15 @@ mod tests {
     #[test]
     fn no_receiver_is_an_error() {
         let mut r = Router::new();
-        let bg = r.register_context(EXT, ContextKind::Background, None, None, "").unwrap();
+        let bg = r
+            .register_context(EXT, ContextKind::Background, None, None, "")
+            .unwrap();
         let e = r.send_message(bg, Target::Runtime, s("x")).unwrap_err();
         assert_eq!(e, MessagingError::NoReceiver);
-        assert_eq!(e.to_string(), "Could not establish connection. Receiving end does not exist.");
+        assert_eq!(
+            e.to_string(),
+            "Could not establish connection. Receiving end does not exist."
+        );
         assert!(r.drain().is_empty());
         assert_eq!(r.pending_count(), 0);
     }
@@ -673,8 +900,12 @@ mod tests {
     #[test]
     fn listener_must_be_registered() {
         let mut w = world();
-        w.router.set_listener(w.popup, Listener::OnMessage, false).unwrap();
-        w.router.send_message(w.cs1, Target::Runtime, s("x")).unwrap();
+        w.router
+            .set_listener(w.popup, Listener::OnMessage, false)
+            .unwrap();
+        w.router
+            .send_message(w.cs1, Target::Runtime, s("x"))
+            .unwrap();
         let out = w.router.drain();
         assert_eq!(out.len(), 1);
         assert!(matches!(&out[0], Delivery::Message { to, .. } if *to == w.bg));
@@ -683,25 +914,101 @@ mod tests {
     #[test]
     fn tab_messages_reach_content_scripts_by_tab_and_frame() {
         let mut w = world();
-        let other_tab = w.router.register_context(EXT, ContextKind::ContentScript, Some(2), Some(0), "https://b.com/").unwrap();
-        w.router.set_listener(other_tab, Listener::OnMessage, true).unwrap();
-        w.router.send_message(w.bg, Target::Tab { tab_id: 1, frame_id: None }, s("t")).unwrap();
-        let to: Vec<ContextId> = w.router.drain().iter().map(|d| if let Delivery::Message { to, .. } = d { *to } else { panic!() }).collect();
+        let other_tab = w
+            .router
+            .register_context(
+                EXT,
+                ContextKind::ContentScript,
+                Some(2),
+                Some(0),
+                "https://b.com/",
+            )
+            .unwrap();
+        w.router
+            .set_listener(other_tab, Listener::OnMessage, true)
+            .unwrap();
+        w.router
+            .send_message(
+                w.bg,
+                Target::Tab {
+                    tab_id: 1,
+                    frame_id: None,
+                },
+                s("t"),
+            )
+            .unwrap();
+        let to: Vec<ContextId> = w
+            .router
+            .drain()
+            .iter()
+            .map(|d| {
+                if let Delivery::Message { to, .. } = d {
+                    *to
+                } else {
+                    panic!()
+                }
+            })
+            .collect();
         assert_eq!(to, vec![w.cs1, w.cs2]);
-        w.router.send_message(w.bg, Target::Tab { tab_id: 1, frame_id: Some(7) }, s("t")).unwrap();
-        let to: Vec<ContextId> = w.router.drain().iter().map(|d| if let Delivery::Message { to, .. } = d { *to } else { panic!() }).collect();
+        w.router
+            .send_message(
+                w.bg,
+                Target::Tab {
+                    tab_id: 1,
+                    frame_id: Some(7),
+                },
+                s("t"),
+            )
+            .unwrap();
+        let to: Vec<ContextId> = w
+            .router
+            .drain()
+            .iter()
+            .map(|d| {
+                if let Delivery::Message { to, .. } = d {
+                    *to
+                } else {
+                    panic!()
+                }
+            })
+            .collect();
         assert_eq!(to, vec![w.cs2]);
         assert_eq!(
-            w.router.send_message(w.bg, Target::Tab { tab_id: 99, frame_id: None }, s("t")).unwrap_err(),
+            w.router
+                .send_message(
+                    w.bg,
+                    Target::Tab {
+                        tab_id: 99,
+                        frame_id: None
+                    },
+                    s("t")
+                )
+                .unwrap_err(),
             MessagingError::NoReceiver
         );
         assert_eq!(
-            w.router.send_message(w.bg, Target::Tab { tab_id: 1, frame_id: Some(3) }, s("t")).unwrap_err(),
+            w.router
+                .send_message(
+                    w.bg,
+                    Target::Tab {
+                        tab_id: 1,
+                        frame_id: Some(3)
+                    },
+                    s("t")
+                )
+                .unwrap_err(),
             MessagingError::NoReceiver
         );
         // Content scripts cannot use tab targeting.
         assert!(matches!(
-            w.router.send_message(w.cs1, Target::Tab { tab_id: 1, frame_id: None }, s("t")),
+            w.router.send_message(
+                w.cs1,
+                Target::Tab {
+                    tab_id: 1,
+                    frame_id: None
+                },
+                s("t")
+            ),
             Err(MessagingError::NotAllowed(_))
         ));
     }
@@ -709,58 +1016,140 @@ mod tests {
     #[test]
     fn extensions_are_isolated() {
         let mut w = world();
-        let other_bg = w.router.register_context("ext-b", ContextKind::Background, None, None, "").unwrap();
-        w.router.set_listener(other_bg, Listener::OnMessage, true).unwrap();
-        w.router.send_message(w.cs1, Target::Runtime, s("x")).unwrap();
-        assert!(w.router.drain().iter().all(|d| !matches!(d, Delivery::Message { to, .. } if *to == other_bg)));
+        let other_bg = w
+            .router
+            .register_context("ext-b", ContextKind::Background, None, None, "")
+            .unwrap();
+        w.router
+            .set_listener(other_bg, Listener::OnMessage, true)
+            .unwrap();
+        w.router
+            .send_message(w.cs1, Target::Runtime, s("x"))
+            .unwrap();
+        assert!(w
+            .router
+            .drain()
+            .iter()
+            .all(|d| !matches!(d, Delivery::Message { to, .. } if *to == other_bg)));
         // And tab messages do not leak to another extension's content scripts in the same tab.
-        let other_cs = w.router.register_context("ext-b", ContextKind::ContentScript, Some(1), Some(0), "https://a.com/").unwrap();
-        w.router.set_listener(other_cs, Listener::OnMessage, true).unwrap();
-        w.router.send_message(w.bg, Target::Tab { tab_id: 1, frame_id: None }, s("t")).unwrap();
-        assert!(w.router.drain().iter().all(|d| !matches!(d, Delivery::Message { to, .. } if *to == other_cs)));
+        let other_cs = w
+            .router
+            .register_context(
+                "ext-b",
+                ContextKind::ContentScript,
+                Some(1),
+                Some(0),
+                "https://a.com/",
+            )
+            .unwrap();
+        w.router
+            .set_listener(other_cs, Listener::OnMessage, true)
+            .unwrap();
+        w.router
+            .send_message(
+                w.bg,
+                Target::Tab {
+                    tab_id: 1,
+                    frame_id: None,
+                },
+                s("t"),
+            )
+            .unwrap();
+        assert!(w
+            .router
+            .drain()
+            .iter()
+            .all(|d| !matches!(d, Delivery::Message { to, .. } if *to == other_cs)));
     }
 
     #[test]
     fn external_messages_follow_externally_connectable() {
         let mut r = Router::new();
-        let sender = r.register_context("ext-a", ContextKind::Background, None, None, "").unwrap();
-        let target = r.register_context("ext-b", ContextKind::Background, None, None, "").unwrap();
+        let sender = r
+            .register_context("ext-a", ContextKind::Background, None, None, "")
+            .unwrap();
+        let target = r
+            .register_context("ext-b", ContextKind::Background, None, None, "")
+            .unwrap();
         // Listening only on the internal event does not receive external traffic.
         r.set_listener(target, Listener::OnMessage, true).unwrap();
-        assert_eq!(r.send_message(sender, Target::Extension("ext-b".into()), s("x")).unwrap_err(), MessagingError::NoReceiver);
-        r.set_listener(target, Listener::OnMessageExternal, true).unwrap();
+        assert_eq!(
+            r.send_message(sender, Target::Extension("ext-b".into()), s("x"))
+                .unwrap_err(),
+            MessagingError::NoReceiver
+        );
+        r.set_listener(target, Listener::OnMessageExternal, true)
+            .unwrap();
         // No externally_connectable key: extensions may talk.
-        r.send_message(sender, Target::Extension("ext-b".into()), s("x")).unwrap();
+        r.send_message(sender, Target::Extension("ext-b".into()), s("x"))
+            .unwrap();
         let out = r.drain();
         assert!(matches!(&out[0], Delivery::Message { external: true, to, .. } if *to == target));
         // With a policy that lists other ids only, ext-a is rejected.
-        let policy = ExternallyConnectable { ids: vec!["ext-z".into()], matches: MatchPatternSet::default() };
+        let policy = ExternallyConnectable {
+            ids: vec!["ext-z".into()],
+            matches: MatchPatternSet::default(),
+        };
         r.set_external_policy("ext-b", Some(policy));
-        assert!(matches!(r.send_message(sender, Target::Extension("ext-b".into()), s("x")), Err(MessagingError::NotAllowed(_))));
-        let policy = ExternallyConnectable { ids: vec!["*".into()], matches: MatchPatternSet::default() };
+        assert!(matches!(
+            r.send_message(sender, Target::Extension("ext-b".into()), s("x")),
+            Err(MessagingError::NotAllowed(_))
+        ));
+        let policy = ExternallyConnectable {
+            ids: vec!["*".into()],
+            matches: MatchPatternSet::default(),
+        };
         r.set_external_policy("ext-b", Some(policy));
-        r.send_message(sender, Target::Extension("ext-b".into()), s("x")).unwrap();
+        r.send_message(sender, Target::Extension("ext-b".into()), s("x"))
+            .unwrap();
     }
 
     #[test]
     fn web_pages_need_matching_externally_connectable_patterns() {
         let mut r = Router::new();
-        let ext = r.register_context("ext-b", ContextKind::Background, None, None, "").unwrap();
-        r.set_listener(ext, Listener::OnMessageExternal, true).unwrap();
-        r.set_listener(ext, Listener::OnConnectExternal, true).unwrap();
-        let good = r.register_context("", ContextKind::WebPage, Some(1), Some(0), "https://app.example.com/x").unwrap();
-        let bad = r.register_context("", ContextKind::WebPage, Some(2), Some(0), "https://evil.com/").unwrap();
+        let ext = r
+            .register_context("ext-b", ContextKind::Background, None, None, "")
+            .unwrap();
+        r.set_listener(ext, Listener::OnMessageExternal, true)
+            .unwrap();
+        r.set_listener(ext, Listener::OnConnectExternal, true)
+            .unwrap();
+        let good = r
+            .register_context(
+                "",
+                ContextKind::WebPage,
+                Some(1),
+                Some(0),
+                "https://app.example.com/x",
+            )
+            .unwrap();
+        let bad = r
+            .register_context(
+                "",
+                ContextKind::WebPage,
+                Some(2),
+                Some(0),
+                "https://evil.com/",
+            )
+            .unwrap();
         // No policy: web pages are never allowed.
-        assert!(matches!(r.send_message(good, Target::Extension("ext-b".into()), s("x")), Err(MessagingError::NotAllowed(_))));
+        assert!(matches!(
+            r.send_message(good, Target::Extension("ext-b".into()), s("x")),
+            Err(MessagingError::NotAllowed(_))
+        ));
         let policy = ExternallyConnectable {
             ids: vec![],
             matches: MatchPatternSet::parse_all(&["https://*.example.com/*"]).unwrap(),
         };
         r.set_external_policy("ext-b", Some(policy));
-        let id = r.send_message(good, Target::Extension("ext-b".into()), s("ping")).unwrap();
+        let id = r
+            .send_message(good, Target::Extension("ext-b".into()), s("ping"))
+            .unwrap();
         let out = r.drain();
         match &out[0] {
-            Delivery::Message { sender, external, .. } => {
+            Delivery::Message {
+                sender, external, ..
+            } => {
                 assert!(external);
                 assert_eq!(sender.ext_id, None);
                 assert_eq!(sender.kind, ContextKind::WebPage);
@@ -769,22 +1158,58 @@ mod tests {
             other => panic!("{other:?}"),
         }
         r.respond(id, ext, s("pong"));
-        assert_eq!(r.drain(), vec![Delivery::Reply { to: good, message_id: id, outcome: ReplyOutcome::Response(s("pong")) }]);
-        assert!(matches!(r.send_message(bad, Target::Extension("ext-b".into()), s("x")), Err(MessagingError::NotAllowed(_))));
-        assert!(matches!(r.connect(bad, Target::Extension("ext-b".into()), "c"), Err(MessagingError::NotAllowed(_))));
-        r.connect(good, Target::Extension("ext-b".into()), "c").unwrap();
+        assert_eq!(
+            r.drain(),
+            vec![Delivery::Reply {
+                to: good,
+                message_id: id,
+                outcome: ReplyOutcome::Response(s("pong"))
+            }]
+        );
+        assert!(matches!(
+            r.send_message(bad, Target::Extension("ext-b".into()), s("x")),
+            Err(MessagingError::NotAllowed(_))
+        ));
+        assert!(matches!(
+            r.connect(bad, Target::Extension("ext-b".into()), "c"),
+            Err(MessagingError::NotAllowed(_))
+        ));
+        r.connect(good, Target::Extension("ext-b".into()), "c")
+            .unwrap();
         // Web pages cannot use the internal runtime target; content scripts cannot go external.
-        assert!(matches!(r.send_message(good, Target::Runtime, s("x")), Err(MessagingError::NotAllowed(_))));
-        let cs = r.register_context("ext-a", ContextKind::ContentScript, Some(1), None, "https://a.com/").unwrap();
-        assert!(matches!(r.send_message(cs, Target::Extension("ext-b".into()), s("x")), Err(MessagingError::NotAllowed(_))));
+        assert!(matches!(
+            r.send_message(good, Target::Runtime, s("x")),
+            Err(MessagingError::NotAllowed(_))
+        ));
+        let cs = r
+            .register_context(
+                "ext-a",
+                ContextKind::ContentScript,
+                Some(1),
+                None,
+                "https://a.com/",
+            )
+            .unwrap();
+        assert!(matches!(
+            r.send_message(cs, Target::Extension("ext-b".into()), s("x")),
+            Err(MessagingError::NotAllowed(_))
+        ));
     }
 
     #[test]
     fn sending_to_own_id_behaves_like_runtime() {
         let mut w = world();
-        w.router.send_message(w.cs1, Target::Extension(EXT.into()), s("x")).unwrap();
+        w.router
+            .send_message(w.cs1, Target::Extension(EXT.into()), s("x"))
+            .unwrap();
         let out = w.router.drain();
-        assert!(matches!(&out[0], Delivery::Message { external: false, .. }));
+        assert!(matches!(
+            &out[0],
+            Delivery::Message {
+                external: false,
+                ..
+            }
+        ));
     }
 
     // ---- Ports -----------------------------------------------------------------------
@@ -796,7 +1221,18 @@ mod tests {
         let out = w.router.drain();
         assert_eq!(out.len(), 2); // bg and popup both get a port
         let (bg_port, popup_port) = match (&out[0], &out[1]) {
-            (Delivery::PortConnect { to: a, port: pa, name, sender, .. }, Delivery::PortConnect { to: b, port: pb, .. }) => {
+            (
+                Delivery::PortConnect {
+                    to: a,
+                    port: pa,
+                    name,
+                    sender,
+                    ..
+                },
+                Delivery::PortConnect {
+                    to: b, port: pb, ..
+                },
+            ) => {
                 assert_eq!((*a, *b), (w.bg, w.popup));
                 assert_eq!(name, "chan");
                 assert_eq!(sender.tab_id, Some(1));
@@ -811,13 +1247,28 @@ mod tests {
         assert_eq!(
             w.router.drain(),
             vec![
-                Delivery::PortMessage { to: w.bg, port: bg_port, message: s("hello") },
-                Delivery::PortMessage { to: w.popup, port: popup_port, message: s("hello") },
+                Delivery::PortMessage {
+                    to: w.bg,
+                    port: bg_port,
+                    message: s("hello")
+                },
+                Delivery::PortMessage {
+                    to: w.popup,
+                    port: popup_port,
+                    message: s("hello")
+                },
             ]
         );
         // A receiver posts: only the sender gets it, on the sender's port.
         w.router.post_message(bg_port, w.bg, s("reply")).unwrap();
-        assert_eq!(w.router.drain(), vec![Delivery::PortMessage { to: w.cs1, port: p, message: s("reply") }]);
+        assert_eq!(
+            w.router.drain(),
+            vec![Delivery::PortMessage {
+                to: w.cs1,
+                port: p,
+                message: s("reply")
+            }]
+        );
 
         // One receiver leaves: the sender stays connected to the rest.
         w.router.disconnect(bg_port, w.bg);
@@ -827,21 +1278,43 @@ mod tests {
         assert_eq!(w.router.drain().len(), 1);
         // The last receiver leaves: the sender is told.
         w.router.disconnect(popup_port, w.popup);
-        assert_eq!(w.router.drain(), vec![Delivery::PortDisconnect { to: w.cs1, port: p, error: None }]);
+        assert_eq!(
+            w.router.drain(),
+            vec![Delivery::PortDisconnect {
+                to: w.cs1,
+                port: p,
+                error: None
+            }]
+        );
         assert_eq!(w.router.open_port_count(), 0);
-        assert_eq!(w.router.post_message(p, w.cs1, s("x")).unwrap_err(), MessagingError::DisconnectedPort);
+        assert_eq!(
+            w.router.post_message(p, w.cs1, s("x")).unwrap_err(),
+            MessagingError::DisconnectedPort
+        );
     }
 
     #[test]
     fn sender_disconnect_notifies_all_receivers() {
         let mut w = world();
-        let p = w.router.connect(w.bg, Target::Tab { tab_id: 1, frame_id: None }, "c").unwrap();
+        let p = w
+            .router
+            .connect(
+                w.bg,
+                Target::Tab {
+                    tab_id: 1,
+                    frame_id: None,
+                },
+                "c",
+            )
+            .unwrap();
         let out = w.router.drain();
         assert_eq!(out.len(), 2);
         w.router.disconnect(p, w.bg);
         let out = w.router.drain();
         assert_eq!(out.len(), 2);
-        assert!(out.iter().all(|d| matches!(d, Delivery::PortDisconnect { error: None, .. })));
+        assert!(out
+            .iter()
+            .all(|d| matches!(d, Delivery::PortDisconnect { error: None, .. })));
         assert_eq!(w.router.open_port_count(), 0);
         // Idempotent.
         w.router.disconnect(p, w.bg);
@@ -851,14 +1324,23 @@ mod tests {
     #[test]
     fn connect_without_receiver_disconnects_with_error() {
         let mut r = Router::new();
-        let bg = r.register_context(EXT, ContextKind::Background, None, None, "").unwrap();
+        let bg = r
+            .register_context(EXT, ContextKind::Background, None, None, "")
+            .unwrap();
         let p = r.connect(bg, Target::Runtime, "c").unwrap();
         assert_eq!(
             r.drain(),
-            vec![Delivery::PortDisconnect { to: bg, port: p, error: Some(MessagingError::NoReceiver) }]
+            vec![Delivery::PortDisconnect {
+                to: bg,
+                port: p,
+                error: Some(MessagingError::NoReceiver)
+            }]
         );
         assert_eq!(r.open_port_count(), 0);
-        assert_eq!(r.post_message(p, bg, s("x")).unwrap_err(), MessagingError::DisconnectedPort);
+        assert_eq!(
+            r.post_message(p, bg, s("x")).unwrap_err(),
+            MessagingError::DisconnectedPort
+        );
     }
 
     #[test]
@@ -866,7 +1348,10 @@ mod tests {
         let mut w = world();
         let p = w.router.connect(w.cs1, Target::Runtime, "c").unwrap();
         w.router.drain();
-        assert_eq!(w.router.post_message(p, w.bg, s("x")).unwrap_err(), MessagingError::DisconnectedPort);
+        assert_eq!(
+            w.router.post_message(p, w.bg, s("x")).unwrap_err(),
+            MessagingError::DisconnectedPort
+        );
         w.router.disconnect(p, w.bg); // not the owner: ignored
         assert_eq!(w.router.open_port_count(), 3);
     }
@@ -875,39 +1360,65 @@ mod tests {
     fn unregistering_a_context_closes_its_ports_and_releases_pending_messages() {
         let mut w = world();
         let p = w.router.connect(w.cs1, Target::Runtime, "c").unwrap();
-        let id = w.router.send_message(w.cs1, Target::Runtime, s("q")).unwrap();
+        let id = w
+            .router
+            .send_message(w.cs1, Target::Runtime, s("q"))
+            .unwrap();
         w.router.drain();
         // Receivers vanish one by one.
         w.router.unregister_context(w.bg);
         assert!(w.router.drain().is_empty());
         w.router.unregister_context(w.popup);
         let out = w.router.drain();
-        assert!(out.contains(&Delivery::PortDisconnect { to: w.cs1, port: p, error: None }));
-        assert!(out.contains(&Delivery::Reply { to: w.cs1, message_id: id, outcome: ReplyOutcome::NoResponse }));
+        assert!(out.contains(&Delivery::PortDisconnect {
+            to: w.cs1,
+            port: p,
+            error: None
+        }));
+        assert!(out.contains(&Delivery::Reply {
+            to: w.cs1,
+            message_id: id,
+            outcome: ReplyOutcome::NoResponse
+        }));
         assert_eq!(w.router.open_port_count(), 0);
         assert_eq!(w.router.pending_count(), 0);
         // Sender vanishing drops its pending messages without delivering a reply.
         let mut w = world();
-        w.router.send_message(w.cs1, Target::Runtime, s("q")).unwrap();
+        w.router
+            .send_message(w.cs1, Target::Runtime, s("q"))
+            .unwrap();
         w.router.drain();
         w.router.unregister_context(w.cs1);
         assert_eq!(w.router.pending_count(), 0);
         assert!(w.router.drain().is_empty());
         assert!(w.router.context(w.cs1).is_none());
-        assert_eq!(w.router.send_message(w.cs1, Target::Runtime, s("x")).unwrap_err(), MessagingError::UnknownContext);
+        assert_eq!(
+            w.router
+                .send_message(w.cs1, Target::Runtime, s("x"))
+                .unwrap_err(),
+            MessagingError::UnknownContext
+        );
     }
 
     #[test]
     fn registration_validation_and_limits() {
         let mut r = Router::new();
-        assert!(r.register_context("", ContextKind::Background, None, None, "").is_err());
-        assert!(r.register_context(EXT, ContextKind::ContentScript, None, None, "").is_err());
-        assert!(r.set_listener(ContextId(99), Listener::OnMessage, true).is_err());
+        assert!(r
+            .register_context("", ContextKind::Background, None, None, "")
+            .is_err());
+        assert!(r
+            .register_context(EXT, ContextKind::ContentScript, None, None, "")
+            .is_err());
+        assert!(r
+            .set_listener(ContextId(99), Listener::OnMessage, true)
+            .is_err());
         for _ in 0..MAX_CONTEXTS {
-            r.register_context(EXT, ContextKind::ExtensionPage, None, None, "").unwrap();
+            r.register_context(EXT, ContextKind::ExtensionPage, None, None, "")
+                .unwrap();
         }
         assert_eq!(
-            r.register_context(EXT, ContextKind::ExtensionPage, None, None, "").unwrap_err(),
+            r.register_context(EXT, ContextKind::ExtensionPage, None, None, "")
+                .unwrap_err(),
             MessagingError::TooManyContexts
         );
     }
@@ -916,16 +1427,26 @@ mod tests {
     fn oversized_messages_are_rejected() {
         let mut w = world();
         let big = Json::Str("x".repeat(MAX_MESSAGE_BYTES + 1));
-        assert!(matches!(w.router.send_message(w.cs1, Target::Runtime, big.clone()), Err(MessagingError::MessageTooLarge { .. })));
+        assert!(matches!(
+            w.router.send_message(w.cs1, Target::Runtime, big.clone()),
+            Err(MessagingError::MessageTooLarge { .. })
+        ));
         let p = w.router.connect(w.cs1, Target::Runtime, "c").unwrap();
-        assert!(matches!(w.router.post_message(p, w.cs1, big), Err(MessagingError::MessageTooLarge { .. })));
+        assert!(matches!(
+            w.router.post_message(p, w.cs1, big),
+            Err(MessagingError::MessageTooLarge { .. })
+        ));
     }
 
     #[test]
     fn port_count_is_bounded() {
         let mut r = Router::new();
-        let a = r.register_context(EXT, ContextKind::Background, None, None, "").unwrap();
-        let b = r.register_context(EXT, ContextKind::ExtensionPage, None, None, "").unwrap();
+        let a = r
+            .register_context(EXT, ContextKind::Background, None, None, "")
+            .unwrap();
+        let b = r
+            .register_context(EXT, ContextKind::ExtensionPage, None, None, "")
+            .unwrap();
         r.set_listener(b, Listener::OnConnect, true).unwrap();
         let mut opened = 0;
         loop {
@@ -945,7 +1466,10 @@ mod tests {
     fn determinism_same_operations_same_deliveries() {
         let run = || {
             let mut w = world();
-            let m1 = w.router.send_message(w.cs1, Target::Runtime, s("a")).unwrap();
+            let m1 = w
+                .router
+                .send_message(w.cs1, Target::Runtime, s("a"))
+                .unwrap();
             let p = w.router.connect(w.cs2, Target::Runtime, "x").unwrap();
             w.router.respond(m1, w.popup, s("r"));
             w.router.post_message(p, w.cs2, s("m")).unwrap();

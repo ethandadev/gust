@@ -456,11 +456,13 @@ impl<'a> Parser<'a> {
             return Err(self.syntax("a class may not declare #constructor"));
         }
         let scope = self.private_scopes.last_mut().expect("class scope");
-        let clash = scope.declared.iter().any(|(existing, existing_static, bits)| {
-            existing == name
-                && !(*existing_static == is_static
-                    && matches!((*bits, kind), (1, 2) | (2, 1)))
-        });
+        let clash = scope
+            .declared
+            .iter()
+            .any(|(existing, existing_static, bits)| {
+                existing == name
+                    && !(*existing_static == is_static && matches!((*bits, kind), (1, 2) | (2, 1)))
+            });
         if clash {
             return Err(self.syntax(format_args!("duplicate private name {}", &name[1..])));
         }
@@ -472,13 +474,19 @@ impl<'a> Parser<'a> {
     fn close_private_scope(&mut self) -> Result<(), Error> {
         let scope = self.private_scopes.pop().expect("class scope");
         for name in scope.references {
-            if scope.declared.iter().any(|(declared, _, _)| *declared == name) {
+            if scope
+                .declared
+                .iter()
+                .any(|(declared, _, _)| *declared == name)
+            {
                 continue;
             }
             match self.private_scopes.last_mut() {
                 Some(outer) => outer.references.push(name),
                 None => {
-                    return Err(self.syntax(format_args!("private name {} is not defined", &name[1..])));
+                    return Err(
+                        self.syntax(format_args!("private name {} is not defined", &name[1..]))
+                    );
                 }
             }
         }
@@ -728,7 +736,11 @@ impl<'a> Parser<'a> {
             self.advance();
             let generator = self.eat(Tag::Star);
             let name = self.identifier()?;
-            return Ok(Stmt::Function(self.function(Some(name), true, generator)?));
+            return Ok(Stmt::Function(self.function(
+                Some(name),
+                true,
+                generator,
+            )?));
         }
         if self.peek() == Tag::Identifier && self.peek_offset(1) == Tag::Colon {
             let name = self.identifier()?;
@@ -989,9 +1001,7 @@ impl<'a> Parser<'a> {
             let target = self.binding_target()?;
             let init = if self.eat(Tag::Assign) {
                 Some(self.assignment()?)
-            } else if mode == Declaration::Const
-                || !matches!(target, Pattern::Name(_))
-            {
+            } else if mode == Declaration::Const || !matches!(target, Pattern::Name(_)) {
                 if !self.in_for_head_of_in() {
                     return Err(self.syntax("declaration requires an initializer"));
                 }
@@ -1230,8 +1240,9 @@ impl<'a> Parser<'a> {
         function_level: bool,
         parameters: Option<&HashSet<String>>,
     ) -> Result<(), Error> {
-        check_lexical_scope(lists, function_level, self.strict, parameters)
-            .map_err(|name| self.syntax(format_args!("identifier {name} has already been declared")))
+        check_lexical_scope(lists, function_level, self.strict, parameters).map_err(|name| {
+            self.syntax(format_args!("identifier {name} has already been declared"))
+        })
     }
 
     fn function(
@@ -1241,7 +1252,13 @@ impl<'a> Parser<'a> {
         generator: bool,
     ) -> Result<Rc<Function>, Error> {
         let params = self.function_parameters(asynchronous, generator)?;
-        self.function_body(name, params, FunctionKind::Ordinary, asynchronous, generator)
+        self.function_body(
+            name,
+            params,
+            FunctionKind::Ordinary,
+            asynchronous,
+            generator,
+        )
     }
 
     fn function_parameters(
@@ -1287,7 +1304,8 @@ impl<'a> Parser<'a> {
         every_parameter.extend(extras.rest.iter().cloned());
         for statement in &extras.prologue {
             if let Stmt::Destructure(_, declarators) = statement {
-                every_parameter.extend(declarator_names(declarators).into_iter().map(str::to_owned));
+                every_parameter
+                    .extend(declarator_names(declarators).into_iter().map(str::to_owned));
             }
         }
         let mut parameter_names: HashSet<String> = HashSet::new();
@@ -1561,7 +1579,8 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         if let Some(params) = self.arrow_parameters(asynchronous)? {
-            let function = self.function_body(None, params, FunctionKind::Arrow, asynchronous, false)?;
+            let function =
+                self.function_body(None, params, FunctionKind::Arrow, asynchronous, false)?;
             return Ok(Expr::leaf(ExprKind::Function(function)));
         }
 
@@ -1673,7 +1692,11 @@ impl<'a> Parser<'a> {
             {
                 return Err(self.syntax("unary operator before ** needs parentheses"));
             }
-            let right = self.binary(if matches!(op, Binary::Exponent) { precedence } else { precedence + 1 })?;
+            let right = self.binary(if matches!(op, Binary::Exponent) {
+                precedence
+            } else {
+                precedence + 1
+            })?;
             let conflicts = |expr: &Expr| {
                 !expr.grouped
                     && matches!(
@@ -1787,9 +1810,10 @@ impl<'a> Parser<'a> {
     fn at_new_target(&self) -> bool {
         self.peek() == Tag::New
             && self.peek_offset(1) == Tag::Dot
-            && self.tokens.get(self.cursor + 2).is_some_and(|token| {
-                &self.source[token.start..token.end] == "target"
-            })
+            && self
+                .tokens
+                .get(self.cursor + 2)
+                .is_some_and(|token| &self.source[token.start..token.end] == "target")
     }
 
     fn postfix(&mut self) -> Result<Expr, Error> {
@@ -2401,14 +2425,14 @@ impl<'a> Parser<'a> {
         let uses_super = std::mem::replace(&mut self.saw_super, old_super);
         self.function_depth -= 1;
         Ok(Some(Rc::new(Function {
-strict: true,
+            strict: true,
             name: None,
             params: Vec::new(),
             rest: None,
             body: vec![Stmt::Return(Some(value?))],
             kind: FunctionKind::Method,
             asynchronous: false,
-                            generator: false,
+            generator: false,
             uses_super,
         })))
     }
@@ -2475,7 +2499,7 @@ strict: true,
                         is_static: true,
                         key: PropKey::Name(String::new()),
                         kind: MemberKind::StaticBlock(Rc::new(Function {
-strict: true,
+                            strict: true,
                             name: None,
                             params: Vec::new(),
                             rest: None,
@@ -2561,7 +2585,7 @@ strict: true,
             Some(constructor) => constructor,
             None => Rc::new(if derived {
                 Function {
-strict: true,
+                    strict: true,
                     name: name.clone(),
                     params: Vec::new(),
                     rest: Some("args".into()),
@@ -2572,19 +2596,19 @@ strict: true,
                     ])))],
                     kind: FunctionKind::DerivedConstructor,
                     asynchronous: false,
-                            generator: false,
+                    generator: false,
                     uses_super: true,
                 }
             } else {
                 Function {
-strict: true,
+                    strict: true,
                     name: name.clone(),
                     params: Vec::new(),
                     rest: None,
                     body: Vec::new(),
                     kind: FunctionKind::Constructor,
                     asynchronous: false,
-                            generator: false,
+                    generator: false,
                     uses_super: false,
                 }
             }),
@@ -2746,7 +2770,10 @@ strict: true,
         let bytes = text.as_bytes();
         if bytes.len() > 1 && bytes[0] == b'0' && bytes[1].is_ascii_digit() {
             if self.strict {
-                return Err(Error::syntax(token.start, "legacy numeric literals are not allowed in strict mode"));
+                return Err(Error::syntax(
+                    token.start,
+                    "legacy numeric literals are not allowed in strict mode",
+                ));
             }
             if bytes.iter().all(|b| *b < b'8') {
                 return Ok(text.chars().fold(0.0, |result, ch| {

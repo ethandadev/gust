@@ -52,7 +52,10 @@ pub struct ManifestError {
 
 impl ManifestError {
     fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
-        ManifestError { field: field.into(), message: message.into() }
+        ManifestError {
+            field: field.into(),
+            message: message.into(),
+        }
     }
 }
 
@@ -207,7 +210,10 @@ impl Command {
     pub fn is_action_command(&self) -> bool {
         matches!(
             self.name.as_str(),
-            "_execute_action" | "_execute_browser_action" | "_execute_page_action" | "_execute_sidebar_action"
+            "_execute_action"
+                | "_execute_browser_action"
+                | "_execute_page_action"
+                | "_execute_sidebar_action"
         )
     }
 }
@@ -327,7 +333,10 @@ pub fn normalize_ext_path(path: &str) -> std::result::Result<String, String> {
     if path.len() > MAX_PATH_CHARS {
         return Err(format!("path is longer than {MAX_PATH_CHARS} bytes"));
     }
-    if path.chars().any(|c| c.is_control() || c == '\\' || c == ':') {
+    if path
+        .chars()
+        .any(|c| c.is_control() || c == '\\' || c == ':')
+    {
         return Err("path contains a control character, backslash or colon".into());
     }
     let trimmed = match path.strip_prefix('/') {
@@ -379,8 +388,13 @@ pub fn is_chrome_version(version: &str) -> bool {
 pub fn is_toolkit_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 100
-        && version.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_' | '*'))
+        && version
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_' | '*'))
 }
 
 fn is_gecko_id(id: &str) -> bool {
@@ -390,11 +404,17 @@ fn is_gecko_id(id: &str) -> bool {
     if let Some(inner) = id.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
         let groups: Vec<&str> = inner.split('-').collect();
         return groups.len() == 5
-            && groups.iter().zip([8usize, 4, 4, 4, 12]).all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()));
+            && groups
+                .iter()
+                .zip([8usize, 4, 4, 4, 12])
+                .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()));
     }
     match id.split_once('@') {
         Some((local, domain)) => {
-            let ok = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+            let ok = |s: &str| {
+                s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+            };
             ok(local) && !domain.is_empty() && ok(domain)
         }
         None => false,
@@ -405,11 +425,18 @@ fn is_gecko_id(id: &str) -> bool {
 // Keyboard shortcuts
 // ---------------------------------------------------------------------------
 
-const SHORTCUT_PLATFORMS: [&str; 7] = ["default", "mac", "windows", "linux", "chromeos", "android", "ios"];
-const MEDIA_KEYS: [&str; 4] = ["MediaNextTrack", "MediaPlayPause", "MediaPrevTrack", "MediaStop"];
+const SHORTCUT_PLATFORMS: [&str; 7] = [
+    "default", "mac", "windows", "linux", "chromeos", "android", "ios",
+];
+const MEDIA_KEYS: [&str; 4] = [
+    "MediaNextTrack",
+    "MediaPlayPause",
+    "MediaPrevTrack",
+    "MediaStop",
+];
 const NAMED_KEYS: [&str; 14] = [
-    "Comma", "Period", "Home", "End", "PageUp", "PageDown", "Space", "Insert", "Delete", "Up", "Down", "Left",
-    "Right", "Esc",
+    "Comma", "Period", "Home", "End", "PageUp", "PageDown", "Space", "Insert", "Delete", "Up",
+    "Down", "Left", "Right", "Esc",
 ];
 
 /// Validate a `suggested_key` string such as `Ctrl+Shift+Y`.
@@ -427,7 +454,10 @@ pub fn validate_shortcut(shortcut: &str) -> std::result::Result<(), String> {
             }
             "" => return Err("empty key in shortcut".into()),
             other => {
-                let valid = (other.len() == 1 && other.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+                let valid = (other.len() == 1
+                    && other
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
                     || is_function_key(other)
                     || NAMED_KEYS.contains(&other)
                     || MEDIA_KEYS.contains(&other);
@@ -443,7 +473,9 @@ pub fn validate_shortcut(shortcut: &str) -> std::result::Result<(), String> {
     let Some(key) = key else {
         return Err("shortcut has no key".into());
     };
-    let primary = modifiers.iter().any(|m| matches!(*m, "Ctrl" | "Alt" | "Command" | "MacCtrl"));
+    let primary = modifiers
+        .iter()
+        .any(|m| matches!(*m, "Ctrl" | "Alt" | "Command" | "MacCtrl"));
     if !primary && !MEDIA_KEYS.contains(&key) && !is_function_key(key) {
         return Err("shortcut needs Ctrl, Alt or Command (or be a function or media key)".into());
     }
@@ -496,7 +528,9 @@ impl LocaleProvider for MemoryLocales {
 pub fn is_valid_locale_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 16
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn locale_key(name: &str) -> String {
@@ -516,7 +550,11 @@ pub struct MessageCatalog {
 }
 
 fn is_message_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 256 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
+    !key.is_empty()
+        && key.len() <= 256
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
 }
 
 impl MessageCatalog {
@@ -529,9 +567,13 @@ impl MessageCatalog {
         let mut messages = BTreeMap::new();
         for (key, entry) in object {
             if !is_message_key(key) {
-                return Err(format!("invalid message name \"{key}\" (use letters, digits, _ and @)"));
+                return Err(format!(
+                    "invalid message name \"{key}\" (use letters, digits, _ and @)"
+                ));
             }
-            let entry_obj = entry.as_object().ok_or_else(|| format!("{key}: must be an object"))?;
+            let entry_obj = entry
+                .as_object()
+                .ok_or_else(|| format!("{key}: must be an object"))?;
             let text = entry_obj
                 .get("message")
                 .and_then(Json::as_str)
@@ -541,16 +583,23 @@ impl MessageCatalog {
             }
             let mut placeholders = BTreeMap::new();
             if let Some(ph) = entry_obj.get("placeholders") {
-                let ph = ph.as_object().ok_or_else(|| format!("{key}: placeholders must be an object"))?;
+                let ph = ph
+                    .as_object()
+                    .ok_or_else(|| format!("{key}: placeholders must be an object"))?;
                 for (name, def) in ph {
-                    let content = def
-                        .get("content")
-                        .and_then(Json::as_str)
-                        .ok_or_else(|| format!("{key}: placeholder \"{name}\" needs a string \"content\""))?;
+                    let content = def.get("content").and_then(Json::as_str).ok_or_else(|| {
+                        format!("{key}: placeholder \"{name}\" needs a string \"content\"")
+                    })?;
                     placeholders.insert(name.to_ascii_lowercase(), content.to_string());
                 }
             }
-            messages.insert(key.to_ascii_lowercase(), Message { text: text.to_string(), placeholders });
+            messages.insert(
+                key.to_ascii_lowercase(),
+                Message {
+                    text: text.to_string(),
+                    placeholders,
+                },
+            );
         }
         Ok(MessageCatalog { messages })
     }
@@ -574,7 +623,11 @@ pub struct I18n {
 
 impl I18n {
     pub fn new(chain: Vec<MessageCatalog>, ui_locale: &str, extension_id: &str) -> I18n {
-        I18n { chain, ui_locale: ui_locale.to_string(), extension_id: extension_id.to_string() }
+        I18n {
+            chain,
+            ui_locale: ui_locale.to_string(),
+            extension_id: extension_id.to_string(),
+        }
     }
 
     /// Build the chain `ui_locale`, its base language, then `default_locale`.
@@ -593,7 +646,12 @@ impl I18n {
                 return Err(format!("invalid locale directory name \"{name}\""));
             }
         }
-        let find = |wanted: &str| available.iter().find(|a| locale_key(a) == locale_key(wanted)).cloned();
+        let find = |wanted: &str| {
+            available
+                .iter()
+                .find(|a| locale_key(a) == locale_key(wanted))
+                .cloned()
+        };
         let mut order = Vec::new();
         let ui = locale_key(ui_locale);
         if let Some(found) = find(&ui) {
@@ -616,9 +674,16 @@ impl I18n {
             let text = provider
                 .read_messages(&locale)
                 .ok_or_else(|| format!("_locales/{locale}/messages.json is missing"))?;
-            chain.push(MessageCatalog::parse(&text).map_err(|e| format!("_locales/{locale}/messages.json: {e}"))?);
+            chain.push(
+                MessageCatalog::parse(&text)
+                    .map_err(|e| format!("_locales/{locale}/messages.json: {e}"))?,
+            );
         }
-        Ok(I18n { chain, ui_locale: ui_locale.to_string(), extension_id: extension_id.to_string() })
+        Ok(I18n {
+            chain,
+            ui_locale: ui_locale.to_string(),
+            extension_id: extension_id.to_string(),
+        })
     }
 
     fn lookup(&self, name: &str) -> Option<&Message> {
@@ -628,7 +693,10 @@ impl I18n {
     fn is_rtl(&self) -> bool {
         let language = locale_key(&self.ui_locale);
         let language = language.split('_').next().unwrap_or("");
-        matches!(language, "ar" | "he" | "fa" | "ur" | "iw" | "ps" | "sd" | "yi" | "dv")
+        matches!(
+            language,
+            "ar" | "he" | "fa" | "ur" | "iw" | "ps" | "sd" | "yi" | "dv"
+        )
     }
 
     /// `chrome.i18n.getMessage`. Returns an empty string for unknown names, as browsers do.
@@ -677,10 +745,13 @@ fn expand_message(message: &Message, substitutions: &[String]) -> String {
         match after.find('$') {
             Some(end)
                 if end > 0
-                    && after[..end].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
+                    && after[..end]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
                     && !after[..end].bytes().all(|b| b.is_ascii_digit()) =>
             {
-                if let Some(content) = message.placeholders.get(&after[..end].to_ascii_lowercase()) {
+                if let Some(content) = message.placeholders.get(&after[..end].to_ascii_lowercase())
+                {
                     stage.push_str(content);
                 }
                 rest = &after[end + 1..];
@@ -728,7 +799,10 @@ fn replace_msg_tokens(
     while let Some(start) = rest.find("__MSG_") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 6..];
-        let run_len = after.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        let run_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
         let run = &after[..run_len];
         match run.rfind("__") {
             Some(idx) if idx >= 1 => {
@@ -760,15 +834,21 @@ fn join(parent: &str, key: &str) -> String {
 }
 
 fn expect_object<'a>(value: &'a Json, path: &str) -> Result<&'a Obj> {
-    value
-        .as_object()
-        .ok_or_else(|| ManifestError::new(path, format!("expected an object, found {}", value.type_name())))
+    value.as_object().ok_or_else(|| {
+        ManifestError::new(
+            path,
+            format!("expected an object, found {}", value.type_name()),
+        )
+    })
 }
 
 fn expect_array<'a>(value: &'a Json, path: &str, max: usize) -> Result<&'a Vec<Json>> {
-    let array = value
-        .as_array()
-        .ok_or_else(|| ManifestError::new(path, format!("expected an array, found {}", value.type_name())))?;
+    let array = value.as_array().ok_or_else(|| {
+        ManifestError::new(
+            path,
+            format!("expected an array, found {}", value.type_name()),
+        )
+    })?;
     if array.len() > max {
         return fail(path, format!("has {} entries, limit is {max}", array.len()));
     }
@@ -776,9 +856,12 @@ fn expect_array<'a>(value: &'a Json, path: &str, max: usize) -> Result<&'a Vec<J
 }
 
 fn expect_str<'a>(value: &'a Json, path: &str, max_chars: usize) -> Result<&'a str> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| ManifestError::new(path, format!("expected a string, found {}", value.type_name())))?;
+    let text = value.as_str().ok_or_else(|| {
+        ManifestError::new(
+            path,
+            format!("expected a string, found {}", value.type_name()),
+        )
+    })?;
     if text.chars().count() > max_chars {
         return fail(path, format!("longer than {max_chars} characters"));
     }
@@ -796,11 +879,19 @@ fn opt_bool(obj: &Obj, key: &str, parent: &str) -> Result<Option<bool>> {
     match obj.get(key) {
         None | Some(Json::Null) => Ok(None),
         Some(Json::Bool(b)) => Ok(Some(*b)),
-        Some(v) => fail(join(parent, key), format!("expected a boolean, found {}", v.type_name())),
+        Some(v) => fail(
+            join(parent, key),
+            format!("expected a boolean, found {}", v.type_name()),
+        ),
     }
 }
 
-fn string_list(value: &Json, path: &str, max_items: usize, max_chars: usize) -> Result<Vec<String>> {
+fn string_list(
+    value: &Json,
+    path: &str,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<Vec<String>> {
     let array = expect_array(value, path, max_items)?;
     let mut out = Vec::with_capacity(array.len());
     for (i, item) in array.iter().enumerate() {
@@ -820,7 +911,8 @@ fn pattern_list(value: &Json, path: &str) -> Result<Vec<MatchPattern>> {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            MatchPattern::parse(s).map_err(|e| ManifestError::new(format!("{path}[{i}]"), format!("\"{s}\": {e}")))
+            MatchPattern::parse(s)
+                .map_err(|e| ManifestError::new(format!("{path}[{i}]"), format!("\"{s}\": {e}")))
         })
         .collect()
 }
@@ -852,8 +944,13 @@ impl<'a> Parser<'a> {
             return Ok(text.to_string());
         }
         match &self.i18n {
-            Some(i18n) => i18n.resolve_manifest_string(text).map_err(|m| ManifestError::new(path, m)),
-            None => fail(path, "uses __MSG_ but the extension has no default_locale and _locales"),
+            Some(i18n) => i18n
+                .resolve_manifest_string(text)
+                .map_err(|m| ManifestError::new(path, m)),
+            None => fail(
+                path,
+                "uses __MSG_ but the extension has no default_locale and _locales",
+            ),
         }
     }
 
@@ -874,15 +971,18 @@ impl<'a> Parser<'a> {
     fn permission_lists(&mut self) -> Result<PermissionLists> {
         let mut lists = PermissionLists::default();
         for (key, optional) in [("permissions", false), ("optional_permissions", true)] {
-            let Some(value) = self.root.get(key) else { continue };
+            let Some(value) = self.root.get(key) else {
+                continue;
+            };
             let entries = string_list(value, key, MAX_PERMISSIONS, MAX_PERMISSION_CHARS)?;
             for (i, entry) in entries.into_iter().enumerate() {
                 if entry.is_empty() {
                     return fail(format!("{key}[{i}]"), "empty permission");
                 }
                 if is_host_permission(&entry) {
-                    let pattern = MatchPattern::parse(&entry)
-                        .map_err(|e| ManifestError::new(format!("{key}[{i}]"), format!("\"{entry}\": {e}")))?;
+                    let pattern = MatchPattern::parse(&entry).map_err(|e| {
+                        ManifestError::new(format!("{key}[{i}]"), format!("\"{entry}\": {e}"))
+                    })?;
                     if self.mv >= 3 && self.flavor == Flavor::Chrome {
                         self.warn(format!("{key}[{i}]: host pattern \"{entry}\" belongs in host_permissions in MV3"));
                     }
@@ -898,12 +998,21 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        for (key, optional) in [("host_permissions", false), ("optional_host_permissions", true)] {
-            let Some(value) = self.root.get(key) else { continue };
+        for (key, optional) in [
+            ("host_permissions", false),
+            ("optional_host_permissions", true),
+        ] {
+            let Some(value) = self.root.get(key) else {
+                continue;
+            };
             if self.mv < 3 && self.flavor == Flavor::Chrome {
                 self.warn(format!("{key} is only valid in manifest_version 3"));
             }
-            let target = if optional { &mut lists.optional_hosts } else { &mut lists.hosts };
+            let target = if optional {
+                &mut lists.optional_hosts
+            } else {
+                &mut lists.hosts
+            };
             for pattern in pattern_list(value, key)? {
                 if !target.contains(&pattern) {
                     target.push(pattern);
@@ -914,7 +1023,9 @@ impl<'a> Parser<'a> {
     }
 
     fn content_scripts(&mut self) -> Result<Vec<ContentScript>> {
-        let Some(value) = self.root.get("content_scripts") else { return Ok(vec![]) };
+        let Some(value) = self.root.get("content_scripts") else {
+            return Ok(vec![]);
+        };
         let array = expect_array(value, "content_scripts", MAX_CONTENT_SCRIPTS)?;
         let mut out = Vec::new();
         for (i, entry) in array.iter().enumerate() {
@@ -926,23 +1037,33 @@ impl<'a> Parser<'a> {
     }
 
     fn background(&mut self) -> Result<Option<Background>> {
-        let Some(value) = self.root.get("background") else { return Ok(None) };
+        let Some(value) = self.root.get("background") else {
+            return Ok(None);
+        };
         let obj = expect_object(value, "background")?;
         let service_worker = match obj.get("service_worker") {
             Some(v) => Some(path_field(v, "background.service_worker")?),
             None => None,
         };
-        let scripts = match obj.get("scripts") {
-            Some(v) => {
-                let list = string_list(v, "background.scripts", MAX_FILES_PER_SCRIPT, MAX_PATH_CHARS)?;
-                let mut normalized = Vec::new();
-                for (i, s) in list.iter().enumerate() {
-                    normalized.push(normalize_ext_path(s).map_err(|m| ManifestError::new(format!("background.scripts[{i}]"), m))?);
+        let scripts =
+            match obj.get("scripts") {
+                Some(v) => {
+                    let list = string_list(
+                        v,
+                        "background.scripts",
+                        MAX_FILES_PER_SCRIPT,
+                        MAX_PATH_CHARS,
+                    )?;
+                    let mut normalized = Vec::new();
+                    for (i, s) in list.iter().enumerate() {
+                        normalized.push(normalize_ext_path(s).map_err(|m| {
+                            ManifestError::new(format!("background.scripts[{i}]"), m)
+                        })?);
+                    }
+                    normalized
                 }
-                normalized
-            }
-            None => vec![],
-        };
+                None => vec![],
+            };
         let page = match obj.get("page") {
             Some(v) => Some(path_field(v, "background.page")?),
             None => None,
@@ -951,29 +1072,46 @@ impl<'a> Parser<'a> {
             return fail("background.scripts", "must not be empty");
         }
         if service_worker.is_none() && scripts.is_empty() && page.is_none() {
-            return fail("background", "must specify \"service_worker\", \"scripts\" or \"page\"");
+            return fail(
+                "background",
+                "must specify \"service_worker\", \"scripts\" or \"page\"",
+            );
         }
         if !scripts.is_empty() && page.is_some() {
             return fail("background", "\"scripts\" and \"page\" cannot both be set");
         }
         if self.mv >= 3 && page.is_some() {
-            return fail("background.page", "background pages are not available in manifest_version 3");
+            return fail(
+                "background.page",
+                "background pages are not available in manifest_version 3",
+            );
         }
         if self.mv < 3 && service_worker.is_some() {
             if scripts.is_empty() && page.is_none() {
-                return fail("background.service_worker", "service workers require manifest_version 3");
+                return fail(
+                    "background.service_worker",
+                    "service workers require manifest_version 3",
+                );
             }
             self.warn("background.service_worker is ignored in manifest_version 2");
         }
         let module = match opt_str(obj, "type", "background", 32)? {
             None | Some("classic") => false,
             Some("module") => true,
-            Some(other) => return fail("background.type", format!("expected \"classic\" or \"module\", found \"{other}\"")),
+            Some(other) => {
+                return fail(
+                    "background.type",
+                    format!("expected \"classic\" or \"module\", found \"{other}\""),
+                )
+            }
         };
         let persistent = opt_bool(obj, "persistent", "background")?;
         if self.mv >= 3 && persistent == Some(true) {
             if self.flavor == Flavor::Chrome {
-                return fail("background.persistent", "persistent background pages are not allowed in manifest_version 3");
+                return fail(
+                    "background.persistent",
+                    "persistent background pages are not allowed in manifest_version 3",
+                );
             }
             self.warn("background.persistent is ignored in manifest_version 3");
         }
@@ -982,19 +1120,28 @@ impl<'a> Parser<'a> {
             scripts,
             page,
             module,
-            persistent: if self.mv >= 3 { false } else { persistent.unwrap_or(true) },
+            persistent: if self.mv >= 3 {
+                false
+            } else {
+                persistent.unwrap_or(true)
+            },
         }))
     }
 
     fn action(&mut self, key: &str, kind: ActionKind) -> Result<Option<Action>> {
-        let Some(value) = self.root.get(key) else { return Ok(None) };
+        let Some(value) = self.root.get(key) else {
+            return Ok(None);
+        };
         let allowed = match kind {
             ActionKind::Action => self.mv >= 3,
             ActionKind::BrowserAction => self.mv < 3 || self.flavor == Flavor::Firefox,
             ActionKind::PageAction => self.mv < 3 || self.flavor == Flavor::Firefox,
         };
         if !allowed {
-            self.warn(format!("{key} is not valid in manifest_version {} and is ignored", self.mv));
+            self.warn(format!(
+                "{key} is not valid in manifest_version {} and is ignored",
+                self.mv
+            ));
             return Ok(None);
         }
         let obj = expect_object(value, key)?;
@@ -1008,18 +1155,31 @@ impl<'a> Parser<'a> {
         match obj.get("default_icon") {
             None | Some(Json::Null) => {}
             Some(Json::Str(_)) => {
-                default_icon.insert(0, path_field(&obj["default_icon"], &join(key, "default_icon"))?);
+                default_icon.insert(
+                    0,
+                    path_field(&obj["default_icon"], &join(key, "default_icon"))?,
+                );
             }
             Some(v) => default_icon = parse_icon_map(v, &join(key, "default_icon"))?,
         }
-        Ok(Some(Action { kind, default_title, default_popup, default_icon }))
+        Ok(Some(Action {
+            kind,
+            default_title,
+            default_popup,
+            default_icon,
+        }))
     }
 
     fn commands(&mut self) -> Result<Vec<Command>> {
-        let Some(value) = self.root.get("commands") else { return Ok(vec![]) };
+        let Some(value) = self.root.get("commands") else {
+            return Ok(vec![]);
+        };
         let obj = expect_object(value, "commands")?;
         if obj.len() > MAX_COMMANDS {
-            return fail("commands", format!("has {} entries, limit is {MAX_COMMANDS}", obj.len()));
+            return fail(
+                "commands",
+                format!("has {} entries, limit is {MAX_COMMANDS}", obj.len()),
+            );
         }
         let mut out = Vec::new();
         let mut suggested = 0;
@@ -1035,7 +1195,8 @@ impl<'a> Parser<'a> {
             match entry.get("suggested_key") {
                 None | Some(Json::Null) => {}
                 Some(Json::Str(s)) => {
-                    validate_shortcut(s).map_err(|m| ManifestError::new(join(&path, "suggested_key"), m))?;
+                    validate_shortcut(s)
+                        .map_err(|m| ManifestError::new(join(&path, "suggested_key"), m))?;
                     suggested_key.insert("default".to_string(), s.clone());
                 }
                 Some(Json::Obj(map)) => {
@@ -1056,7 +1217,12 @@ impl<'a> Parser<'a> {
                     )
                 }
             }
-            let command = Command { name: name.clone(), description, suggested_key, global };
+            let command = Command {
+                name: name.clone(),
+                description,
+                suggested_key,
+                global,
+            };
             if !command.suggested_key.is_empty() && !command.is_action_command() {
                 suggested += 1;
             }
@@ -1069,7 +1235,9 @@ impl<'a> Parser<'a> {
     }
 
     fn web_accessible_resources(&mut self) -> Result<Vec<WebAccessibleResource>> {
-        let Some(value) = self.root.get("web_accessible_resources") else { return Ok(vec![]) };
+        let Some(value) = self.root.get("web_accessible_resources") else {
+            return Ok(vec![]);
+        };
         let array = expect_array(value, "web_accessible_resources", MAX_WAR_ENTRIES)?;
         let mut out = Vec::new();
         if self.mv < 3 {
@@ -1078,7 +1246,15 @@ impl<'a> Parser<'a> {
                 let path = format!("web_accessible_resources[{i}]");
                 match item {
                     Json::Str(_) => resources.push(path_field(item, &path)?),
-                    other => return fail(path, format!("manifest_version 2 expects strings, found {}", other.type_name())),
+                    other => {
+                        return fail(
+                            path,
+                            format!(
+                                "manifest_version 2 expects strings, found {}",
+                                other.type_name()
+                            ),
+                        )
+                    }
                 }
             }
             if !resources.is_empty() {
@@ -1104,14 +1280,20 @@ impl<'a> Parser<'a> {
             let resources_value = obj
                 .get("resources")
                 .ok_or_else(|| ManifestError::new(path.clone(), "missing \"resources\""))?;
-            let raw = string_list(resources_value, &join(&path, "resources"), MAX_RESOURCES_PER_WAR, MAX_PATH_CHARS)?;
+            let raw = string_list(
+                resources_value,
+                &join(&path, "resources"),
+                MAX_RESOURCES_PER_WAR,
+                MAX_PATH_CHARS,
+            )?;
             if raw.is_empty() {
                 return fail(join(&path, "resources"), "must not be empty");
             }
             let mut resources = Vec::new();
             for (j, r) in raw.iter().enumerate() {
                 resources.push(
-                    normalize_ext_path(r).map_err(|m| ManifestError::new(format!("{path}.resources[{j}]"), m))?,
+                    normalize_ext_path(r)
+                        .map_err(|m| ManifestError::new(format!("{path}.resources[{j}]"), m))?,
                 );
             }
             let matches = match obj.get("matches") {
@@ -1126,7 +1308,13 @@ impl<'a> Parser<'a> {
                 return fail(path, "needs a non-empty \"matches\" or \"extension_ids\"");
             }
             let use_dynamic_url = opt_bool(obj, "use_dynamic_url", &path)?.unwrap_or(false);
-            out.push(WebAccessibleResource { resources, matches, extension_ids, use_dynamic_url, any_page: false });
+            out.push(WebAccessibleResource {
+                resources,
+                matches,
+                extension_ids,
+                use_dynamic_url,
+                any_page: false,
+            });
         }
         Ok(out)
     }
@@ -1140,18 +1328,26 @@ impl<'a> Parser<'a> {
             return Ok(None);
         };
         let obj = expect_object(&self.root[key], key)?;
-        let mut out = BrowserSpecificSettings { legacy_key: legacy, ..Default::default() };
+        let mut out = BrowserSpecificSettings {
+            legacy_key: legacy,
+            ..Default::default()
+        };
         if let Some(gecko) = obj.get("gecko") {
             let path = join(key, "gecko");
             let gecko = expect_object(gecko, &path)?;
             if let Some(id) = opt_str(gecko, "id", &path, 256)? {
                 if !is_gecko_id(id) {
-                    return fail(join(&path, "id"), "must look like \"name@domain\" or \"{uuid}\"");
+                    return fail(
+                        join(&path, "id"),
+                        "must look like \"name@domain\" or \"{uuid}\"",
+                    );
                 }
                 out.gecko_id = Some(id.to_string());
             }
-            out.strict_min_version = opt_str(gecko, "strict_min_version", &path, 64)?.map(str::to_string);
-            out.strict_max_version = opt_str(gecko, "strict_max_version", &path, 64)?.map(str::to_string);
+            out.strict_min_version =
+                opt_str(gecko, "strict_min_version", &path, 64)?.map(str::to_string);
+            out.strict_max_version =
+                opt_str(gecko, "strict_max_version", &path, 64)?.map(str::to_string);
             out.update_url = opt_str(gecko, "update_url", &path, 2048)?.map(str::to_string);
         }
         if legacy {
@@ -1161,7 +1357,9 @@ impl<'a> Parser<'a> {
     }
 
     fn content_security_policy(&mut self) -> Result<ContentSecurityPolicy> {
-        let Some(value) = self.root.get("content_security_policy") else { return Ok(Default::default()) };
+        let Some(value) = self.root.get("content_security_policy") else {
+            return Ok(Default::default());
+        };
         match value {
             Json::Str(_) if self.mv < 3 => Ok(ContentSecurityPolicy {
                 extension_pages: Some(expect_str(value, "content_security_policy", 8192)?.to_string()),
@@ -1180,9 +1378,13 @@ impl<'a> Parser<'a> {
     }
 
     fn rule_resources(&mut self) -> Result<Vec<RuleResource>> {
-        let Some(value) = self.root.get("declarative_net_request") else { return Ok(vec![]) };
+        let Some(value) = self.root.get("declarative_net_request") else {
+            return Ok(vec![]);
+        };
         let obj = expect_object(value, "declarative_net_request")?;
-        let Some(resources) = obj.get("rule_resources") else { return Ok(vec![]) };
+        let Some(resources) = obj.get("rule_resources") else {
+            return Ok(vec![]);
+        };
         let path = "declarative_net_request.rule_resources";
         let array = expect_array(resources, path, MAX_RULE_RESOURCES)?;
         let mut out: Vec<RuleResource> = Vec::new();
@@ -1191,21 +1393,34 @@ impl<'a> Parser<'a> {
             let entry = expect_object(item, &p)?;
             let id = opt_str(entry, "id", &p, 128)?
                 .filter(|s| !s.is_empty() && !s.starts_with('_'))
-                .ok_or_else(|| ManifestError::new(join(&p, "id"), "must be a non-empty string not starting with \"_\""))?
+                .ok_or_else(|| {
+                    ManifestError::new(
+                        join(&p, "id"),
+                        "must be a non-empty string not starting with \"_\"",
+                    )
+                })?
                 .to_string();
             if out.iter().any(|r| r.id == id) {
                 return fail(join(&p, "id"), format!("duplicate ruleset id \"{id}\""));
             }
-            let path_value = entry.get("path").ok_or_else(|| ManifestError::new(p.clone(), "missing \"path\""))?;
+            let path_value = entry
+                .get("path")
+                .ok_or_else(|| ManifestError::new(p.clone(), "missing \"path\""))?;
             let rule_path = path_field(path_value, &join(&p, "path"))?;
             let enabled = opt_bool(entry, "enabled", &p)?.unwrap_or(false);
-            out.push(RuleResource { id, enabled, path: rule_path });
+            out.push(RuleResource {
+                id,
+                enabled,
+                path: rule_path,
+            });
         }
         Ok(out)
     }
 
     fn externally_connectable(&mut self) -> Result<Option<ExternallyConnectable>> {
-        let Some(value) = self.root.get("externally_connectable") else { return Ok(None) };
+        let Some(value) = self.root.get("externally_connectable") else {
+            return Ok(None);
+        };
         let obj = expect_object(value, "externally_connectable")?;
         let ids = match obj.get("ids") {
             Some(v) => string_list(v, "externally_connectable.ids", 256, 64)?,
@@ -1236,7 +1451,10 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 fn parse_icon_map(value: &Json, path: &str) -> Result<BTreeMap<u32, String>> {
     let obj = expect_object(value, path)?;
     if obj.len() > MAX_ICONS {
-        return fail(path, format!("has {} icons, limit is {MAX_ICONS}", obj.len()));
+        return fail(
+            path,
+            format!("has {} icons, limit is {MAX_ICONS}", obj.len()),
+        );
     }
     let mut out = BTreeMap::new();
     for (size, file) in obj {
@@ -1245,7 +1463,9 @@ fn parse_icon_map(value: &Json, path: &str) -> Result<BTreeMap<u32, String>> {
             .parse()
             .ok()
             .filter(|n| (1..=4096).contains(n))
-            .ok_or_else(|| ManifestError::new(p.clone(), "icon size must be an integer from 1 to 4096"))?;
+            .ok_or_else(|| {
+                ManifestError::new(p.clone(), "icon size must be an integer from 1 to 4096")
+            })?;
         out.insert(size, path_field(file, &p)?);
     }
     Ok(out)
@@ -1274,12 +1494,16 @@ pub(crate) fn parse_content_script(obj: &Obj, path: &str, flavor: Flavor) -> Res
     let include_globs = parse_glob_list(obj, "include_globs", path)?;
     let exclude_globs = parse_glob_list(obj, "exclude_globs", path)?;
     let files = |key: &str| -> Result<Vec<String>> {
-        let Some(v) = obj.get(key) else { return Ok(vec![]) };
+        let Some(v) = obj.get(key) else {
+            return Ok(vec![]);
+        };
         let p = join(path, key);
         let list = string_list(v, &p, MAX_FILES_PER_SCRIPT, MAX_PATH_CHARS)?;
         list.iter()
             .enumerate()
-            .map(|(i, s)| normalize_ext_path(s).map_err(|m| ManifestError::new(format!("{p}[{i}]"), m)))
+            .map(|(i, s)| {
+                normalize_ext_path(s).map_err(|m| ManifestError::new(format!("{p}[{i}]"), m))
+            })
             .collect()
     };
     let js = files("js")?;
@@ -1290,13 +1514,19 @@ pub(crate) fn parse_content_script(obj: &Obj, path: &str, flavor: Flavor) -> Res
     let run_at = match opt_str(obj, "run_at", path, 32)? {
         None => RunAt::default(),
         Some(s) => RunAt::parse(s).ok_or_else(|| {
-            ManifestError::new(join(path, "run_at"), format!("expected document_start, document_end or document_idle, found \"{s}\""))
+            ManifestError::new(
+                join(path, "run_at"),
+                format!("expected document_start, document_end or document_idle, found \"{s}\""),
+            )
         })?,
     };
     let world = match opt_str(obj, "world", path, 32)? {
         None => World::default(),
         Some(s) => World::parse(s).ok_or_else(|| {
-            ManifestError::new(join(path, "world"), format!("expected ISOLATED or MAIN, found \"{s}\""))
+            ManifestError::new(
+                join(path, "world"),
+                format!("expected ISOLATED or MAIN, found \"{s}\""),
+            )
         })?,
     };
     Ok(ContentScript {
@@ -1316,23 +1546,86 @@ pub(crate) fn parse_content_script(obj: &Obj, path: &str, flavor: Flavor) -> Res
 }
 
 const KNOWN_KEYS: &[&str] = &[
-    "manifest_version", "name", "short_name", "version", "version_name", "description", "author", "homepage_url",
-    "default_locale", "permissions", "optional_permissions", "host_permissions", "optional_host_permissions",
-    "content_scripts", "background", "action", "browser_action", "page_action", "commands",
-    "web_accessible_resources", "browser_specific_settings", "applications", "icons", "options_ui", "options_page",
-    "content_security_policy", "declarative_net_request", "externally_connectable", "incognito",
-    "minimum_chrome_version", "key", "update_url", "short_description", "$schema",
+    "manifest_version",
+    "name",
+    "short_name",
+    "version",
+    "version_name",
+    "description",
+    "author",
+    "homepage_url",
+    "default_locale",
+    "permissions",
+    "optional_permissions",
+    "host_permissions",
+    "optional_host_permissions",
+    "content_scripts",
+    "background",
+    "action",
+    "browser_action",
+    "page_action",
+    "commands",
+    "web_accessible_resources",
+    "browser_specific_settings",
+    "applications",
+    "icons",
+    "options_ui",
+    "options_page",
+    "content_security_policy",
+    "declarative_net_request",
+    "externally_connectable",
+    "incognito",
+    "minimum_chrome_version",
+    "key",
+    "update_url",
+    "short_description",
+    "$schema",
 ];
 
 /// Manifest keys real browsers accept that Gust parses past but does not implement.
 pub const UNSUPPORTED_KEYS: &[&str] = &[
-    "devtools_page", "chrome_url_overrides", "omnibox", "side_panel", "sidebar_action", "theme", "theme_experiment",
-    "chrome_settings_overrides", "search_provider", "protocol_handlers", "user_scripts", "storage", "tts_engine",
-    "input_components", "file_browser_handlers", "file_system_provider_capabilities", "oauth2", "nacl_modules",
-    "sandbox", "import", "export", "requirements", "offline_enabled", "system_indicator", "chrome_ui_overrides",
-    "cross_origin_embedder_policy", "cross_origin_opener_policy", "differential_fingerprint", "event_rules",
-    "export_to_ice", "automation", "ime", "l10n_resources", "dictionaries", "hidden", "browser_action_unused",
-    "content_capabilities", "platforms", "spellcheck", "current_locale", "minimum_opera_version", "permissions_unused",
+    "devtools_page",
+    "chrome_url_overrides",
+    "omnibox",
+    "side_panel",
+    "sidebar_action",
+    "theme",
+    "theme_experiment",
+    "chrome_settings_overrides",
+    "search_provider",
+    "protocol_handlers",
+    "user_scripts",
+    "storage",
+    "tts_engine",
+    "input_components",
+    "file_browser_handlers",
+    "file_system_provider_capabilities",
+    "oauth2",
+    "nacl_modules",
+    "sandbox",
+    "import",
+    "export",
+    "requirements",
+    "offline_enabled",
+    "system_indicator",
+    "chrome_ui_overrides",
+    "cross_origin_embedder_policy",
+    "cross_origin_opener_policy",
+    "differential_fingerprint",
+    "event_rules",
+    "export_to_ice",
+    "automation",
+    "ime",
+    "l10n_resources",
+    "dictionaries",
+    "hidden",
+    "browser_action_unused",
+    "content_capabilities",
+    "platforms",
+    "spellcheck",
+    "current_locale",
+    "minimum_opera_version",
+    "permissions_unused",
 ];
 
 impl Manifest {
@@ -1342,7 +1635,8 @@ impl Manifest {
     }
 
     pub fn parse(text: &str, locales: &dyn LocaleProvider, ui_locale: &str) -> Result<Manifest> {
-        let root = json::parse(text, Limits::MANIFEST).map_err(|e| ManifestError::new("", format!("invalid JSON: {e}")))?;
+        let root = json::parse(text, Limits::MANIFEST)
+            .map_err(|e| ManifestError::new("", format!("invalid JSON: {e}")))?;
         let root = root
             .as_object()
             .ok_or_else(|| ManifestError::new("", "the top level must be an object"))?;
@@ -1350,17 +1644,36 @@ impl Manifest {
         let mv = match root.get("manifest_version") {
             None => return fail("manifest_version", "is required (use 2 or 3)"),
             Some(Json::Num(n)) if *n == 2.0 || *n == 3.0 => *n as u8,
-            Some(Json::Num(n)) => return fail("manifest_version", format!("must be 2 or 3, found {n}")),
-            Some(v) => return fail("manifest_version", format!("expected a number, found {}", v.type_name())),
+            Some(Json::Num(n)) => {
+                return fail("manifest_version", format!("must be 2 or 3, found {n}"))
+            }
+            Some(v) => {
+                return fail(
+                    "manifest_version",
+                    format!("expected a number, found {}", v.type_name()),
+                )
+            }
         };
 
         let has_gecko = ["browser_specific_settings", "applications"]
             .iter()
             .any(|k| root.get(*k).and_then(|v| v.get("gecko")).is_some());
-        let background_scripts_only = root.get("background").is_some_and(|b| b.get("scripts").is_some() && b.get("service_worker").is_none());
-        let flavor = if has_gecko || (mv >= 3 && background_scripts_only) { Flavor::Firefox } else { Flavor::Chrome };
+        let background_scripts_only = root
+            .get("background")
+            .is_some_and(|b| b.get("scripts").is_some() && b.get("service_worker").is_none());
+        let flavor = if has_gecko || (mv >= 3 && background_scripts_only) {
+            Flavor::Firefox
+        } else {
+            Flavor::Chrome
+        };
 
-        let mut parser = Parser { mv, flavor, i18n: None, warnings: Vec::new(), root };
+        let mut parser = Parser {
+            mv,
+            flavor,
+            i18n: None,
+            warnings: Vec::new(),
+            root,
+        };
 
         // Locales first: every localizable field below depends on them.
         let default_locale = parser_default_locale(root)?;
@@ -1368,14 +1681,21 @@ impl Manifest {
         match (&default_locale, available.is_empty()) {
             (Some(default), false) => {
                 parser.i18n = Some(
-                    I18n::load(locales, default, ui_locale, "").map_err(|m| ManifestError::new("default_locale", m))?,
+                    I18n::load(locales, default, ui_locale, "")
+                        .map_err(|m| ManifestError::new("default_locale", m))?,
                 );
             }
             (None, false) => {
-                return fail("default_locale", "is required when the extension has a _locales directory");
+                return fail(
+                    "default_locale",
+                    "is required when the extension has a _locales directory",
+                );
             }
             (Some(_), true) => {
-                return fail("default_locale", "is set but the extension has no _locales directory");
+                return fail(
+                    "default_locale",
+                    "is set but the extension has no _locales directory",
+                );
             }
             (None, true) => {}
         }
@@ -1385,18 +1705,26 @@ impl Manifest {
             _ => return fail("name", "is required and must not be empty"),
         };
         if name.chars().count() > SOFT_NAME_CHARS {
-            parser.warn(format!("name is longer than {SOFT_NAME_CHARS} characters; stores truncate or reject it"));
+            parser.warn(format!(
+                "name is longer than {SOFT_NAME_CHARS} characters; stores truncate or reject it"
+            ));
         }
         let version = match opt_str(root, "version", "", 100)? {
             Some(v) => v.to_string(),
             None => return fail("version", "is required"),
         };
-        let valid_version = if flavor == Flavor::Firefox { is_toolkit_version(&version) } else { is_chrome_version(&version) };
+        let valid_version = if flavor == Flavor::Firefox {
+            is_toolkit_version(&version)
+        } else {
+            is_chrome_version(&version)
+        };
         if !valid_version {
             return fail(
                 "version",
                 if flavor == Flavor::Firefox {
-                    format!("\"{version}\" is not a valid version (letters, digits and . - + _ only)")
+                    format!(
+                        "\"{version}\" is not a valid version (letters, digits and . - + _ only)"
+                    )
                 } else {
                     format!("\"{version}\" must be one to four dot-separated integers from 0 to 65535 (for example 1.2.3)")
                 },
@@ -1405,7 +1733,10 @@ impl Manifest {
         let short_name = parser.localized(root, "short_name", "", MAX_NAME_CHARS)?;
         let version_name = opt_str(root, "version_name", "", 100)?.map(str::to_string);
         let description = parser.localized(root, "description", "", MAX_DESCRIPTION_CHARS)?;
-        if description.as_ref().is_some_and(|d| d.chars().count() > SOFT_DESCRIPTION_CHARS) {
+        if description
+            .as_ref()
+            .is_some_and(|d| d.chars().count() > SOFT_DESCRIPTION_CHARS)
+        {
             parser.warn(format!("description is longer than {SOFT_DESCRIPTION_CHARS} characters; Chrome rejects it in the store"));
         }
         let author = match root.get("author") {
@@ -1437,10 +1768,18 @@ impl Manifest {
         let options_ui = match (root.get("options_ui"), root.get("options_page")) {
             (Some(v), _) => {
                 let o = expect_object(v, "options_ui")?;
-                let page = o.get("page").ok_or_else(|| ManifestError::new("options_ui", "missing \"page\""))?;
-                Some(OptionsUi { page: path_field(page, "options_ui.page")?, open_in_tab: opt_bool(o, "open_in_tab", "options_ui")?.unwrap_or(false) })
+                let page = o
+                    .get("page")
+                    .ok_or_else(|| ManifestError::new("options_ui", "missing \"page\""))?;
+                Some(OptionsUi {
+                    page: path_field(page, "options_ui.page")?,
+                    open_in_tab: opt_bool(o, "open_in_tab", "options_ui")?.unwrap_or(false),
+                })
             }
-            (None, Some(v)) => Some(OptionsUi { page: path_field(v, "options_page")?, open_in_tab: true }),
+            (None, Some(v)) => Some(OptionsUi {
+                page: path_field(v, "options_page")?,
+                open_in_tab: true,
+            }),
             (None, None) => None,
         };
         let content_security_policy = parser.content_security_policy()?;
@@ -1450,9 +1789,15 @@ impl Manifest {
             None | Some("spanning") => IncognitoMode::Spanning,
             Some("split") => IncognitoMode::Split,
             Some("not_allowed") => IncognitoMode::NotAllowed,
-            Some(other) => return fail("incognito", format!("expected spanning, split or not_allowed, found \"{other}\"")),
+            Some(other) => {
+                return fail(
+                    "incognito",
+                    format!("expected spanning, split or not_allowed, found \"{other}\""),
+                )
+            }
         };
-        let minimum_browser_version = opt_str(root, "minimum_chrome_version", "", 64)?.map(str::to_string);
+        let minimum_browser_version =
+            opt_str(root, "minimum_chrome_version", "", 64)?.map(str::to_string);
         let key = opt_str(root, "key", "", 8192)?.map(str::to_string);
 
         let mut unsupported_keys = Vec::new();
@@ -1470,7 +1815,10 @@ impl Manifest {
             }
         }
 
-        let extension_id_for_i18n = browser_specific_settings.as_ref().and_then(|b| b.gecko_id.clone()).unwrap_or_default();
+        let extension_id_for_i18n = browser_specific_settings
+            .as_ref()
+            .and_then(|b| b.gecko_id.clone())
+            .unwrap_or_default();
         if let Some(i18n) = parser.i18n.as_mut() {
             i18n.extension_id = extension_id_for_i18n;
         }
@@ -1513,7 +1861,9 @@ impl Manifest {
 
     /// The Firefox add-on id, when the manifest declares one.
     pub fn gecko_id(&self) -> Option<&str> {
-        self.browser_specific_settings.as_ref().and_then(|b| b.gecko_id.as_deref())
+        self.browser_specific_settings
+            .as_ref()
+            .and_then(|b| b.gecko_id.as_deref())
     }
 
     /// Every host pattern the extension declares: required, optional and content-script matches.
@@ -1532,9 +1882,14 @@ impl Manifest {
 
     /// May `requester` load `path` (extension-relative) from a web page or another extension?
     pub fn is_web_accessible(&self, path: &str, requester: &Requester) -> bool {
-        let Ok(path) = normalize_ext_path(path) else { return false };
+        let Ok(path) = normalize_ext_path(path) else {
+            return false;
+        };
         self.web_accessible_resources.iter().any(|entry| {
-            let covered = entry.resources.iter().any(|g| Glob::new(g, false).matches(&path));
+            let covered = entry
+                .resources
+                .iter()
+                .any(|g| Glob::new(g, false).matches(&path));
             if !covered {
                 return false;
             }
@@ -1545,10 +1900,18 @@ impl Manifest {
                 Requester::Page(url) => {
                     // Only the origin of a pattern matters: test against the origin's root.
                     parse_url(&format!("{}/", url.origin())).is_some_and(|root| {
-                        entry.matches.iter().any(|m| m.matches(&UrlParts { path_and_query: "/".into(), ..root.clone() }))
+                        entry.matches.iter().any(|m| {
+                            m.matches(&UrlParts {
+                                path_and_query: "/".into(),
+                                ..root.clone()
+                            })
+                        })
                     })
                 }
-                Requester::Extension(id) => entry.extension_ids.iter().any(|allowed| allowed == "*" || allowed == id),
+                Requester::Extension(id) => entry
+                    .extension_ids
+                    .iter()
+                    .any(|allowed| allowed == "*" || allowed == id),
             }
         })
     }
@@ -1558,7 +1921,10 @@ fn parser_default_locale(root: &Obj) -> Result<Option<String>> {
     match opt_str(root, "default_locale", "", 16)? {
         None => Ok(None),
         Some(l) if is_valid_locale_name(l) => Ok(Some(l.to_string())),
-        Some(l) => fail("default_locale", format!("\"{l}\" is not a valid locale name")),
+        Some(l) => fail(
+            "default_locale",
+            format!("\"{l}\" is not a valid locale name"),
+        ),
     }
 }
 
@@ -1604,11 +1970,22 @@ mod tests {
     fn required_fields_and_clear_errors() {
         let e = err(r#"{"name":"x","version":"1"}"#);
         assert_eq!(e.field, "manifest_version");
-        assert_eq!(e.to_string(), "manifest.json: manifest_version: is required (use 2 or 3)");
-        assert_eq!(err(r#"{"manifest_version":1,"name":"x","version":"1"}"#).field, "manifest_version");
-        assert!(err(r#"{"manifest_version":"3","name":"x","version":"1"}"#).message.contains("expected a number"));
+        assert_eq!(
+            e.to_string(),
+            "manifest.json: manifest_version: is required (use 2 or 3)"
+        );
+        assert_eq!(
+            err(r#"{"manifest_version":1,"name":"x","version":"1"}"#).field,
+            "manifest_version"
+        );
+        assert!(err(r#"{"manifest_version":"3","name":"x","version":"1"}"#)
+            .message
+            .contains("expected a number"));
         assert_eq!(err(r#"{"manifest_version":3,"version":"1"}"#).field, "name");
-        assert_eq!(err(r#"{"manifest_version":3,"name":"  ","version":"1"}"#).field, "name");
+        assert_eq!(
+            err(r#"{"manifest_version":3,"name":"  ","version":"1"}"#).field,
+            "name"
+        );
         assert_eq!(err(r#"{"manifest_version":3,"name":"x"}"#).field, "version");
         assert_eq!(err("[]").field, "");
         assert!(err("{").message.contains("invalid JSON"));
@@ -1629,22 +2006,41 @@ mod tests {
 
     #[test]
     fn manifest_size_is_bounded() {
-        let big = format!(r#"{{"manifest_version":3,"name":"x","version":"1","description":"{}"}}"#, "a".repeat(2 * 1024 * 1024));
+        let big = format!(
+            r#"{{"manifest_version":3,"name":"x","version":"1","description":"{}"}}"#,
+            "a".repeat(2 * 1024 * 1024)
+        );
         assert!(err(&big).message.contains("limit"));
-        let deep = format!(r#"{{"manifest_version":3,"name":"x","version":"1","x":{}{}}}"#, "[".repeat(100), "]".repeat(100));
+        let deep = format!(
+            r#"{{"manifest_version":3,"name":"x","version":"1","x":{}{}}}"#,
+            "[".repeat(100),
+            "]".repeat(100)
+        );
         assert!(err(&deep).message.contains("deep"));
     }
 
     #[test]
     fn name_and_description_limits() {
         let long = "n".repeat(MAX_NAME_CHARS + 1);
-        assert_eq!(err(&format!(r#"{{"manifest_version":3,"name":"{long}","version":"1"}}"#)).field, "name");
-        let m = ok(&format!(r#"{{"manifest_version":3,"name":"{}","version":"1"}}"#, "n".repeat(100)));
+        assert_eq!(
+            err(&format!(
+                r#"{{"manifest_version":3,"name":"{long}","version":"1"}}"#
+            ))
+            .field,
+            "name"
+        );
+        let m = ok(&format!(
+            r#"{{"manifest_version":3,"name":"{}","version":"1"}}"#,
+            "n".repeat(100)
+        ));
         assert!(m.warnings.iter().any(|w| w.contains("name is longer")));
         let m = ok(&with(&format!(r#""description":"{}""#, "d".repeat(200))));
         assert!(m.warnings.iter().any(|w| w.contains("description")));
         let too_long = "d".repeat(MAX_DESCRIPTION_CHARS + 1);
-        assert_eq!(err(&with(&format!(r#""description":"{too_long}""#))).field, "description");
+        assert_eq!(
+            err(&with(&format!(r#""description":"{too_long}""#))).field,
+            "description"
+        );
     }
 
     #[test]
@@ -1652,12 +2048,27 @@ mod tests {
         for good in ["1", "1.0", "1.2.3", "1.2.3.4", "0.0.1", "65535.0"] {
             assert!(is_chrome_version(good), "{good}");
         }
-        for bad in ["", "1.2.3.4.5", "01.0", "1.a", "65536", "1..2", "-1", "1.0-beta", " 1"] {
+        for bad in [
+            "",
+            "1.2.3.4.5",
+            "01.0",
+            "1.a",
+            "65536",
+            "1..2",
+            "-1",
+            "1.0-beta",
+            " 1",
+        ] {
             assert!(!is_chrome_version(bad), "{bad:?}");
         }
-        assert_eq!(err(r#"{"manifest_version":3,"name":"x","version":"1.0-beta"}"#).field, "version");
+        assert_eq!(
+            err(r#"{"manifest_version":3,"name":"x","version":"1.0-beta"}"#).field,
+            "version"
+        );
         // Firefox flavour accepts toolkit versions.
-        let m = ok(r#"{"manifest_version":2,"name":"x","version":"1.0beta2","browser_specific_settings":{"gecko":{"id":"a@b.c"}}}"#);
+        let m = ok(
+            r#"{"manifest_version":2,"name":"x","version":"1.0beta2","browser_specific_settings":{"gecko":{"id":"a@b.c"}}}"#,
+        );
         assert_eq!(m.version, "1.0beta2");
         assert!(!is_toolkit_version("") && !is_toolkit_version("-x") && !is_toolkit_version("a b"));
     }
@@ -1667,7 +2078,9 @@ mod tests {
     #[test]
     fn flavour_detection() {
         assert_eq!(ok(MIN3).flavor, Flavor::Chrome);
-        let ff = ok(r#"{"manifest_version":2,"name":"x","version":"1","applications":{"gecko":{"id":"x@y.z"}}}"#);
+        let ff = ok(
+            r#"{"manifest_version":2,"name":"x","version":"1","applications":{"gecko":{"id":"x@y.z"}}}"#,
+        );
         assert_eq!(ff.flavor, Flavor::Firefox);
         assert!(ff.warnings.iter().any(|w| w.contains("applications")));
         assert_eq!(ff.gecko_id(), Some("x@y.z"));
@@ -1679,15 +2092,30 @@ mod tests {
 
     #[test]
     fn gecko_id_validation() {
-        for good in ["a@b.c", "my-addon@example.org", "{12345678-1234-1234-1234-123456789abc}"] {
+        for good in [
+            "a@b.c",
+            "my-addon@example.org",
+            "{12345678-1234-1234-1234-123456789abc}",
+        ] {
             assert!(is_gecko_id(good), "{good}");
         }
-        for bad in ["", "plain", "a@", "a b@c", "{1234}", "{12345678-1234-1234-1234-123456789abg}"] {
+        for bad in [
+            "",
+            "plain",
+            "a@",
+            "a b@c",
+            "{1234}",
+            "{12345678-1234-1234-1234-123456789abg}",
+        ] {
             assert!(!is_gecko_id(bad), "{bad}");
         }
-        let e = err(&with(r#""browser_specific_settings":{"gecko":{"id":"nope"}}"#));
+        let e = err(&with(
+            r#""browser_specific_settings":{"gecko":{"id":"nope"}}"#,
+        ));
         assert_eq!(e.field, "browser_specific_settings.gecko.id");
-        let m = ok(&with(r#""browser_specific_settings":{"gecko":{"id":"a@b.c","strict_min_version":"109.0"},"safari":{}}"#));
+        let m = ok(&with(
+            r#""browser_specific_settings":{"gecko":{"id":"a@b.c","strict_min_version":"109.0"},"safari":{}}"#,
+        ));
         let b = m.browser_specific_settings.unwrap();
         assert_eq!(b.strict_min_version.as_deref(), Some("109.0"));
         assert!(!b.legacy_key);
@@ -1708,7 +2136,9 @@ mod tests {
 
     #[test]
     fn mv3_host_permissions() {
-        let m = ok(&with(r#""permissions":["scripting"],"host_permissions":["https://example.com/*"],"optional_host_permissions":["*://*/*"]"#));
+        let m = ok(&with(
+            r#""permissions":["scripting"],"host_permissions":["https://example.com/*"],"optional_host_permissions":["*://*/*"]"#,
+        ));
         assert_eq!(m.host_permissions[0].as_str(), "https://example.com/*");
         assert!(m.optional_host_permissions[0].is_all_hosts());
         let m = ok(&with(r#""permissions":["https://a.com/*"]"#));
@@ -1717,15 +2147,30 @@ mod tests {
 
     #[test]
     fn bad_permissions() {
-        assert_eq!(err(&with(r#""permissions":"storage""#)).field, "permissions");
-        assert_eq!(err(&with(r#""permissions":["storage",1]"#)).field, "permissions[1]");
+        assert_eq!(
+            err(&with(r#""permissions":"storage""#)).field,
+            "permissions"
+        );
+        assert_eq!(
+            err(&with(r#""permissions":["storage",1]"#)).field,
+            "permissions[1]"
+        );
         assert_eq!(err(&with(r#""permissions":[""]"#)).field, "permissions[0]");
         let e = err(&with(r#""host_permissions":["https://a.com"]"#));
         assert_eq!(e.field, "host_permissions[0]");
         assert!(e.message.contains("missing path"), "{e}");
-        assert_eq!(err(&with(r#""permissions":["foo://*/"]"#)).field, "permissions[0]");
-        let many: Vec<String> = (0..MAX_PERMISSIONS + 1).map(|i| format!("\"p{i}\"")).collect();
-        assert!(err(&with(&format!(r#""permissions":[{}]"#, many.join(",")))).message.contains("limit"));
+        assert_eq!(
+            err(&with(r#""permissions":["foo://*/"]"#)).field,
+            "permissions[0]"
+        );
+        let many: Vec<String> = (0..MAX_PERMISSIONS + 1)
+            .map(|i| format!("\"p{i}\""))
+            .collect();
+        assert!(
+            err(&with(&format!(r#""permissions":[{}]"#, many.join(","))))
+                .message
+                .contains("limit")
+        );
     }
 
     // ---- Content scripts -----------------------------------------------------------
@@ -1748,7 +2193,9 @@ mod tests {
 
     #[test]
     fn content_script_defaults() {
-        let m = ok(&with(r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"]}]"#));
+        let m = ok(&with(
+            r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"]}]"#,
+        ));
         let cs = &m.content_scripts[0];
         assert_eq!(cs.run_at, RunAt::DocumentIdle);
         assert_eq!(cs.world, World::Isolated);
@@ -1757,26 +2204,52 @@ mod tests {
 
     #[test]
     fn content_script_errors_name_the_field() {
-        let e = err(&with(r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"]},{"matches":["bad"],"js":["a.js"]}]"#));
+        let e = err(&with(
+            r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"]},{"matches":["bad"],"js":["a.js"]}]"#,
+        ));
         assert_eq!(e.field, "content_scripts[1].matches[0]");
-        assert_eq!(err(&with(r#""content_scripts":[{"js":["a.js"]}]"#)).field, "content_scripts[0]");
-        assert_eq!(err(&with(r#""content_scripts":[{"matches":[],"js":["a.js"]}]"#)).field, "content_scripts[0].matches");
-        assert_eq!(err(&with(r#""content_scripts":[{"matches":["<all_urls>"]}]"#)).field, "content_scripts[0]");
         assert_eq!(
-            err(&with(r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"],"run_at":"later"}]"#)).field,
+            err(&with(r#""content_scripts":[{"js":["a.js"]}]"#)).field,
+            "content_scripts[0]"
+        );
+        assert_eq!(
+            err(&with(r#""content_scripts":[{"matches":[],"js":["a.js"]}]"#)).field,
+            "content_scripts[0].matches"
+        );
+        assert_eq!(
+            err(&with(r#""content_scripts":[{"matches":["<all_urls>"]}]"#)).field,
+            "content_scripts[0]"
+        );
+        assert_eq!(
+            err(&with(
+                r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"],"run_at":"later"}]"#
+            ))
+            .field,
             "content_scripts[0].run_at"
         );
         assert_eq!(
-            err(&with(r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"],"world":"main"}]"#)).field,
+            err(&with(
+                r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"],"world":"main"}]"#
+            ))
+            .field,
             "content_scripts[0].world"
         );
-        assert_eq!(err(&with(r#""content_scripts":{}"#)).field, "content_scripts");
         assert_eq!(
-            err(&with(r#""content_scripts":[{"matches":["<all_urls>"],"js":["../a.js"]}]"#)).field,
+            err(&with(r#""content_scripts":{}"#)).field,
+            "content_scripts"
+        );
+        assert_eq!(
+            err(&with(
+                r#""content_scripts":[{"matches":["<all_urls>"],"js":["../a.js"]}]"#
+            ))
+            .field,
             "content_scripts[0].js[0]"
         );
         assert_eq!(
-            err(&with(r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"],"all_frames":"yes"}]"#)).field,
+            err(&with(
+                r#""content_scripts":[{"matches":["<all_urls>"],"js":["a.js"],"all_frames":"yes"}]"#
+            ))
+            .field,
             "content_scripts[0].all_frames"
         );
     }
@@ -1785,9 +2258,16 @@ mod tests {
     fn content_script_counts_are_bounded() {
         let one = r#"{"matches":["<all_urls>"],"js":["a.js"]}"#;
         let many = vec![one; MAX_CONTENT_SCRIPTS + 1].join(",");
-        assert!(err(&with(&format!(r#""content_scripts":[{many}]"#))).message.contains("limit"));
-        let files: Vec<String> = (0..MAX_FILES_PER_SCRIPT + 1).map(|i| format!("\"f{i}.js\"")).collect();
-        let e = err(&with(&format!(r#""content_scripts":[{{"matches":["<all_urls>"],"js":[{}]}}]"#, files.join(","))));
+        assert!(err(&with(&format!(r#""content_scripts":[{many}]"#)))
+            .message
+            .contains("limit"));
+        let files: Vec<String> = (0..MAX_FILES_PER_SCRIPT + 1)
+            .map(|i| format!("\"f{i}.js\""))
+            .collect();
+        let e = err(&with(&format!(
+            r#""content_scripts":[{{"matches":["<all_urls>"],"js":[{}]}}]"#,
+            files.join(",")
+        )));
         assert_eq!(e.field, "content_scripts[0].js");
     }
 
@@ -1799,8 +2279,23 @@ mod tests {
         assert_eq!(normalize_ext_path("/a/b.js").unwrap(), "a/b.js");
         assert_eq!(normalize_ext_path("./a/./b.js").unwrap(), "a/b.js");
         for bad in [
-            "", "/", "../a", "a/../b", "a/..", "//host/x", "a//b", "a/", "C:/x", "a\\b", "http://x/y.js", "a\0b",
-            "a/%2e%2e/b", "%2E%2e/x", "a%2fb", "data:text/javascript,1", "\u{7}",
+            "",
+            "/",
+            "../a",
+            "a/../b",
+            "a/..",
+            "//host/x",
+            "a//b",
+            "a/",
+            "C:/x",
+            "a\\b",
+            "http://x/y.js",
+            "a\0b",
+            "a/%2e%2e/b",
+            "%2E%2e/x",
+            "a%2fb",
+            "data:text/javascript,1",
+            "\u{7}",
         ] {
             assert!(normalize_ext_path(bad).is_err(), "{bad:?}");
         }
@@ -1811,40 +2306,93 @@ mod tests {
 
     #[test]
     fn background_variants() {
-        let m = ok(&with(r#""background":{"service_worker":"sw.js","type":"module"}"#));
+        let m = ok(&with(
+            r#""background":{"service_worker":"sw.js","type":"module"}"#,
+        ));
         let bg = m.background.unwrap();
         assert_eq!(bg.service_worker.as_deref(), Some("sw.js"));
         assert!(bg.module && !bg.persistent);
-        assert_eq!(bg.preferred_entry(), BackgroundEntry::ServiceWorker("sw.js"));
+        assert_eq!(
+            bg.preferred_entry(),
+            BackgroundEntry::ServiceWorker("sw.js")
+        );
 
         let m = ok(&with2(r#""background":{"scripts":["a.js","b.js"]}"#));
         let bg = m.background.unwrap();
         assert!(bg.persistent);
-        assert_eq!(bg.preferred_entry(), BackgroundEntry::Scripts(&["a.js".to_string(), "b.js".to_string()]));
+        assert_eq!(
+            bg.preferred_entry(),
+            BackgroundEntry::Scripts(&["a.js".to_string(), "b.js".to_string()])
+        );
 
-        let m = ok(&with2(r#""background":{"page":"bg.html","persistent":false}"#));
-        assert_eq!(m.background.as_ref().unwrap().preferred_entry(), BackgroundEntry::Page("bg.html"));
+        let m = ok(&with2(
+            r#""background":{"page":"bg.html","persistent":false}"#,
+        ));
+        assert_eq!(
+            m.background.as_ref().unwrap().preferred_entry(),
+            BackgroundEntry::Page("bg.html")
+        );
         assert!(!m.background.unwrap().persistent);
 
         // Both worker and scripts: prefer scripts (works without service workers).
-        let m = ok(&with(r#""background":{"service_worker":"sw.js","scripts":["bg.js"]}"#));
-        assert_eq!(m.background.unwrap().preferred_entry(), BackgroundEntry::Scripts(&["bg.js".to_string()]));
+        let m = ok(&with(
+            r#""background":{"service_worker":"sw.js","scripts":["bg.js"]}"#,
+        ));
+        assert_eq!(
+            m.background.unwrap().preferred_entry(),
+            BackgroundEntry::Scripts(&["bg.js".to_string()])
+        );
     }
 
     #[test]
     fn background_errors() {
         assert_eq!(err(&with(r#""background":{}"#)).field, "background");
-        assert_eq!(err(&with(r#""background":{"scripts":[]}"#)).field, "background.scripts");
-        assert_eq!(err(&with(r#""background":{"page":"b.html"}"#)).field, "background.page");
-        assert_eq!(err(&with2(r#""background":{"scripts":["a.js"],"page":"b.html"}"#)).field, "background");
-        assert_eq!(err(&with2(r#""background":{"service_worker":"sw.js"}"#)).field, "background.service_worker");
-        assert_eq!(err(&with(r#""background":{"service_worker":"../sw.js"}"#)).field, "background.service_worker");
-        assert_eq!(err(&with(r#""background":{"service_worker":"sw.js","persistent":true}"#)).field, "background.persistent");
-        assert_eq!(err(&with(r#""background":{"service_worker":"sw.js","type":"esm"}"#)).field, "background.type");
-        assert_eq!(err(&with(r#""background":{"scripts":["a.js","/../b.js"]}"#)).field, "background.scripts[1]");
+        assert_eq!(
+            err(&with(r#""background":{"scripts":[]}"#)).field,
+            "background.scripts"
+        );
+        assert_eq!(
+            err(&with(r#""background":{"page":"b.html"}"#)).field,
+            "background.page"
+        );
+        assert_eq!(
+            err(&with2(
+                r#""background":{"scripts":["a.js"],"page":"b.html"}"#
+            ))
+            .field,
+            "background"
+        );
+        assert_eq!(
+            err(&with2(r#""background":{"service_worker":"sw.js"}"#)).field,
+            "background.service_worker"
+        );
+        assert_eq!(
+            err(&with(r#""background":{"service_worker":"../sw.js"}"#)).field,
+            "background.service_worker"
+        );
+        assert_eq!(
+            err(&with(
+                r#""background":{"service_worker":"sw.js","persistent":true}"#
+            ))
+            .field,
+            "background.persistent"
+        );
+        assert_eq!(
+            err(&with(
+                r#""background":{"service_worker":"sw.js","type":"esm"}"#
+            ))
+            .field,
+            "background.type"
+        );
+        assert_eq!(
+            err(&with(r#""background":{"scripts":["a.js","/../b.js"]}"#)).field,
+            "background.scripts[1]"
+        );
         assert_eq!(err(&with(r#""background":"bg.js""#)).field, "background");
         // Firefox flavour only warns about persistent in MV3.
-        let m = ok(&with(r#""background":{"scripts":["a.js"],"persistent":true}"#));
+        let m = ok(&with(
+            r#""background":{"scripts":["a.js"],"persistent":true}"#,
+        ));
         assert!(m.warnings.iter().any(|w| w.contains("persistent")));
     }
 
@@ -1860,8 +2408,13 @@ mod tests {
         assert_eq!(a.default_popup.as_deref(), Some("p.html"));
         assert_eq!(a.default_icon.get(&32).map(String::as_str), Some("i32.png"));
 
-        let m = ok(&with2(r#""browser_action":{"default_icon":"i.png"},"page_action":{"default_title":"P"}"#));
-        assert_eq!(m.action.unwrap().default_icon.get(&0).map(String::as_str), Some("i.png"));
+        let m = ok(&with2(
+            r#""browser_action":{"default_icon":"i.png"},"page_action":{"default_title":"P"}"#,
+        ));
+        assert_eq!(
+            m.action.unwrap().default_icon.get(&0).map(String::as_str),
+            Some("i.png")
+        );
         assert_eq!(m.page_action.unwrap().kind, ActionKind::PageAction);
 
         let m = ok(&with(r#""browser_action":{"default_title":"x"}"#));
@@ -1872,8 +2425,14 @@ mod tests {
 
         let m = ok(&with(r#""action":{"default_popup":""}"#));
         assert!(m.action.unwrap().default_popup.is_none());
-        assert_eq!(err(&with(r#""action":{"default_popup":"../p.html"}"#)).field, "action.default_popup");
-        assert_eq!(err(&with(r#""action":{"default_icon":{"big":"x.png"}}"#)).field, "action.default_icon.big");
+        assert_eq!(
+            err(&with(r#""action":{"default_popup":"../p.html"}"#)).field,
+            "action.default_popup"
+        );
+        assert_eq!(
+            err(&with(r#""action":{"default_icon":{"big":"x.png"}}"#)).field,
+            "action.default_icon.big"
+        );
         assert_eq!(err(&with(r#""action":[]"#)).field, "action");
     }
 
@@ -1886,27 +2445,74 @@ mod tests {
             "toggle":{"description":"Toggle","suggested_key":"Alt+T"},"media":{"suggested_key":{"default":"MediaPlayPause"}}}"#,
         ));
         assert_eq!(m.commands.len(), 3);
-        let exec = m.commands.iter().find(|c| c.name == "_execute_action").unwrap();
+        let exec = m
+            .commands
+            .iter()
+            .find(|c| c.name == "_execute_action")
+            .unwrap();
         assert!(exec.is_action_command());
         assert_eq!(exec.suggested_key["mac"], "Command+Shift+Y");
-        assert_eq!(m.commands.iter().find(|c| c.name == "toggle").unwrap().suggested_key["default"], "Alt+T");
+        assert_eq!(
+            m.commands
+                .iter()
+                .find(|c| c.name == "toggle")
+                .unwrap()
+                .suggested_key["default"],
+            "Alt+T"
+        );
     }
 
     #[test]
     fn shortcut_validation() {
-        for good in ["Ctrl+Shift+Y", "Alt+1", "Command+Comma", "MacCtrl+Space", "F5", "Ctrl+F12", "MediaStop", "Ctrl+Alt+Shift+PageUp", "Alt+Left"] {
+        for good in [
+            "Ctrl+Shift+Y",
+            "Alt+1",
+            "Command+Comma",
+            "MacCtrl+Space",
+            "F5",
+            "Ctrl+F12",
+            "MediaStop",
+            "Ctrl+Alt+Shift+PageUp",
+            "Alt+Left",
+        ] {
             assert!(validate_shortcut(good).is_ok(), "{good}");
         }
-        for bad in ["", "Y", "Shift+Y", "Ctrl+", "Ctrl+A+B", "Ctrl+Ctrl+A", "Ctrl+a", "Ctrl+F13", "Ctrl+Hyper+A", "Ctrl+Enter", "+", "Ctrl+Shift"] {
+        for bad in [
+            "",
+            "Y",
+            "Shift+Y",
+            "Ctrl+",
+            "Ctrl+A+B",
+            "Ctrl+Ctrl+A",
+            "Ctrl+a",
+            "Ctrl+F13",
+            "Ctrl+Hyper+A",
+            "Ctrl+Enter",
+            "+",
+            "Ctrl+Shift",
+        ] {
             assert!(validate_shortcut(bad).is_err(), "{bad:?}");
         }
-        let e = err(&with(r#""commands":{"x":{"suggested_key":{"default":"Q"}}}"#));
+        let e = err(&with(
+            r#""commands":{"x":{"suggested_key":{"default":"Q"}}}"#,
+        ));
         assert_eq!(e.field, "commands.x.suggested_key.default");
-        let e = err(&with(r#""commands":{"x":{"suggested_key":{"beos":"Ctrl+Q"}}}"#));
+        let e = err(&with(
+            r#""commands":{"x":{"suggested_key":{"beos":"Ctrl+Q"}}}"#,
+        ));
         assert!(e.message.contains("unknown platform"));
-        assert_eq!(err(&with(r#""commands":{"x":{"suggested_key":5}}"#)).field, "commands.x.suggested_key");
-        let five: String = (0..5).map(|i| format!(r#""c{i}":{{"suggested_key":"Ctrl+{i}"}}"#)).collect::<Vec<_>>().join(",");
-        assert!(ok(&with(&format!(r#""commands":{{{five}}}"#))).warnings.iter().any(|w| w.contains("four")));
+        assert_eq!(
+            err(&with(r#""commands":{"x":{"suggested_key":5}}"#)).field,
+            "commands.x.suggested_key"
+        );
+        let five: String = (0..5)
+            .map(|i| format!(r#""c{i}":{{"suggested_key":"Ctrl+{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(ok(&with(&format!(r#""commands":{{{five}}}"#)))
+            .warnings
+            .iter()
+            .any(|w| w.contains("four")));
     }
 
     // ---- web_accessible_resources ------------------------------------------------------------
@@ -1924,13 +2530,18 @@ mod tests {
         assert!(!m.is_web_accessible("secret.js", &page("https://example.com/")));
         assert!(!m.is_web_accessible("img/../secret.js", &page("https://example.com/")));
         assert!(!m.is_web_accessible("shared/a.js", &page("https://example.com/")));
-        assert!(m.is_web_accessible("shared/a.js", &Requester::Extension("abcdefghijklmnopabcdefghijklmnop".into())));
+        assert!(m.is_web_accessible(
+            "shared/a.js",
+            &Requester::Extension("abcdefghijklmnopabcdefghijklmnop".into())
+        ));
         assert!(!m.is_web_accessible("shared/a.js", &Requester::Extension("other".into())));
     }
 
     #[test]
     fn war_mv2_is_open_to_all_pages() {
-        let m = ok(&with2(r#""web_accessible_resources":["icons/*","page.html"]"#));
+        let m = ok(&with2(
+            r#""web_accessible_resources":["icons/*","page.html"]"#,
+        ));
         let page = Requester::Page(parse_url("https://anything.org/").unwrap());
         assert!(m.is_web_accessible("icons/a.png", &page));
         assert!(m.is_web_accessible("page.html", &page));
@@ -1939,18 +2550,42 @@ mod tests {
 
     #[test]
     fn war_errors() {
-        assert_eq!(err(&with(r#""web_accessible_resources":["a.png"]"#)).field, "web_accessible_resources[0]");
-        assert_eq!(err(&with(r#""web_accessible_resources":[{"matches":["<all_urls>"]}]"#)).field, "web_accessible_resources[0]");
         assert_eq!(
-            err(&with(r#""web_accessible_resources":[{"resources":[],"matches":["<all_urls>"]}]"#)).field,
+            err(&with(r#""web_accessible_resources":["a.png"]"#)).field,
+            "web_accessible_resources[0]"
+        );
+        assert_eq!(
+            err(&with(
+                r#""web_accessible_resources":[{"matches":["<all_urls>"]}]"#
+            ))
+            .field,
+            "web_accessible_resources[0]"
+        );
+        assert_eq!(
+            err(&with(
+                r#""web_accessible_resources":[{"resources":[],"matches":["<all_urls>"]}]"#
+            ))
+            .field,
             "web_accessible_resources[0].resources"
         );
-        assert_eq!(err(&with(r#""web_accessible_resources":[{"resources":["a"]}]"#)).field, "web_accessible_resources[0]");
         assert_eq!(
-            err(&with(r#""web_accessible_resources":[{"resources":["../x"],"matches":["<all_urls>"]}]"#)).field,
+            err(&with(r#""web_accessible_resources":[{"resources":["a"]}]"#)).field,
+            "web_accessible_resources[0]"
+        );
+        assert_eq!(
+            err(&with(
+                r#""web_accessible_resources":[{"resources":["../x"],"matches":["<all_urls>"]}]"#
+            ))
+            .field,
             "web_accessible_resources[0].resources[0]"
         );
-        assert_eq!(err(&with2(r#""web_accessible_resources":[{"resources":["a"]}]"#)).field, "web_accessible_resources[0]");
+        assert_eq!(
+            err(&with2(
+                r#""web_accessible_resources":[{"resources":["a"]}]"#
+            ))
+            .field,
+            "web_accessible_resources[0]"
+        );
     }
 
     // ---- Misc keys -------------------------------------------------------------------------------
@@ -1965,9 +2600,15 @@ mod tests {
         ));
         assert_eq!(m.icons.len(), 2);
         assert!(m.options_ui.as_ref().unwrap().open_in_tab);
-        assert_eq!(m.content_security_policy.extension_pages.as_deref(), Some("script-src 'self'"));
+        assert_eq!(
+            m.content_security_policy.extension_pages.as_deref(),
+            Some("script-src 'self'")
+        );
         assert_eq!(m.declarative_net_request_rulesets.len(), 2);
-        assert!(m.declarative_net_request_rulesets[0].enabled && !m.declarative_net_request_rulesets[1].enabled);
+        assert!(
+            m.declarative_net_request_rulesets[0].enabled
+                && !m.declarative_net_request_rulesets[1].enabled
+        );
         assert_eq!(m.externally_connectable.unwrap().ids, vec!["*"]);
         assert_eq!(m.incognito, IncognitoMode::NotAllowed);
         assert_eq!(m.key.as_deref(), Some("MIIB"));
@@ -1975,24 +2616,45 @@ mod tests {
 
     #[test]
     fn csp_and_dnr_errors() {
-        assert_eq!(err(&with(r#""content_security_policy":"script-src 'self'""#)).field, "content_security_policy");
+        assert_eq!(
+            err(&with(r#""content_security_policy":"script-src 'self'""#)).field,
+            "content_security_policy"
+        );
         let m = ok(&with2(r#""content_security_policy":"script-src 'self'""#));
-        assert_eq!(m.content_security_policy.extension_pages.as_deref(), Some("script-src 'self'"));
+        assert_eq!(
+            m.content_security_policy.extension_pages.as_deref(),
+            Some("script-src 'self'")
+        );
         let dup = r#""declarative_net_request":{"rule_resources":[{"id":"a","path":"a.json"},{"id":"a","path":"b.json"}]}"#;
-        assert_eq!(err(&with(dup)).field, "declarative_net_request.rule_resources[1].id");
+        assert_eq!(
+            err(&with(dup)).field,
+            "declarative_net_request.rule_resources[1].id"
+        );
         let bad = r#""declarative_net_request":{"rule_resources":[{"id":"_x","path":"a.json"}]}"#;
-        assert_eq!(err(&with(bad)).field, "declarative_net_request.rule_resources[0].id");
-        let traversal = r#""declarative_net_request":{"rule_resources":[{"id":"a","path":"../a.json"}]}"#;
-        assert_eq!(err(&with(traversal)).field, "declarative_net_request.rule_resources[0].path");
+        assert_eq!(
+            err(&with(bad)).field,
+            "declarative_net_request.rule_resources[0].id"
+        );
+        let traversal =
+            r#""declarative_net_request":{"rule_resources":[{"id":"a","path":"../a.json"}]}"#;
+        assert_eq!(
+            err(&with(traversal)).field,
+            "declarative_net_request.rule_resources[0].path"
+        );
         assert_eq!(err(&with(r#""incognito":"maybe""#)).field, "incognito");
         assert_eq!(err(&with(r#""options_ui":{}"#)).field, "options_ui");
         assert_eq!(err(&with(r#""icons":{"0":"a.png"}"#)).field, "icons.0");
-        assert_eq!(err(&with(r#""icons":{"16":"/../a.png"}"#)).field, "icons.16");
+        assert_eq!(
+            err(&with(r#""icons":{"16":"/../a.png"}"#)).field,
+            "icons.16"
+        );
     }
 
     #[test]
     fn unsupported_and_unknown_keys_warn() {
-        let m = ok(&with(r#""devtools_page":"d.html","side_panel":{"default_path":"p.html"},"made_up_key":1"#));
+        let m = ok(&with(
+            r#""devtools_page":"d.html","side_panel":{"default_path":"p.html"},"made_up_key":1"#,
+        ));
         assert_eq!(m.unsupported_keys, vec!["devtools_page", "side_panel"]);
         assert_eq!(m.unknown_keys, vec!["made_up_key"]);
         assert!(m.warnings.iter().any(|w| w.contains("devtools_page")));
@@ -2001,7 +2663,10 @@ mod tests {
 
     #[test]
     fn warnings_are_bounded() {
-        let keys: String = (0..200).map(|i| format!(r#""k{i}":1"#)).collect::<Vec<_>>().join(",");
+        let keys: String = (0..200)
+            .map(|i| format!(r#""k{i}":1"#))
+            .collect::<Vec<_>>()
+            .join(",");
         let m = ok(&with(&keys));
         assert!(m.warnings.len() <= MAX_WARNINGS + 1);
         assert_eq!(m.unknown_keys.len(), 200);
@@ -2010,7 +2675,12 @@ mod tests {
     // ---- i18n ------------------------------------------------------------------------------------
 
     fn locales(entries: &[(&str, &str)]) -> MemoryLocales {
-        MemoryLocales(entries.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        MemoryLocales(
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
     }
 
     const EN: &str = r#"{
@@ -2043,37 +2713,68 @@ mod tests {
     #[test]
     fn manifest_message_errors() {
         let l = locales(&[("en", EN)]);
-        let missing = r#"{"manifest_version":3,"name":"__MSG_nope__","version":"1","default_locale":"en"}"#;
+        let missing =
+            r#"{"manifest_version":3,"name":"__MSG_nope__","version":"1","default_locale":"en"}"#;
         let e = Manifest::parse(missing, &l, "en").unwrap_err();
         assert_eq!(e.field, "name");
         assert!(e.message.contains("__MSG_nope__"));
         // __MSG_ without any locales
-        assert!(err(r#"{"manifest_version":3,"name":"__MSG_x__","version":"1"}"#).message.contains("no default_locale"));
+        assert!(
+            err(r#"{"manifest_version":3,"name":"__MSG_x__","version":"1"}"#)
+                .message
+                .contains("no default_locale")
+        );
         // default_locale without _locales, and _locales without default_locale
-        assert_eq!(err(&with(r#""default_locale":"en""#)).field, "default_locale");
+        assert_eq!(
+            err(&with(r#""default_locale":"en""#)).field,
+            "default_locale"
+        );
         let no_default = r#"{"manifest_version":3,"name":"x","version":"1"}"#;
-        assert_eq!(Manifest::parse(no_default, &l, "en").unwrap_err().field, "default_locale");
-        let wrong_default = r#"{"manifest_version":3,"name":"x","version":"1","default_locale":"fr"}"#;
-        assert!(Manifest::parse(wrong_default, &l, "en").unwrap_err().message.contains("fr"));
+        assert_eq!(
+            Manifest::parse(no_default, &l, "en").unwrap_err().field,
+            "default_locale"
+        );
+        let wrong_default =
+            r#"{"manifest_version":3,"name":"x","version":"1","default_locale":"fr"}"#;
+        assert!(Manifest::parse(wrong_default, &l, "en")
+            .unwrap_err()
+            .message
+            .contains("fr"));
         let bad_name = r#"{"manifest_version":3,"name":"x","version":"1","default_locale":"../x"}"#;
         assert_eq!(err(bad_name).field, "default_locale");
         let broken = locales(&[("en", "{")]);
         let ok_text = r#"{"manifest_version":3,"name":"x","version":"1","default_locale":"en"}"#;
-        assert!(Manifest::parse(ok_text, &broken, "en").unwrap_err().message.contains("messages.json"));
+        assert!(Manifest::parse(ok_text, &broken, "en")
+            .unwrap_err()
+            .message
+            .contains("messages.json"));
         let evil = locales(&[("en", EN), ("../../etc", EN)]);
-        assert!(Manifest::parse(ok_text, &evil, "en").unwrap_err().message.contains("invalid locale directory"));
+        assert!(Manifest::parse(ok_text, &evil, "en")
+            .unwrap_err()
+            .message
+            .contains("invalid locale directory"));
     }
 
     #[test]
     fn msg_token_scanning() {
         let l = locales(&[("en", r#"{"a":{"message":"A"},"a_b":{"message":"AB"}}"#)]);
         let i18n = I18n::load(&l, "en", "en", "").unwrap();
-        assert_eq!(i18n.resolve_manifest_string("x __MSG_a__ y __MSG_A__").unwrap(), "x A y A");
+        assert_eq!(
+            i18n.resolve_manifest_string("x __MSG_a__ y __MSG_A__")
+                .unwrap(),
+            "x A y A"
+        );
         assert_eq!(i18n.resolve_manifest_string("__MSG_a_b__").unwrap(), "AB");
         assert_eq!(i18n.resolve_manifest_string("__MSG_a__b").unwrap(), "Ab");
         assert_eq!(i18n.resolve_manifest_string("__MSG_a").unwrap(), "__MSG_a");
-        assert_eq!(i18n.resolve_manifest_string("__MSG___").unwrap(), "__MSG___");
-        assert_eq!(i18n.resolve_manifest_string("no tokens").unwrap(), "no tokens");
+        assert_eq!(
+            i18n.resolve_manifest_string("__MSG___").unwrap(),
+            "__MSG___"
+        );
+        assert_eq!(
+            i18n.resolve_manifest_string("no tokens").unwrap(),
+            "no tokens"
+        );
         assert!(i18n.resolve_manifest_string("__MSG_zzz__").is_err());
     }
 
@@ -2082,9 +2783,18 @@ mod tests {
         let l = locales(&[("en", EN)]);
         let i18n = I18n::load(&l, "en", "en", "ext-id").unwrap();
         let subs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(i18n.get_message("greet", &subs(&["Ann", "3"])), "Hello Ann, you have 3 items ($)");
-        assert_eq!(i18n.get_message("greet", &subs(&["Ann"])), "Hello Ann, you have  items ($)");
-        assert_eq!(i18n.get_message("withPh", &subs(&["one"])), "one and static");
+        assert_eq!(
+            i18n.get_message("greet", &subs(&["Ann", "3"])),
+            "Hello Ann, you have 3 items ($)"
+        );
+        assert_eq!(
+            i18n.get_message("greet", &subs(&["Ann"])),
+            "Hello Ann, you have  items ($)"
+        );
+        assert_eq!(
+            i18n.get_message("withPh", &subs(&["one"])),
+            "one and static"
+        );
         assert_eq!(i18n.get_message("EXTNAME", &[]), "My Extension");
         assert_eq!(i18n.get_message("missing", &[]), "");
         assert_eq!(i18n.get_message("@@extension_id", &[]), "ext-id");
@@ -2106,12 +2816,20 @@ mod tests {
         assert!(MessageCatalog::parse(r#"{"a":{"message":"x","placeholders":{"p":{}}}}"#).is_err());
         assert!(MessageCatalog::parse("[]").is_err());
         assert!(MessageCatalog::parse(r#"{"@@x":{"message":"x"}}"#).is_ok());
-        assert_eq!(MessageCatalog::parse(r#"{"a":{"message":"x"},"A":{"message":"y"}}"#).unwrap().len(), 1);
+        assert_eq!(
+            MessageCatalog::parse(r#"{"a":{"message":"x"},"A":{"message":"y"}}"#)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
     fn dollar_edge_cases() {
-        let m = |text: &str| Message { text: text.into(), placeholders: BTreeMap::new() };
+        let m = |text: &str| Message {
+            text: text.into(),
+            placeholders: BTreeMap::new(),
+        };
         assert_eq!(expand_message(&m("price: $5"), &["x".into()]), "price: ");
         assert_eq!(expand_message(&m("cost $$5"), &[]), "cost $5");
         assert_eq!(expand_message(&m("trailing $"), &[]), "trailing $");
@@ -2121,7 +2839,11 @@ mod tests {
 
     #[test]
     fn locale_fallback_chain() {
-        let l = locales(&[("en", r#"{"x":{"message":"en"},"y":{"message":"en-y"}}"#), ("en_GB", r#"{"x":{"message":"gb"}}"#), ("fr", r#"{"x":{"message":"fr"}}"#)]);
+        let l = locales(&[
+            ("en", r#"{"x":{"message":"en"},"y":{"message":"en-y"}}"#),
+            ("en_GB", r#"{"x":{"message":"gb"}}"#),
+            ("fr", r#"{"x":{"message":"fr"}}"#),
+        ]);
         let gb = I18n::load(&l, "fr", "en-GB", "").unwrap();
         assert_eq!(gb.get_message("x", &[]), "gb");
         assert_eq!(gb.get_message("y", &[]), "en-y");

@@ -106,15 +106,26 @@ impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StorageError::QuotaBytes(Area::Session) => {
-                write!(f, "Session storage quota bytes exceeded. Values were not stored.")
+                write!(
+                    f,
+                    "Session storage quota bytes exceeded. Values were not stored."
+                )
             }
             StorageError::QuotaBytes(_) => write!(f, "QUOTA_BYTES quota exceeded"),
-            StorageError::QuotaBytesPerItem(key) => write!(f, "QUOTA_BYTES_PER_ITEM quota exceeded (item \"{key}\")"),
+            StorageError::QuotaBytesPerItem(key) => {
+                write!(f, "QUOTA_BYTES_PER_ITEM quota exceeded (item \"{key}\")")
+            }
             StorageError::MaxItems => write!(f, "MAX_ITEMS quota exceeded"),
-            StorageError::WriteRatePerMinute => write!(f, "MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded"),
-            StorageError::WriteRatePerHour => write!(f, "MAX_WRITE_OPERATIONS_PER_HOUR quota exceeded"),
+            StorageError::WriteRatePerMinute => {
+                write!(f, "MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded")
+            }
+            StorageError::WriteRatePerHour => {
+                write!(f, "MAX_WRITE_OPERATIONS_PER_HOUR quota exceeded")
+            }
             StorageError::ReadOnly(area) => write!(f, "storage.{} is read-only", area.as_str()),
-            StorageError::AccessDenied(m) | StorageError::InvalidArgument(m) | StorageError::Backend(m) => f.write_str(m),
+            StorageError::AccessDenied(m)
+            | StorageError::InvalidArgument(m)
+            | StorageError::Backend(m) => f.write_str(m),
         }
     }
 }
@@ -156,13 +167,21 @@ impl KvStore for MemoryStore {
         self.data.get(&(ext.to_string(), area))?.get(key).cloned()
     }
     fn set(&mut self, ext: &str, area: Area, key: &str, value: String) {
-        self.data.entry((ext.to_string(), area)).or_default().insert(key.to_string(), value);
+        self.data
+            .entry((ext.to_string(), area))
+            .or_default()
+            .insert(key.to_string(), value);
     }
     fn remove(&mut self, ext: &str, area: Area, key: &str) -> bool {
-        self.data.get_mut(&(ext.to_string(), area)).is_some_and(|m| m.remove(key).is_some())
+        self.data
+            .get_mut(&(ext.to_string(), area))
+            .is_some_and(|m| m.remove(key).is_some())
     }
     fn keys(&self, ext: &str, area: Area) -> Vec<String> {
-        self.data.get(&(ext.to_string(), area)).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+        self.data
+            .get(&(ext.to_string(), area))
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
     }
     fn clear(&mut self, ext: &str, area: Area) {
         self.data.remove(&(ext.to_string(), area));
@@ -340,7 +359,13 @@ impl<S: KvStore> StorageManager<S> {
     }
 
     /// Check that `caller` may touch `area`; `write` selects the read-only rule for `managed`.
-    pub fn authorize(&self, ext: &str, area: Area, caller: CallerContext, write: bool) -> Result<(), StorageError> {
+    pub fn authorize(
+        &self,
+        ext: &str,
+        area: Area,
+        caller: CallerContext,
+        write: bool,
+    ) -> Result<(), StorageError> {
         if write && !self.config.limits(area).writable {
             return Err(StorageError::ReadOnly(area));
         }
@@ -358,13 +383,18 @@ impl<S: KvStore> StorageManager<S> {
     fn read_value(&self, ext: &str, area: Area, key: &str) -> Result<Option<Json>, StorageError> {
         match self.store.get(ext, area, key) {
             None => Ok(None),
-            Some(text) => json::parse(&text, Limits::DEFAULT)
-                .map(Some)
-                .map_err(|e| StorageError::Backend(format!("corrupt stored value for \"{key}\": {e}"))),
+            Some(text) => json::parse(&text, Limits::DEFAULT).map(Some).map_err(|e| {
+                StorageError::Backend(format!("corrupt stored value for \"{key}\": {e}"))
+            }),
         }
     }
 
-    pub fn get(&self, ext: &str, area: Area, query: &GetQuery) -> Result<BTreeMap<String, Json>, StorageError> {
+    pub fn get(
+        &self,
+        ext: &str,
+        area: Area,
+        query: &GetQuery,
+    ) -> Result<BTreeMap<String, Json>, StorageError> {
         let mut out = BTreeMap::new();
         match query {
             GetQuery::All => {
@@ -383,7 +413,9 @@ impl<S: KvStore> StorageManager<S> {
             }
             GetQuery::Defaults(defaults) => {
                 for (key, default) in defaults {
-                    let value = self.read_value(ext, area, key)?.unwrap_or_else(|| default.clone());
+                    let value = self
+                        .read_value(ext, area, key)?
+                        .unwrap_or_else(|| default.clone());
                     out.insert(key.clone(), value);
                 }
             }
@@ -416,7 +448,10 @@ impl<S: KvStore> StorageManager<S> {
             return Ok(());
         }
         let log = self.write_log.entry((ext.to_string(), area)).or_default();
-        while log.front().is_some_and(|t| now_ms.saturating_sub(*t) >= HOUR_MS) {
+        while log
+            .front()
+            .is_some_and(|t| now_ms.saturating_sub(*t) >= HOUR_MS)
+        {
             log.pop_front();
         }
         if let Some(max) = limits.max_write_ops_per_hour {
@@ -425,7 +460,10 @@ impl<S: KvStore> StorageManager<S> {
             }
         }
         if let Some(max) = limits.max_write_ops_per_minute {
-            let recent = log.iter().filter(|t| now_ms.saturating_sub(**t) < MINUTE_MS).count();
+            let recent = log
+                .iter()
+                .filter(|t| now_ms.saturating_sub(**t) < MINUTE_MS)
+                .count();
             if recent >= max {
                 return Err(StorageError::WriteRatePerMinute);
             }
@@ -466,7 +504,10 @@ impl<S: KvStore> StorageManager<S> {
             }
             current_usage += size as isize;
             let old_value = match old {
-                Some(t) => Some(json::parse(&t, Limits::DEFAULT).map_err(|e| StorageError::Backend(e.to_string()))?),
+                Some(t) => Some(
+                    json::parse(&t, Limits::DEFAULT)
+                        .map_err(|e| StorageError::Backend(e.to_string()))?,
+                ),
                 None => None,
             };
             staged.push((key.clone(), text, old_value));
@@ -486,13 +527,23 @@ impl<S: KvStore> StorageManager<S> {
             let new_value = items[&key].clone();
             self.store.set(ext, area, &key, text);
             if old_value.as_ref() != Some(&new_value) {
-                changes.push(StorageChange { key, old_value, new_value: Some(new_value) });
+                changes.push(StorageChange {
+                    key,
+                    old_value,
+                    new_value: Some(new_value),
+                });
             }
         }
         Ok(changes)
     }
 
-    pub fn remove(&mut self, ext: &str, area: Area, keys: &[String], now_ms: u64) -> Result<Vec<StorageChange>, StorageError> {
+    pub fn remove(
+        &mut self,
+        ext: &str,
+        area: Area,
+        keys: &[String],
+        now_ms: u64,
+    ) -> Result<Vec<StorageChange>, StorageError> {
         if !self.config.limits(area).writable {
             return Err(StorageError::ReadOnly(area));
         }
@@ -501,13 +552,22 @@ impl<S: KvStore> StorageManager<S> {
         for key in keys {
             let old = self.read_value(ext, area, key)?;
             if self.store.remove(ext, area, key) {
-                changes.push(StorageChange { key: key.clone(), old_value: old, new_value: None });
+                changes.push(StorageChange {
+                    key: key.clone(),
+                    old_value: old,
+                    new_value: None,
+                });
             }
         }
         Ok(changes)
     }
 
-    pub fn clear(&mut self, ext: &str, area: Area, now_ms: u64) -> Result<Vec<StorageChange>, StorageError> {
+    pub fn clear(
+        &mut self,
+        ext: &str,
+        area: Area,
+        now_ms: u64,
+    ) -> Result<Vec<StorageChange>, StorageError> {
         if !self.config.limits(area).writable {
             return Err(StorageError::ReadOnly(area));
         }
@@ -515,7 +575,11 @@ impl<S: KvStore> StorageManager<S> {
         let mut changes = Vec::new();
         for key in self.store.keys(ext, area) {
             let old = self.read_value(ext, area, &key)?;
-            changes.push(StorageChange { key, old_value: old, new_value: None });
+            changes.push(StorageChange {
+                key,
+                old_value: old,
+                new_value: None,
+            });
         }
         self.store.clear(ext, area);
         Ok(changes)
@@ -545,7 +609,10 @@ mod tests {
     }
 
     fn obj(pairs: &[(&str, Json)]) -> BTreeMap<String, Json> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
     }
 
     fn n(v: f64) -> Json {
@@ -557,27 +624,60 @@ mod tests {
     #[test]
     fn set_then_get_variants() {
         let mut m = mgr();
-        m.set(E, Area::Local, &obj(&[("a", n(1.0)), ("b", Json::str("two")), ("c", Json::Arr(vec![n(3.0)]))]), 0).unwrap();
+        m.set(
+            E,
+            Area::Local,
+            &obj(&[
+                ("a", n(1.0)),
+                ("b", Json::str("two")),
+                ("c", Json::Arr(vec![n(3.0)])),
+            ]),
+            0,
+        )
+        .unwrap();
         assert_eq!(m.get(E, Area::Local, &GetQuery::All).unwrap().len(), 3);
-        assert_eq!(m.get(E, Area::Local, &GetQuery::Keys(vec!["a".into(), "zzz".into()])).unwrap(), obj(&[("a", n(1.0))]));
+        assert_eq!(
+            m.get(
+                E,
+                Area::Local,
+                &GetQuery::Keys(vec!["a".into(), "zzz".into()])
+            )
+            .unwrap(),
+            obj(&[("a", n(1.0))])
+        );
         let defaults = GetQuery::Defaults(obj(&[("a", n(99.0)), ("missing", Json::str("dflt"))]));
-        assert_eq!(m.get(E, Area::Local, &defaults).unwrap(), obj(&[("a", n(1.0)), ("missing", Json::str("dflt"))]));
-        assert!(m.get(E, Area::Local, &GetQuery::Keys(vec![])).unwrap().is_empty());
+        assert_eq!(
+            m.get(E, Area::Local, &defaults).unwrap(),
+            obj(&[("a", n(1.0)), ("missing", Json::str("dflt"))])
+        );
+        assert!(m
+            .get(E, Area::Local, &GetQuery::Keys(vec![]))
+            .unwrap()
+            .is_empty());
         assert!(m.get(E, Area::Sync, &GetQuery::All).unwrap().is_empty());
     }
 
     #[test]
     fn query_parsing() {
         assert_eq!(GetQuery::from_json(None).unwrap(), GetQuery::All);
-        assert_eq!(GetQuery::from_json(Some(&Json::Null)).unwrap(), GetQuery::All);
-        assert_eq!(GetQuery::from_json(Some(&Json::str("k"))).unwrap(), GetQuery::Keys(vec!["k".into()]));
+        assert_eq!(
+            GetQuery::from_json(Some(&Json::Null)).unwrap(),
+            GetQuery::All
+        );
+        assert_eq!(
+            GetQuery::from_json(Some(&Json::str("k"))).unwrap(),
+            GetQuery::Keys(vec!["k".into()])
+        );
         assert_eq!(
             GetQuery::from_json(Some(&Json::Arr(vec![Json::str("a"), Json::str("b")]))).unwrap(),
             GetQuery::Keys(vec!["a".into(), "b".into()])
         );
         assert!(GetQuery::from_json(Some(&Json::Arr(vec![n(1.0)]))).is_err());
         assert!(GetQuery::from_json(Some(&n(1.0))).is_err());
-        assert!(matches!(GetQuery::from_json(Some(&Json::Obj(BTreeMap::new()))).unwrap(), GetQuery::Defaults(_)));
+        assert!(matches!(
+            GetQuery::from_json(Some(&Json::Obj(BTreeMap::new()))).unwrap(),
+            GetQuery::Defaults(_)
+        ));
     }
 
     #[test]
@@ -585,10 +685,20 @@ mod tests {
         let mut m = mgr();
         m.set("a", Area::Local, &obj(&[("k", n(1.0))]), 0).unwrap();
         m.set("b", Area::Local, &obj(&[("k", n(2.0))]), 0).unwrap();
-        m.set("a", Area::Session, &obj(&[("k", n(3.0))]), 0).unwrap();
-        assert_eq!(m.get("a", Area::Local, &GetQuery::All).unwrap()["k"], n(1.0));
-        assert_eq!(m.get("b", Area::Local, &GetQuery::All).unwrap()["k"], n(2.0));
-        assert_eq!(m.get("a", Area::Session, &GetQuery::All).unwrap()["k"], n(3.0));
+        m.set("a", Area::Session, &obj(&[("k", n(3.0))]), 0)
+            .unwrap();
+        assert_eq!(
+            m.get("a", Area::Local, &GetQuery::All).unwrap()["k"],
+            n(1.0)
+        );
+        assert_eq!(
+            m.get("b", Area::Local, &GetQuery::All).unwrap()["k"],
+            n(2.0)
+        );
+        assert_eq!(
+            m.get("a", Area::Session, &GetQuery::All).unwrap()["k"],
+            n(3.0)
+        );
         assert!(m.get("a", Area::Sync, &GetQuery::All).unwrap().is_empty());
     }
 
@@ -596,12 +706,24 @@ mod tests {
     fn change_records() {
         let mut m = mgr();
         let c = m.set(E, Area::Local, &obj(&[("a", n(1.0))]), 0).unwrap();
-        assert_eq!(c, vec![StorageChange { key: "a".into(), old_value: None, new_value: Some(n(1.0)) }]);
-        let c = m.set(E, Area::Local, &obj(&[("a", n(2.0)), ("b", n(5.0))]), 0).unwrap();
+        assert_eq!(
+            c,
+            vec![StorageChange {
+                key: "a".into(),
+                old_value: None,
+                new_value: Some(n(1.0))
+            }]
+        );
+        let c = m
+            .set(E, Area::Local, &obj(&[("a", n(2.0)), ("b", n(5.0))]), 0)
+            .unwrap();
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].old_value, Some(n(1.0)));
         // Writing an identical value produces no change record.
-        assert!(m.set(E, Area::Local, &obj(&[("a", n(2.0))]), 0).unwrap().is_empty());
+        assert!(m
+            .set(E, Area::Local, &obj(&[("a", n(2.0))]), 0)
+            .unwrap()
+            .is_empty());
         let json = changes_to_json(&c);
         assert_eq!(json.get("a").unwrap().get("oldValue"), Some(&n(1.0)));
         assert_eq!(json.get("a").unwrap().get("newValue"), Some(&n(2.0)));
@@ -611,9 +733,24 @@ mod tests {
     #[test]
     fn remove_and_clear() {
         let mut m = mgr();
-        m.set(E, Area::Local, &obj(&[("a", n(1.0)), ("b", n(2.0)), ("c", n(3.0))]), 0).unwrap();
-        let c = m.remove(E, Area::Local, &["a".into(), "nope".into()], 0).unwrap();
-        assert_eq!(c, vec![StorageChange { key: "a".into(), old_value: Some(n(1.0)), new_value: None }]);
+        m.set(
+            E,
+            Area::Local,
+            &obj(&[("a", n(1.0)), ("b", n(2.0)), ("c", n(3.0))]),
+            0,
+        )
+        .unwrap();
+        let c = m
+            .remove(E, Area::Local, &["a".into(), "nope".into()], 0)
+            .unwrap();
+        assert_eq!(
+            c,
+            vec![StorageChange {
+                key: "a".into(),
+                old_value: Some(n(1.0)),
+                new_value: None
+            }]
+        );
         let c = m.clear(E, Area::Local, 0).unwrap();
         assert_eq!(c.len(), 2);
         assert!(m.get(E, Area::Local, &GetQuery::All).unwrap().is_empty());
@@ -624,51 +761,98 @@ mod tests {
     #[test]
     fn bytes_in_use_counts_key_plus_json_value() {
         let mut m = mgr();
-        m.set(E, Area::Local, &obj(&[("ab", Json::str("xyz")), ("n", n(12.0))]), 0).unwrap();
+        m.set(
+            E,
+            Area::Local,
+            &obj(&[("ab", Json::str("xyz")), ("n", n(12.0))]),
+            0,
+        )
+        .unwrap();
         // "ab" + "\"xyz\"" = 2 + 5, "n" + "12" = 1 + 2
         assert_eq!(m.usage(E, Area::Local), 10);
         assert_eq!(m.bytes_in_use(E, Area::Local, Some(&["ab".to_string()])), 7);
-        assert_eq!(m.bytes_in_use(E, Area::Local, Some(&["missing".to_string()])), 0);
+        assert_eq!(
+            m.bytes_in_use(E, Area::Local, Some(&["missing".to_string()])),
+            0
+        );
         assert_eq!(m.bytes_in_use(E, Area::Local, None), 10);
         // Multi-byte text is measured in UTF-8 bytes.
-        m.set(E, Area::Session, &obj(&[("k", Json::str("é"))]), 0).unwrap();
+        m.set(E, Area::Session, &obj(&[("k", Json::str("é"))]), 0)
+            .unwrap();
         assert_eq!(m.usage(E, Area::Session), 1 + 4);
     }
 
     fn tiny(area: AreaLimits) -> StorageManager<MemoryStore> {
         StorageManager::with_config(
             MemoryStore::new(),
-            StorageConfig { local: area, sync: area, session: area, managed: AreaLimits::chrome(Area::Managed) },
+            StorageConfig {
+                local: area,
+                sync: area,
+                session: area,
+                managed: AreaLimits::chrome(Area::Managed),
+            },
         )
     }
 
     #[test]
     fn byte_quota_is_enforced_atomically() {
-        let mut m = tiny(AreaLimits { quota_bytes: 20, ..AreaLimits::chrome(Area::Local) });
-        m.set(E, Area::Local, &obj(&[("a", Json::str("1234567890"))]), 0).unwrap(); // 1 + 12 = 13
-        let e = m.set(E, Area::Local, &obj(&[("b", Json::str("12")), ("c", Json::str("1234"))]), 0).unwrap_err();
+        let mut m = tiny(AreaLimits {
+            quota_bytes: 20,
+            ..AreaLimits::chrome(Area::Local)
+        });
+        m.set(E, Area::Local, &obj(&[("a", Json::str("1234567890"))]), 0)
+            .unwrap(); // 1 + 12 = 13
+        let e = m
+            .set(
+                E,
+                Area::Local,
+                &obj(&[("b", Json::str("12")), ("c", Json::str("1234"))]),
+                0,
+            )
+            .unwrap_err();
         assert_eq!(e, StorageError::QuotaBytes(Area::Local));
         assert_eq!(e.to_string(), "QUOTA_BYTES quota exceeded");
         // Nothing from the failed batch was applied.
         assert_eq!(m.get(E, Area::Local, &GetQuery::All).unwrap().len(), 1);
         // Replacing an item frees its old size first.
-        m.set(E, Area::Local, &obj(&[("a", Json::str("123456789012"))]), 0).unwrap();
-        assert!(m.set(E, Area::Local, &obj(&[("a", Json::str("1234567890123456789"))]), 0).is_err());
+        m.set(E, Area::Local, &obj(&[("a", Json::str("123456789012"))]), 0)
+            .unwrap();
+        assert!(m
+            .set(
+                E,
+                Area::Local,
+                &obj(&[("a", Json::str("1234567890123456789"))]),
+                0
+            )
+            .is_err());
     }
 
     #[test]
     fn exact_quota_boundary() {
-        let mut m = tiny(AreaLimits { quota_bytes: 10, ..AreaLimits::chrome(Area::Local) });
-        m.set(E, Area::Local, &obj(&[("k", Json::str("1234567"))]), 0).unwrap(); // 1 + 9 = 10
+        let mut m = tiny(AreaLimits {
+            quota_bytes: 10,
+            ..AreaLimits::chrome(Area::Local)
+        });
+        m.set(E, Area::Local, &obj(&[("k", Json::str("1234567"))]), 0)
+            .unwrap(); // 1 + 9 = 10
         assert_eq!(m.usage(E, Area::Local), 10);
-        assert!(m.set(E, Area::Local, &obj(&[("k", Json::str("12345678"))]), 0).is_err());
+        assert!(m
+            .set(E, Area::Local, &obj(&[("k", Json::str("12345678"))]), 0)
+            .is_err());
     }
 
     #[test]
     fn session_quota_message() {
-        let mut m = tiny(AreaLimits { quota_bytes: 4, ..AreaLimits::chrome(Area::Session) });
-        let e = m.set(E, Area::Session, &obj(&[("key", Json::str("value"))]), 0).unwrap_err();
-        assert!(e.to_string().starts_with("Session storage quota bytes exceeded"));
+        let mut m = tiny(AreaLimits {
+            quota_bytes: 4,
+            ..AreaLimits::chrome(Area::Session)
+        });
+        let e = m
+            .set(E, Area::Session, &obj(&[("key", Json::str("value"))]), 0)
+            .unwrap_err();
+        assert!(e
+            .to_string()
+            .starts_with("Session storage quota bytes exceeded"));
     }
 
     #[test]
@@ -678,26 +862,49 @@ mod tests {
         let e = m.set(E, Area::Sync, &obj(&[("big", big)]), 0).unwrap_err();
         assert_eq!(e, StorageError::QuotaBytesPerItem("big".into()));
         assert!(e.to_string().contains("QUOTA_BYTES_PER_ITEM"));
-        m.set(E, Area::Sync, &obj(&[("ok", Json::Str("x".repeat(8000)))]), 0).unwrap();
+        m.set(
+            E,
+            Area::Sync,
+            &obj(&[("ok", Json::Str("x".repeat(8000)))]),
+            0,
+        )
+        .unwrap();
 
         let mut m = mgr();
         for i in 0..512 {
-            m.set(E, Area::Sync, &obj(&[(&format!("k{i}"), n(1.0))]), i * 1000).unwrap();
+            m.set(E, Area::Sync, &obj(&[(&format!("k{i}"), n(1.0))]), i * 1000)
+                .unwrap();
         }
-        let e = m.set(E, Area::Sync, &obj(&[("one-more", n(1.0))]), 600_000).unwrap_err();
+        let e = m
+            .set(E, Area::Sync, &obj(&[("one-more", n(1.0))]), 600_000)
+            .unwrap_err();
         assert_eq!(e, StorageError::MaxItems);
         // Updating an existing key does not count as a new item.
-        m.set(E, Area::Sync, &obj(&[("k0", n(2.0))]), 600_001).unwrap();
+        m.set(E, Area::Sync, &obj(&[("k0", n(2.0))]), 600_001)
+            .unwrap();
     }
 
     #[test]
     fn sync_total_quota() {
         let mut m = mgr();
         for i in 0..12 {
-            m.set(E, Area::Sync, &obj(&[(&format!("k{i:02}"), Json::Str("x".repeat(8000)))]), i * 10_000).unwrap();
+            m.set(
+                E,
+                Area::Sync,
+                &obj(&[(&format!("k{i:02}"), Json::Str("x".repeat(8000)))]),
+                i * 10_000,
+            )
+            .unwrap();
         }
         assert!(m.usage(E, Area::Sync) > 96_000);
-        let e = m.set(E, Area::Sync, &obj(&[("k12", Json::Str("x".repeat(8000)))]), 200_000).unwrap_err();
+        let e = m
+            .set(
+                E,
+                Area::Sync,
+                &obj(&[("k12", Json::Str("x".repeat(8000)))]),
+                200_000,
+            )
+            .unwrap_err();
         assert_eq!(e, StorageError::QuotaBytes(Area::Sync));
     }
 
@@ -705,11 +912,17 @@ mod tests {
     fn write_rate_limits_with_sliding_windows() {
         let mut m = mgr();
         for i in 0..120 {
-            m.set(E, Area::Sync, &obj(&[("k", n(i as f64))]), 1_000 + i).unwrap();
+            m.set(E, Area::Sync, &obj(&[("k", n(i as f64))]), 1_000 + i)
+                .unwrap();
         }
-        assert_eq!(m.set(E, Area::Sync, &obj(&[("k", n(0.0))]), 2_000).unwrap_err(), StorageError::WriteRatePerMinute);
+        assert_eq!(
+            m.set(E, Area::Sync, &obj(&[("k", n(0.0))]), 2_000)
+                .unwrap_err(),
+            StorageError::WriteRatePerMinute
+        );
         // The minute window slides.
-        m.set(E, Area::Sync, &obj(&[("k", n(1.0))]), 62_000).unwrap();
+        m.set(E, Area::Sync, &obj(&[("k", n(1.0))]), 62_000)
+            .unwrap();
         // Removes and clears count as writes too.
         let mut m = mgr();
         for _ in 0..120 {
@@ -719,7 +932,8 @@ mod tests {
         // Local has no rate limit.
         let mut m = mgr();
         for i in 0..500 {
-            m.set(E, Area::Local, &obj(&[("k", n(i as f64))]), 7).unwrap();
+            m.set(E, Area::Local, &obj(&[("k", n(i as f64))]), 7)
+                .unwrap();
         }
     }
 
@@ -731,12 +945,18 @@ mod tests {
         for minute in 0..60u64 {
             for j in 0..30u64 {
                 t = minute * 60_000 + j * 100;
-                m.set(E, Area::Sync, &obj(&[("k", n(t as f64))]), t).unwrap();
+                m.set(E, Area::Sync, &obj(&[("k", n(t as f64))]), t)
+                    .unwrap();
             }
         }
-        assert_eq!(m.set(E, Area::Sync, &obj(&[("k", n(0.0))]), t + 1).unwrap_err(), StorageError::WriteRatePerHour);
+        assert_eq!(
+            m.set(E, Area::Sync, &obj(&[("k", n(0.0))]), t + 1)
+                .unwrap_err(),
+            StorageError::WriteRatePerHour
+        );
         // After the first writes age out of the hour window the limit lifts.
-        m.set(E, Area::Sync, &obj(&[("k", n(1.0))]), 3_600_000 + 1_000).unwrap();
+        m.set(E, Area::Sync, &obj(&[("k", n(1.0))]), 3_600_000 + 1_000)
+            .unwrap();
     }
 
     #[test]
@@ -744,49 +964,110 @@ mod tests {
         let mut m = mgr();
         let big = Json::Str("x".repeat(9000));
         for _ in 0..3 {
-            assert!(m.set(E, Area::Sync, &obj(&[("big", big.clone())]), 0).is_err());
+            assert!(m
+                .set(E, Area::Sync, &obj(&[("big", big.clone())]), 0)
+                .is_err());
         }
         assert_eq!(m.usage(E, Area::Sync), 0);
     }
 
     #[test]
     fn unlimited_storage_lifts_local_quota_only() {
-        let mut m = tiny(AreaLimits { quota_bytes: 10, ..AreaLimits::chrome(Area::Local) });
-        assert!(m.set(E, Area::Local, &obj(&[("k", Json::Str("x".repeat(100)))]), 0).is_err());
+        let mut m = tiny(AreaLimits {
+            quota_bytes: 10,
+            ..AreaLimits::chrome(Area::Local)
+        });
+        assert!(m
+            .set(
+                E,
+                Area::Local,
+                &obj(&[("k", Json::Str("x".repeat(100)))]),
+                0
+            )
+            .is_err());
         m.set_unlimited(E, true);
-        m.set(E, Area::Local, &obj(&[("k", Json::Str("x".repeat(100)))]), 0).unwrap();
-        assert!(m.set(E, Area::Session, &obj(&[("k", Json::Str("x".repeat(100)))]), 0).is_err());
-        assert!(m.set("other", Area::Local, &obj(&[("k", Json::Str("x".repeat(100)))]), 0).is_err());
+        m.set(
+            E,
+            Area::Local,
+            &obj(&[("k", Json::Str("x".repeat(100)))]),
+            0,
+        )
+        .unwrap();
+        assert!(m
+            .set(
+                E,
+                Area::Session,
+                &obj(&[("k", Json::Str("x".repeat(100)))]),
+                0
+            )
+            .is_err());
+        assert!(m
+            .set(
+                "other",
+                Area::Local,
+                &obj(&[("k", Json::Str("x".repeat(100)))]),
+                0
+            )
+            .is_err());
         m.set_unlimited(E, false);
-        assert!(m.set(E, Area::Local, &obj(&[("z", Json::Str("x".repeat(100)))]), 0).is_err());
+        assert!(m
+            .set(
+                E,
+                Area::Local,
+                &obj(&[("z", Json::Str("x".repeat(100)))]),
+                0
+            )
+            .is_err());
     }
 
     #[test]
     fn managed_is_read_only() {
         let mut m = mgr();
-        assert_eq!(m.set(E, Area::Managed, &obj(&[("a", n(1.0))]), 0).unwrap_err(), StorageError::ReadOnly(Area::Managed));
+        assert_eq!(
+            m.set(E, Area::Managed, &obj(&[("a", n(1.0))]), 0)
+                .unwrap_err(),
+            StorageError::ReadOnly(Area::Managed)
+        );
         assert!(m.remove(E, Area::Managed, &["a".into()], 0).is_err());
         assert!(m.clear(E, Area::Managed, 0).is_err());
         // Policy data can be seeded through the backend and read normally.
         m.store_mut().set(E, Area::Managed, "policy", "true".into());
-        assert_eq!(m.get(E, Area::Managed, &GetQuery::All).unwrap()["policy"], Json::Bool(true));
+        assert_eq!(
+            m.get(E, Area::Managed, &GetQuery::All).unwrap()["policy"],
+            Json::Bool(true)
+        );
     }
 
     #[test]
     fn session_access_levels() {
         let mut m = mgr();
-        assert!(m.authorize(E, Area::Local, CallerContext::ContentScript, true).is_ok());
-        assert!(m.authorize(E, Area::Sync, CallerContext::ContentScript, true).is_ok());
-        assert!(m.authorize(E, Area::Session, CallerContext::Trusted, true).is_ok());
-        assert!(m.authorize(E, Area::Session, CallerContext::ContentScript, false).is_err());
+        assert!(m
+            .authorize(E, Area::Local, CallerContext::ContentScript, true)
+            .is_ok());
+        assert!(m
+            .authorize(E, Area::Sync, CallerContext::ContentScript, true)
+            .is_ok());
+        assert!(m
+            .authorize(E, Area::Session, CallerContext::Trusted, true)
+            .is_ok());
+        assert!(m
+            .authorize(E, Area::Session, CallerContext::ContentScript, false)
+            .is_err());
         m.set_session_access(E, SessionAccess::TrustedAndUntrustedContexts);
-        assert!(m.authorize(E, Area::Session, CallerContext::ContentScript, true).is_ok());
-        assert!(m.authorize("other", Area::Session, CallerContext::ContentScript, true).is_err());
+        assert!(m
+            .authorize(E, Area::Session, CallerContext::ContentScript, true)
+            .is_ok());
+        assert!(m
+            .authorize("other", Area::Session, CallerContext::ContentScript, true)
+            .is_err());
         assert_eq!(
-            m.authorize(E, Area::Managed, CallerContext::Trusted, true).unwrap_err(),
+            m.authorize(E, Area::Managed, CallerContext::Trusted, true)
+                .unwrap_err(),
             StorageError::ReadOnly(Area::Managed)
         );
-        assert!(m.authorize(E, Area::Managed, CallerContext::ContentScript, false).is_ok());
+        assert!(m
+            .authorize(E, Area::Managed, CallerContext::ContentScript, false)
+            .is_ok());
     }
 
     #[test]
@@ -798,7 +1079,9 @@ mod tests {
         m.end_session();
         assert!(m.get(E, Area::Session, &GetQuery::All).unwrap().is_empty());
         assert_eq!(m.get(E, Area::Local, &GetQuery::All).unwrap().len(), 1);
-        assert!(m.authorize(E, Area::Session, CallerContext::ContentScript, false).is_err());
+        assert!(m
+            .authorize(E, Area::Session, CallerContext::ContentScript, false)
+            .is_err());
     }
 
     #[test]
@@ -806,7 +1089,8 @@ mod tests {
         let mut m = mgr();
         m.set(E, Area::Local, &obj(&[("l", n(1.0))]), 0).unwrap();
         m.set(E, Area::Sync, &obj(&[("s", n(1.0))]), 0).unwrap();
-        m.set("keep", Area::Local, &obj(&[("l", n(1.0))]), 0).unwrap();
+        m.set("keep", Area::Local, &obj(&[("l", n(1.0))]), 0)
+            .unwrap();
         m.uninstall(E);
         assert_eq!(m.usage(E, Area::Local), 0);
         assert_eq!(m.usage(E, Area::Sync), 0);
@@ -816,16 +1100,26 @@ mod tests {
     #[test]
     fn nested_values_roundtrip() {
         let mut m = mgr();
-        let value = crate::ext::json::parse(r#"{"list":[1,{"x":null}],"s":"é\n"}"#, Limits::DEFAULT).unwrap();
-        m.set(E, Area::Local, &obj(&[("deep", value.clone())]), 0).unwrap();
-        assert_eq!(m.get(E, Area::Local, &GetQuery::Keys(vec!["deep".into()])).unwrap()["deep"], value);
+        let value =
+            crate::ext::json::parse(r#"{"list":[1,{"x":null}],"s":"é\n"}"#, Limits::DEFAULT)
+                .unwrap();
+        m.set(E, Area::Local, &obj(&[("deep", value.clone())]), 0)
+            .unwrap();
+        assert_eq!(
+            m.get(E, Area::Local, &GetQuery::Keys(vec!["deep".into()]))
+                .unwrap()["deep"],
+            value
+        );
     }
 
     #[test]
     fn corrupt_backend_value_is_reported_not_panicked() {
         let mut m = mgr();
         m.store_mut().set(E, Area::Local, "bad", "{not json".into());
-        assert!(matches!(m.get(E, Area::Local, &GetQuery::All), Err(StorageError::Backend(_))));
+        assert!(matches!(
+            m.get(E, Area::Local, &GetQuery::All),
+            Err(StorageError::Backend(_))
+        ));
     }
 
     #[test]

@@ -267,7 +267,14 @@ pub(super) enum Hint {
 impl Realm {
     /// Creates the native function objects and wires them into prototypes and globals.
     /// Defines a non-enumerable data property keyed by a well-known symbol.
-    fn symbol_data(&mut self, target: ObjectId, id: u64, description: &str, value: Value, writable: bool) {
+    fn symbol_data(
+        &mut self,
+        target: ObjectId,
+        id: u64,
+        description: &str,
+        value: Value,
+        writable: bool,
+    ) {
         let key = Value::Symbol(id, Some(description.into()));
         let name = self.property_name(&key);
         let object = &mut self.objects[target.index];
@@ -297,7 +304,10 @@ impl Realm {
         // Constructors that need a `prototype` object of their own.
         let mut roots: HashMap<&'static str, ObjectId> = HashMap::new();
         {
-            let proxy = ObjectId { realm, index: Builtin::Proxy as usize };
+            let proxy = ObjectId {
+                realm,
+                index: Builtin::Proxy as usize,
+            };
             roots.insert("Proxy", proxy);
             self.global_binding("Proxy", Value::Object(proxy));
         }
@@ -324,9 +334,15 @@ impl Realm {
             self.global_binding(name, Value::Object(id));
             let has_prototype = self.objects[id.index].properties.contains_key("prototype");
             if has_prototype {
-                self.objects[id.index].non_enumerable.insert("prototype".into());
-                self.objects[id.index].non_writable.insert("prototype".into());
-                self.objects[id.index].non_configurable.insert("prototype".into());
+                self.objects[id.index]
+                    .non_enumerable
+                    .insert("prototype".into());
+                self.objects[id.index]
+                    .non_writable
+                    .insert("prototype".into());
+                self.objects[id.index]
+                    .non_configurable
+                    .insert("prototype".into());
             } else {
                 let prototype = if builtin == Builtin::FunctionConstructor {
                     function_prototype
@@ -336,9 +352,15 @@ impl Realm {
                 self.objects[id.index]
                     .properties
                     .insert("prototype".into(), Value::Object(prototype));
-                self.objects[id.index].non_enumerable.insert("prototype".into());
-                self.objects[id.index].non_writable.insert("prototype".into());
-                self.objects[id.index].non_configurable.insert("prototype".into());
+                self.objects[id.index]
+                    .non_enumerable
+                    .insert("prototype".into());
+                self.objects[id.index]
+                    .non_writable
+                    .insert("prototype".into());
+                self.objects[id.index]
+                    .non_configurable
+                    .insert("prototype".into());
                 let constructor = &mut self.objects[prototype.index];
                 constructor
                     .properties
@@ -366,7 +388,13 @@ impl Realm {
         ] {
             let prototype = self.push_plain_object(Some(iterator_prototype));
             roots.insert(name, prototype);
-            self.symbol_data(prototype, 11, "Symbol.toStringTag", Value::String(tag.into()), false);
+            self.symbol_data(
+                prototype,
+                11,
+                "Symbol.toStringTag",
+                Value::String(tag.into()),
+                false,
+            );
         }
         let async_iterator_prototype = self.push_plain_object(Some(object_prototype));
         roots.insert("%AsyncIteratorPrototype%", async_iterator_prototype);
@@ -375,18 +403,45 @@ impl Realm {
         let async_generator_prototype = self.push_plain_object(Some(async_iterator_prototype));
         roots.insert("%AsyncGeneratorPrototype%", async_generator_prototype);
         let generator_function_prototype = self.push_plain_object(Some(function_prototype));
-        roots.insert("%GeneratorFunction.prototype%", generator_function_prototype);
+        roots.insert(
+            "%GeneratorFunction.prototype%",
+            generator_function_prototype,
+        );
         let async_generator_function_prototype = self.push_plain_object(Some(function_prototype));
-        roots.insert("%AsyncGeneratorFunction.prototype%", async_generator_function_prototype);
+        roots.insert(
+            "%AsyncGeneratorFunction.prototype%",
+            async_generator_function_prototype,
+        );
         for (prototype, tag, function_prototype_object) in [
-            (generator_prototype, "Generator", generator_function_prototype),
-            (async_generator_prototype, "AsyncGenerator", async_generator_function_prototype),
+            (
+                generator_prototype,
+                "Generator",
+                generator_function_prototype,
+            ),
+            (
+                async_generator_prototype,
+                "AsyncGenerator",
+                async_generator_function_prototype,
+            ),
         ] {
             for (object, text) in [
                 (prototype, tag),
-                (function_prototype_object, if tag == "Generator" { "GeneratorFunction" } else { "AsyncGeneratorFunction" }),
+                (
+                    function_prototype_object,
+                    if tag == "Generator" {
+                        "GeneratorFunction"
+                    } else {
+                        "AsyncGeneratorFunction"
+                    },
+                ),
             ] {
-                self.symbol_data(object, 11, "Symbol.toStringTag", Value::String(text.into()), false);
+                self.symbol_data(
+                    object,
+                    11,
+                    "Symbol.toStringTag",
+                    Value::String(text.into()),
+                    false,
+                );
             }
             for (owner, key, target) in [
                 (function_prototype_object, "prototype", prototype),
@@ -439,18 +494,27 @@ impl Realm {
         let reflect = self.push_plain_object(Some(object_prototype));
         self.global_binding("Reflect", Value::Object(reflect));
         roots.insert("Reflect", reflect);
-        roots.insert("Math", ObjectId { realm, index: Builtin::Math as usize });
-        roots.insert("JSON", ObjectId { realm, index: Builtin::Json as usize });
+        roots.insert(
+            "Math",
+            ObjectId {
+                realm,
+                index: Builtin::Math as usize,
+            },
+        );
+        roots.insert(
+            "JSON",
+            ObjectId {
+                realm,
+                index: Builtin::Json as usize,
+            },
+        );
         let global_this = self.push_plain_object(Some(object_prototype));
         self.objects[global_this.index].kind = ObjectKind::GlobalObject;
         self.global_binding("globalThis", Value::Object(global_this));
         self.global_object = Some(global_this);
 
         for (native, path, arity) in Native::ALL {
-            let object = self.push_object(
-                ObjectKind::Native(*native),
-                Some(function_prototype),
-            );
+            let object = self.push_object(ObjectKind::Native(*native), Some(function_prototype));
             let name = native.name(path);
             {
                 let function = &mut self.objects[object.index];
@@ -564,7 +628,10 @@ impl Realm {
             });
         if let (Some(values), Some(Value::Object(prototype))) = (
             values,
-            self.objects[roots["Array"].index].properties.get("prototype").cloned(),
+            self.objects[roots["Array"].index]
+                .properties
+                .get("prototype")
+                .cloned(),
         ) {
             self.symbol_data(prototype, 3, "Symbol.iterator", values, true);
         }
@@ -580,7 +647,9 @@ impl Realm {
             ("Boolean", "Boolean.prototype"),
             ("String", "String.prototype"),
         ] {
-            if let Some(Value::Object(prototype)) = self.objects[roots[name].index].properties.get("prototype") {
+            if let Some(Value::Object(prototype)) =
+                self.objects[roots[name].index].properties.get("prototype")
+            {
                 intrinsics.insert(key, *prototype);
             }
         }
@@ -615,7 +684,13 @@ impl Realm {
             } else {
                 roots[root]
             };
-            self.symbol_data(owner, 11, "Symbol.toStringTag", Value::String(tag.into()), false);
+            self.symbol_data(
+                owner,
+                11,
+                "Symbol.toStringTag",
+                Value::String(tag.into()),
+                false,
+            );
         }
         if let Some(&prototype) = self.intrinsics.get("Date.prototype") {
             let object = &mut self.objects[prototype.index];
@@ -630,8 +705,16 @@ impl Realm {
             ("String.prototype", "slice", Builtin::StringSlice),
             ("String.prototype", "trim", Builtin::StringTrim),
             ("String.prototype", "indexOf", Builtin::StringIndexOf),
-            ("String.prototype", "toLowerCase", Builtin::StringToLowerCase),
-            ("String.prototype", "toUpperCase", Builtin::StringToUpperCase),
+            (
+                "String.prototype",
+                "toLowerCase",
+                Builtin::StringToLowerCase,
+            ),
+            (
+                "String.prototype",
+                "toUpperCase",
+                Builtin::StringToUpperCase,
+            ),
             ("String.prototype", "split", Builtin::Split),
             ("Number.prototype", "toString", Builtin::NumberToString),
             ("Map.prototype", "get", Builtin::MapGet),
@@ -665,9 +748,21 @@ impl Realm {
             ("Object", "getPrototypeOf", Builtin::ObjectGetPrototypeOf),
             ("Object", "setPrototypeOf", Builtin::ObjectSetPrototypeOf),
             ("Object", "defineProperty", Builtin::ObjectDefineProperty),
-            ("Object", "getOwnPropertyNames", Builtin::ObjectGetOwnPropertyNames),
-            ("Object", "getOwnPropertyDescriptor", Builtin::ObjectGetOwnPropertyDescriptor),
-            ("Object", "getOwnPropertySymbols", Builtin::ObjectGetOwnPropertySymbols),
+            (
+                "Object",
+                "getOwnPropertyNames",
+                Builtin::ObjectGetOwnPropertyNames,
+            ),
+            (
+                "Object",
+                "getOwnPropertyDescriptor",
+                Builtin::ObjectGetOwnPropertyDescriptor,
+            ),
+            (
+                "Object",
+                "getOwnPropertySymbols",
+                Builtin::ObjectGetOwnPropertySymbols,
+            ),
             ("Array", "isArray", Builtin::ArrayIsArray),
             ("Symbol", "for", Builtin::SymbolFor),
             ("Symbol", "keyFor", Builtin::SymbolKeyFor),
@@ -750,7 +845,9 @@ impl Evaluator<'_> {
             };
             let result = self.invoke(exotic, value.clone(), &[Value::String(name.into())])?;
             if matches!(result, Value::Object(_) | Value::HostObject(_)) {
-                return Err(Error::type_error("Symbol.toPrimitive must return a primitive"));
+                return Err(Error::type_error(
+                    "Symbol.toPrimitive must return a primitive",
+                ));
             }
             return Ok(result);
         }
@@ -768,7 +865,9 @@ impl Evaluator<'_> {
                 }
             }
         }
-        Err(Error::type_error("cannot convert object to primitive value"))
+        Err(Error::type_error(
+            "cannot convert object to primitive value",
+        ))
     }
 
     pub(super) fn to_number(&mut self, value: &Value) -> Result<f64, Error> {
@@ -832,7 +931,9 @@ impl Evaluator<'_> {
 
     pub(super) fn length_of(&mut self, value: &Value) -> Result<u64, Error> {
         if let Value::Object(id) = value {
-            if let ObjectKind::Array { length } = self.realm.objects[self.realm.check_object(*id)?].kind {
+            if let ObjectKind::Array { length } =
+                self.realm.objects[self.realm.check_object(*id)?].kind
+            {
                 return Ok(u64::from(length));
             }
         }
@@ -865,7 +966,12 @@ impl Evaluator<'_> {
         }
     }
 
-    pub(super) fn set_index(&mut self, value: &Value, index: u64, item: Value) -> Result<(), Error> {
+    pub(super) fn set_index(
+        &mut self,
+        value: &Value,
+        index: u64,
+        item: Value,
+    ) -> Result<(), Error> {
         self.set_property(value, &index.to_string(), item)
     }
 

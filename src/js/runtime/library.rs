@@ -30,7 +30,9 @@ impl Evaluator<'_> {
             this.to_number(&value)
         };
         match native {
-            n if (Native::ArrayJoin as u32..=Native::ArrayCopyWithin as u32).contains(&(n as u32)) => {
+            n if (Native::ArrayJoin as u32..=Native::ArrayCopyWithin as u32)
+                .contains(&(n as u32)) =>
+            {
                 self.call_array_native(n, this, args)
             }
             Native::DateUTC
@@ -98,11 +100,17 @@ impl Evaluator<'_> {
             // ---- String ----
             Native::StringToString | Native::StringValueOf => match &this {
                 Value::String(_) => Ok(this),
-                Value::Object(id) => match &self.realm.objects[self.realm.check_object(*id)?].kind {
-                    ObjectKind::Primitive(value @ Value::String(_)) => Ok(value.clone()),
-                    _ => Err(Error::type_error("String.prototype.toString requires a string")),
-                },
-                _ => Err(Error::type_error("String.prototype.toString requires a string")),
+                Value::Object(id) => {
+                    match &self.realm.objects[self.realm.check_object(*id)?].kind {
+                        ObjectKind::Primitive(value @ Value::String(_)) => Ok(value.clone()),
+                        _ => Err(Error::type_error(
+                            "String.prototype.toString requires a string",
+                        )),
+                    }
+                }
+                _ => Err(Error::type_error(
+                    "String.prototype.toString requires a string",
+                )),
             },
             Native::StringFromCharCode => {
                 let mut units = Vec::new();
@@ -204,7 +212,9 @@ impl Evaluator<'_> {
                     };
                     (start, start + count)
                 };
-                Ok(Value::String(from_utf16(&text[start as usize..end as usize])))
+                Ok(Value::String(from_utf16(
+                    &text[start as usize..end as usize],
+                )))
             }
             Native::StringTrimStart | Native::StringTrimEnd => {
                 let text = self.this_text(&this)?;
@@ -242,7 +252,9 @@ impl Evaluator<'_> {
                     _ => {
                         let start = self.to_integer(&arg(1))?.clamp(0.0, length) as usize;
                         needle.is_empty()
-                            || text[start..].windows(needle.len()).any(|window| window == &needle[..])
+                            || text[start..]
+                                .windows(needle.len())
+                                .any(|window| window == &needle[..])
                     }
                 };
                 Ok(Value::Bool(result))
@@ -310,8 +322,12 @@ impl Evaluator<'_> {
                 }
                 Ok(Value::String(text))
             }
-            Native::StringToLocaleUpperCase => Ok(Value::String(self.this_text(&this)?.to_uppercase())),
-            Native::StringToLocaleLowerCase => Ok(Value::String(self.this_text(&this)?.to_lowercase())),
+            Native::StringToLocaleUpperCase => {
+                Ok(Value::String(self.this_text(&this)?.to_uppercase()))
+            }
+            Native::StringToLocaleLowerCase => {
+                Ok(Value::String(self.this_text(&this)?.to_lowercase()))
+            }
             Native::RegExpExec
             | Native::RegExpTest
             | Native::RegExpToString
@@ -323,12 +339,9 @@ impl Evaluator<'_> {
             | Native::StringMatch
             | Native::StringMatchAll
             | Native::StringSearch => self.call_regexp_native(native, this, args),
-            Native::StringReplace | Native::StringReplaceAll => self.string_replace(
-                this,
-                arg(0),
-                arg(1),
-                native == Native::StringReplaceAll,
-            ),
+            Native::StringReplace | Native::StringReplaceAll => {
+                self.string_replace(this, arg(0), arg(1), native == Native::StringReplaceAll)
+            }
             // ---- Number, Boolean, Symbol ----
             Native::NumberIsInteger => Ok(Value::Bool(
                 matches!(arg(0), Value::Number(n) if n.is_finite() && n.fract() == 0.0),
@@ -336,8 +349,12 @@ impl Evaluator<'_> {
             Native::NumberIsSafeInteger => Ok(Value::Bool(
                 matches!(arg(0), Value::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0),
             )),
-            Native::NumberIsFinite => Ok(Value::Bool(matches!(arg(0), Value::Number(n) if n.is_finite()))),
-            Native::NumberIsNaN => Ok(Value::Bool(matches!(arg(0), Value::Number(n) if n.is_nan()))),
+            Native::NumberIsFinite => Ok(Value::Bool(
+                matches!(arg(0), Value::Number(n) if n.is_finite()),
+            )),
+            Native::NumberIsNaN => Ok(Value::Bool(
+                matches!(arg(0), Value::Number(n) if n.is_nan()),
+            )),
             Native::NumberProtoValueOf | Native::NumberProtoToLocaleString => {
                 let number = self.this_number(&this)?;
                 Ok(if native == Native::NumberProtoValueOf {
@@ -356,11 +373,13 @@ impl Evaluator<'_> {
                     return Ok(Value::String(number_string(number)));
                 }
                 let text = format!("{:.*}", digits as usize, number);
-                Ok(Value::String(if text.starts_with('-') && text[1..].chars().all(|c| c == '0' || c == '.') {
-                    text[1..].to_owned()
-                } else {
-                    text
-                }))
+                Ok(Value::String(
+                    if text.starts_with('-') && text[1..].chars().all(|c| c == '0' || c == '.') {
+                        text[1..].to_owned()
+                    } else {
+                        text
+                    },
+                ))
             }
             Native::NumberProtoToExponential => {
                 let number = self.this_number(&this)?;
@@ -406,7 +425,9 @@ impl Evaluator<'_> {
             Native::BooleanProtoToString | Native::BooleanProtoValueOf => {
                 let flag = match &this {
                     Value::Bool(flag) => *flag,
-                    Value::Object(id) => match &self.realm.objects[self.realm.check_object(*id)?].kind {
+                    Value::Object(id) => match &self.realm.objects[self.realm.check_object(*id)?]
+                        .kind
+                    {
                         ObjectKind::Primitive(Value::Bool(flag)) => *flag,
                         _ => return Err(Error::type_error("Boolean method requires a boolean")),
                     },
@@ -464,7 +485,11 @@ impl Evaluator<'_> {
             }
             Native::DecodeUriComponent | Native::DecodeUri => {
                 let text = self.to_text(&arg(0))?;
-                let keep = if native == Native::DecodeUri { URI_RESERVED } else { "" };
+                let keep = if native == Native::DecodeUri {
+                    URI_RESERVED
+                } else {
+                    ""
+                };
                 let bytes = text.as_bytes();
                 let mut output = Vec::new();
                 let mut index = 0;
@@ -531,8 +556,13 @@ impl Evaluator<'_> {
                     if text[index] == u16::from(b'%') {
                         let hex = |from: usize, count: usize| -> Option<u16> {
                             let slice = text.get(from..from + count)?;
-                            let digits: String = slice.iter().map(|u| char::from_u32(u32::from(*u)).unwrap_or('g')).collect();
-                            u16::from_str_radix(&digits, 16).ok().filter(|_| digits.chars().all(|c| c.is_ascii_hexdigit()))
+                            let digits: String = slice
+                                .iter()
+                                .map(|u| char::from_u32(u32::from(*u)).unwrap_or('g'))
+                                .collect();
+                            u16::from_str_radix(&digits, 16)
+                                .ok()
+                                .filter(|_| digits.chars().all(|c| c.is_ascii_hexdigit()))
                         };
                         if text.get(index + 1) == Some(&u16::from(b'u')) {
                             if let Some(value) = hex(index + 2, 4) {
@@ -564,7 +594,9 @@ impl Evaluator<'_> {
                             best = f64::NAN;
                             break;
                         }
-                        if number > best || (number == 0.0 && best == 0.0 && !number.is_sign_negative()) {
+                        if number > best
+                            || (number == 0.0 && best == 0.0 && !number.is_sign_negative())
+                        {
                             best = number;
                         }
                     }
@@ -659,7 +691,9 @@ impl Evaluator<'_> {
                     _ => x.atanh(),
                 }))
             }
-            other => Err(Error::type_error(format_args!("{other:?} is not implemented"))),
+            other => Err(Error::type_error(format_args!(
+                "{other:?} is not implemented"
+            ))),
         }
     }
 
@@ -701,7 +735,9 @@ impl Evaluator<'_> {
         all: bool,
     ) -> Result<Value, Error> {
         if matches!(this, Value::Undefined | Value::Null) {
-            return Err(Error::type_error("String.prototype method called on null or undefined"));
+            return Err(Error::type_error(
+                "String.prototype method called on null or undefined",
+            ));
         }
         if !matches!(pattern, Value::Undefined | Value::Null) {
             if all && self.is_regexp(&pattern)? {
@@ -710,7 +746,9 @@ impl Evaluator<'_> {
                     return Err(Error::type_error("flags is null or undefined"));
                 }
                 if !self.to_text(&flags)?.contains('g') {
-                    return Err(Error::type_error("replaceAll must be called with a global RegExp"));
+                    return Err(Error::type_error(
+                        "replaceAll must be called with a global RegExp",
+                    ));
                 }
             }
             let key = Value::Symbol(6, Some("Symbol.replace".into()));
@@ -725,7 +763,11 @@ impl Evaluator<'_> {
         let text = self.this_text(&this)?;
         let needle = self.to_text(&pattern)?;
         let callable = self.is_callable(&replacement);
-        let template = if callable { String::new() } else { self.to_text(&replacement)? };
+        let template = if callable {
+            String::new()
+        } else {
+            self.to_text(&replacement)?
+        };
         let mut output = String::new();
         let mut last = 0;
         let mut search_from = 0;
@@ -826,7 +868,9 @@ impl Evaluator<'_> {
 
     fn require_coercible(&self, this: &Value) -> Result<(), Error> {
         if matches!(this, Value::Null | Value::Undefined) {
-            Err(Error::type_error("Array.prototype method called on null or undefined"))
+            Err(Error::type_error(
+                "Array.prototype method called on null or undefined",
+            ))
         } else {
             Ok(())
         }
@@ -847,7 +891,12 @@ impl Evaluator<'_> {
         Ok(callback)
     }
 
-    fn call_array_native(&mut self, native: Native, this: Value, args: &[Value]) -> Result<Value, Error> {
+    fn call_array_native(
+        &mut self,
+        native: Native,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Error> {
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Undefined);
         if native != Native::ArrayOf && native != Native::ArrayFrom {
             self.require_coercible(&this)?;
@@ -862,13 +911,19 @@ impl Evaluator<'_> {
                 }
                 let items = match &source {
                     Value::Undefined | Value::Null => {
-                        return Err(Error::type_error("Array.from requires an array-like or iterable"))
+                        return Err(Error::type_error(
+                            "Array.from requires an array-like or iterable",
+                        ))
                     }
-                    Value::String(_) | Value::Float32Array(_) => self.spread_values(source.clone())?,
-                    Value::Object(_) | Value::HostObject(_) => match self.spread_values(source.clone()) {
-                        Ok(values) => values,
-                        Err(_) => self.list_from_array_like(&source)?,
-                    },
+                    Value::String(_) | Value::Float32Array(_) => {
+                        self.spread_values(source.clone())?
+                    }
+                    Value::Object(_) | Value::HostObject(_) => {
+                        match self.spread_values(source.clone()) {
+                            Ok(values) => values,
+                            Err(_) => self.list_from_array_like(&source)?,
+                        }
+                    }
                     _ => Vec::new(),
                 };
                 let mut mapped = Vec::with_capacity(items.len());
@@ -1026,7 +1081,11 @@ impl Evaluator<'_> {
                 if native == Native::ArrayLastIndexOf {
                     let from = if args.len() > 1 {
                         let relative = self.to_integer(&args[1])?;
-                        if relative < 0.0 { length as f64 + relative } else { relative.min(length as f64 - 1.0) }
+                        if relative < 0.0 {
+                            length as f64 + relative
+                        } else {
+                            relative.min(length as f64 - 1.0)
+                        }
                     } else {
                         length as f64 - 1.0
                     };
@@ -1052,7 +1111,9 @@ impl Evaluator<'_> {
                         if super::stdlib::same_value_zero(&item, &target) {
                             return Ok(Value::Bool(true));
                         }
-                    } else if present && strict_equal(&self.get_index(&this, index as u64)?, &target) {
+                    } else if present
+                        && strict_equal(&self.get_index(&this, index as u64)?, &target)
+                    {
                         return Ok(Value::Number(index));
                     }
                     index += 1.0;
@@ -1066,7 +1127,11 @@ impl Evaluator<'_> {
             Native::ArrayAt => {
                 let length = self.length_of(&this)? as f64;
                 let relative = self.to_integer(&arg(0))?;
-                let index = if relative < 0.0 { length + relative } else { relative };
+                let index = if relative < 0.0 {
+                    length + relative
+                } else {
+                    relative
+                };
                 if index < 0.0 || index >= length {
                     Ok(Value::Undefined)
                 } else {
@@ -1133,16 +1198,26 @@ impl Evaluator<'_> {
                 let callback = self.array_native_callback(args)?;
                 let length = self.length_of(&this)?;
                 let right = native == Native::ArrayReduceRight;
-                let indices: Vec<u64> = if right { (0..length).rev().collect() } else { (0..length).collect() };
+                let indices: Vec<u64> = if right {
+                    (0..length).rev().collect()
+                } else {
+                    (0..length).collect()
+                };
                 let mut iterator = indices.into_iter();
                 let mut accumulator = if args.len() > 1 {
                     args[1].clone()
                 } else {
                     loop {
                         match iterator.next() {
-                            Some(index) if self.has_index(&this, index)? => break self.get_index(&this, index)?,
+                            Some(index) if self.has_index(&this, index)? => {
+                                break self.get_index(&this, index)?
+                            }
                             Some(_) => {}
-                            None => return Err(Error::type_error("reduce of empty array with no initial value")),
+                            None => {
+                                return Err(Error::type_error(
+                                    "reduce of empty array with no initial value",
+                                ))
+                            }
                         }
                     }
                 };
@@ -1176,10 +1251,21 @@ impl Evaluator<'_> {
                 }
                 let find = matches!(
                     native,
-                    Native::ArrayFind | Native::ArrayFindIndex | Native::ArrayFindLast | Native::ArrayFindLastIndex
+                    Native::ArrayFind
+                        | Native::ArrayFindIndex
+                        | Native::ArrayFindLast
+                        | Native::ArrayFindLastIndex
                 );
-                let backwards = matches!(native, Native::ArrayFindLast | Native::ArrayFindLastIndex);
-                let mut mapped = vec![None; if native == Native::ArrayMap { length as usize } else { 0 }];
+                let backwards =
+                    matches!(native, Native::ArrayFindLast | Native::ArrayFindLastIndex);
+                let mut mapped = vec![
+                    None;
+                    if native == Native::ArrayMap {
+                        length as usize
+                    } else {
+                        0
+                    }
+                ];
                 let mut filtered = Vec::new();
                 for step in 0..length {
                     self.step()?;
@@ -1198,8 +1284,12 @@ impl Evaluator<'_> {
                         Native::ArrayFilter if result.is_truthy() => filtered.push(item),
                         Native::ArraySome if result.is_truthy() => return Ok(Value::Bool(true)),
                         Native::ArrayEvery if !result.is_truthy() => return Ok(Value::Bool(false)),
-                        Native::ArrayFind | Native::ArrayFindLast if result.is_truthy() => return Ok(item),
-                        Native::ArrayFindIndex | Native::ArrayFindLastIndex if result.is_truthy() => {
+                        Native::ArrayFind | Native::ArrayFindLast if result.is_truthy() => {
+                            return Ok(item)
+                        }
+                        Native::ArrayFindIndex | Native::ArrayFindLastIndex
+                            if result.is_truthy() =>
+                        {
                             return Ok(Value::Number(index as f64))
                         }
                         _ => {}
@@ -1218,7 +1308,9 @@ impl Evaluator<'_> {
                     _ => Value::Undefined,
                 })
             }
-            other => Err(Error::type_error(format_args!("{other:?} is not implemented"))),
+            other => Err(Error::type_error(format_args!(
+                "{other:?} is not implemented"
+            ))),
         }
     }
 
@@ -1256,7 +1348,11 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    fn merge_sort(&mut self, mut values: Vec<Value>, comparator: &Value) -> Result<Vec<Value>, Error> {
+    fn merge_sort(
+        &mut self,
+        mut values: Vec<Value>,
+        comparator: &Value,
+    ) -> Result<Vec<Value>, Error> {
         if values.len() <= 1 {
             return Ok(values);
         }
@@ -1273,7 +1369,11 @@ impl Evaluator<'_> {
                 let b = self.to_text(b)?;
                 utf16_compare(&a, &b) as i32 as f64
             } else {
-                let result = self.invoke(comparator.clone(), Value::Undefined, &[a.clone(), b.clone()])?;
+                let result = self.invoke(
+                    comparator.clone(),
+                    Value::Undefined,
+                    &[a.clone(), b.clone()],
+                )?;
                 self.to_number(&result)?
             };
             if order > 0.0 {
@@ -1308,7 +1408,9 @@ fn hex_pair(bytes: &[u8], index: usize) -> Option<u8> {
 /// Rewrites Rust's `1.5e3` exponent form as JavaScript's `1.5e+3`.
 fn js_exponent(text: &str) -> String {
     match text.split_once('e') {
-        Some((mantissa, exponent)) if !exponent.starts_with('-') => format!("{mantissa}e+{exponent}"),
+        Some((mantissa, exponent)) if !exponent.starts_with('-') => {
+            format!("{mantissa}e+{exponent}")
+        }
         _ => text.to_owned(),
     }
 }
@@ -1351,7 +1453,11 @@ fn parse_int(text: &str, radix: i32) -> f64 {
     let value = digits
         .iter()
         .fold(0.0, |acc, digit| acc * f64::from(radix) + f64::from(*digit));
-    if negative { -value } else { value }
+    if negative {
+        -value
+    } else {
+        value
+    }
 }
 
 fn parse_float(text: &str) -> f64 {
@@ -1362,7 +1468,11 @@ fn parse_float(text: &str) -> f64 {
         index += 1;
     }
     if text[index..].starts_with("Infinity") {
-        return if bytes.first() == Some(&b'-') { f64::NEG_INFINITY } else { f64::INFINITY };
+        return if bytes.first() == Some(&b'-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
     let digits_start = index;
     while bytes.get(index).is_some_and(u8::is_ascii_digit) {

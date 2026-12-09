@@ -118,12 +118,20 @@ impl Property {
             Property::Uppercase => ch.is_uppercase(),
             Property::Lowercase => ch.is_lowercase(),
             Property::Number => ch.is_numeric(),
-            Property::DecimalNumber => ch.is_numeric() && ch.to_digit(10).is_some() || (ch.is_numeric() && !ch.is_ascii() && ch.to_string().chars().all(char::is_numeric) && is_decimal_digit(code)),
+            Property::DecimalNumber => {
+                ch.is_numeric() && ch.to_digit(10).is_some()
+                    || (ch.is_numeric()
+                        && !ch.is_ascii()
+                        && ch.to_string().chars().all(char::is_numeric)
+                        && is_decimal_digit(code))
+            }
             Property::WhiteSpace | Property::Separator => ch.is_whitespace(),
             Property::Control => ch.is_control(),
             Property::Punctuation => ch.is_ascii_punctuation() && !"$+<=>^`|~".contains(ch),
             Property::Symbol => "$+<=>^`|~".contains(ch),
-            Property::Mark => matches!(code, 0x300..=0x36F | 0x483..=0x489 | 0x591..=0x5BD | 0x20D0..=0x20FF | 0xFE20..=0xFE2F),
+            Property::Mark => {
+                matches!(code, 0x300..=0x36F | 0x483..=0x489 | 0x591..=0x5BD | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+            }
         }
     }
 }
@@ -141,8 +149,13 @@ struct ClassSet {
 
 impl ClassSet {
     fn contains(&self, code: u32) -> bool {
-        self.ranges.iter().any(|&(low, high)| low <= code && code <= high)
-            || self.props.iter().any(|&(prop, negate)| prop.test(code) != negate)
+        self.ranges
+            .iter()
+            .any(|&(low, high)| low <= code && code <= high)
+            || self
+                .props
+                .iter()
+                .any(|&(prop, negate)| prop.test(code) != negate)
     }
 }
 
@@ -504,12 +517,19 @@ impl Parser {
                 if !self.eat('u') {
                     return Err("invalid capture group name".into());
                 }
-                ch = self.unicode_escape_value(true)?.and_then(char::from_u32).ok_or("invalid capture group name")?;
+                ch = self
+                    .unicode_escape_value(true)?
+                    .and_then(char::from_u32)
+                    .ok_or("invalid capture group name")?;
             }
             let valid = if name.is_empty() {
                 ch == '$' || ch == '_' || ch.is_alphabetic()
             } else {
-                ch == '$' || ch == '_' || ch.is_alphanumeric() || ch == '\u{200C}' || ch == '\u{200D}'
+                ch == '$'
+                    || ch == '_'
+                    || ch.is_alphanumeric()
+                    || ch == '\u{200C}'
+                    || ch == '\u{200D}'
             };
             if !valid {
                 return Err("invalid capture group name".into());
@@ -552,7 +572,11 @@ impl Parser {
         }
         match self.hex(4) {
             Some(high) => {
-                if unicode && (0xD800..=0xDBFF).contains(&high) && self.peek() == Some('\\') && self.peek_at(1) == Some('u') {
+                if unicode
+                    && (0xD800..=0xDBFF).contains(&high)
+                    && self.peek() == Some('\\')
+                    && self.peek_at(1) == Some('u')
+                {
                     let save = self.pos;
                     self.pos += 2;
                     if let Some(low) = self.hex(4) {
@@ -636,26 +660,46 @@ impl Parser {
 
     /// `\d \D \s \S \w \W \p{..} \P{..}` after the backslash; consumes on a match.
     fn class_escape(&mut self) -> ParseResult<Option<ClassSet>> {
-        let Some(ch) = self.peek() else { return Ok(None) };
+        let Some(ch) = self.peek() else {
+            return Ok(None);
+        };
         let max = if self.unicode { MAX_CODE_POINT } else { 0xFFFF };
         let set = match ch {
-            'd' => ClassSet { ranges: digit_ranges(), ..Default::default() },
-            'D' => ClassSet { ranges: complement(&digit_ranges(), max), ..Default::default() },
-            's' => ClassSet { ranges: space_ranges(), ..Default::default() },
-            'S' => ClassSet { ranges: complement(&space_ranges(), max), ..Default::default() },
+            'd' => ClassSet {
+                ranges: digit_ranges(),
+                ..Default::default()
+            },
+            'D' => ClassSet {
+                ranges: complement(&digit_ranges(), max),
+                ..Default::default()
+            },
+            's' => ClassSet {
+                ranges: space_ranges(),
+                ..Default::default()
+            },
+            'S' => ClassSet {
+                ranges: complement(&space_ranges(), max),
+                ..Default::default()
+            },
             'w' => {
                 let mut ranges = word_ranges();
                 if self.unicode && self.ignore_case {
                     ranges.extend([(0x17F, 0x17F), (0x212A, 0x212A)]);
                 }
-                ClassSet { ranges, ..Default::default() }
+                ClassSet {
+                    ranges,
+                    ..Default::default()
+                }
             }
             'W' => {
                 let mut ranges = word_ranges();
                 if self.unicode && self.ignore_case {
                     ranges.extend([(0x17F, 0x17F), (0x212A, 0x212A)]);
                 }
-                ClassSet { ranges: complement(&ranges, max), ..Default::default() }
+                ClassSet {
+                    ranges: complement(&ranges, max),
+                    ..Default::default()
+                }
             }
             'p' | 'P' if self.unicode => {
                 self.pos += 1;
@@ -704,7 +748,9 @@ impl Parser {
                     self.pos += 1;
                     u32::from(letter) % 32
                 }
-                Some(digit) if in_class && !self.unicode && (digit.is_ascii_digit() || digit == '_') => {
+                Some(digit)
+                    if in_class && !self.unicode && (digit.is_ascii_digit() || digit == '_') =>
+                {
                     self.pos += 1;
                     u32::from(digit) % 32
                 }
@@ -816,7 +862,10 @@ impl Parser {
             self.pos += 1;
             return Ok(ClassAtom::Char('k' as u32));
         }
-        if self.peek().is_some_and(|next| next.is_ascii_digit()) && self.unicode && self.peek() != Some('0') {
+        if self.peek().is_some_and(|next| next.is_ascii_digit())
+            && self.unicode
+            && self.peek() != Some('0')
+        {
             return Err("invalid class escape".into());
         }
         Ok(ClassAtom::Char(self.character_escape(true)?))
@@ -840,16 +889,29 @@ enum Inst {
     LineEnd,
     WordBoundary(bool),
     /// Runs the sub-program that follows (ending at `LookEnd`), continuing at `next`.
-    Look { negate: bool, next: usize },
+    Look {
+        negate: bool,
+        next: usize,
+    },
     LookEnd,
     BackRef(usize, bool),
     SetReg(usize, u32),
     SetPos(usize),
     IncReg(usize),
     /// Decides whether another iteration is allowed; `exit` is the loop exit.
-    LoopTest { reg: usize, min: u32, max: Option<u32>, greedy: bool, exit: usize },
+    LoopTest {
+        reg: usize,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        exit: usize,
+    },
     /// Rejects an empty iteration once the minimum count is met.
-    EmptyCheck { pos_reg: usize, count_reg: usize, min: u32 },
+    EmptyCheck {
+        pos_reg: usize,
+        count_reg: usize,
+        min: u32,
+    },
     ClearCaps(usize, usize),
     Match,
 }
@@ -1169,7 +1231,8 @@ impl Regex {
             },
             _ => None,
         };
-        let (program, classes, registers) = (compiler.program, compiler.classes, compiler.registers);
+        let (program, classes, registers) =
+            (compiler.program, compiler.classes, compiler.registers);
         Ok(Regex {
             program,
             classes,
@@ -1196,7 +1259,10 @@ impl Regex {
                 return Ok(None);
             }
             let candidate = match self.first {
-                Some(code) if !sticky => match input[position..].iter().position(|&unit| u32::from(unit) == code) {
+                Some(code) if !sticky => match input[position..]
+                    .iter()
+                    .position(|&unit| u32::from(unit) == code)
+                {
                     Some(offset) => position + offset,
                     None => return Ok(None),
                 },
@@ -1214,7 +1280,8 @@ impl Regex {
                 let _ = end;
                 let groups = (0..self.group_count)
                     .map(|index| {
-                        let (begin, finish) = (machine.caps[index * 2], machine.caps[index * 2 + 1]);
+                        let (begin, finish) =
+                            (machine.caps[index * 2], machine.caps[index * 2 + 1]);
                         (begin != UNSET && finish != UNSET).then_some((begin, finish))
                     })
                     .collect();
@@ -1246,7 +1313,8 @@ impl Machine<'_> {
             if unicode && (0xDC00..=0xDFFF).contains(&unit) && pos >= 2 {
                 let high = self.input[pos - 2];
                 if (0xD800..=0xDBFF).contains(&high) {
-                    let code = 0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+                    let code =
+                        0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
                     return Some((code, pos - 2));
                 }
             }
@@ -1256,7 +1324,9 @@ impl Machine<'_> {
             if unicode && (0xD800..=0xDBFF).contains(&unit) {
                 if let Some(&low) = self.input.get(pos + 1) {
                     if (0xDC00..=0xDFFF).contains(&low) {
-                        let code = 0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                        let code = 0x10000
+                            + ((u32::from(unit) - 0xD800) << 10)
+                            + (u32::from(low) - 0xDC00);
                         return Some((code, pos + 2));
                     }
                 }
@@ -1279,14 +1349,21 @@ impl Machine<'_> {
                         .iter()
                         .filter(|variant| variant.len() == 1)
                         .map(|variant| variant[0] as u32)
-                        .any(|variant| set.contains(variant) && canonicalize(variant, unicode) == folded);
+                        .any(|variant| {
+                            set.contains(variant) && canonicalize(variant, unicode) == folded
+                        });
                 }
             }
         }
         hit != set.negated
     }
 
-    fn run(&mut self, start_pc: usize, start_pos: usize, depth: usize) -> Result<Option<usize>, Failure> {
+    fn run(
+        &mut self,
+        start_pc: usize,
+        start_pos: usize,
+        depth: usize,
+    ) -> Result<Option<usize>, Failure> {
         if depth > MAX_LOOK_DEPTH {
             return Err(Failure::Limit);
         }
@@ -1349,7 +1426,8 @@ impl Machine<'_> {
                     true
                 }
                 Inst::LineStart => {
-                    let ok = pos == 0 || (multiline && is_line_terminator(u32::from(self.input[pos - 1])));
+                    let ok = pos == 0
+                        || (multiline && is_line_terminator(u32::from(self.input[pos - 1])));
                     pc += 1;
                     ok
                 }
@@ -1362,7 +1440,8 @@ impl Machine<'_> {
                 Inst::WordBoundary(negate) => {
                     let extended = unicode && ignore_case;
                     let before = pos > 0 && is_word(u32::from(self.input[pos - 1]), extended);
-                    let after = pos < self.input.len() && is_word(u32::from(self.input[pos]), extended);
+                    let after =
+                        pos < self.input.len() && is_word(u32::from(self.input[pos]), extended);
                     pc += 1;
                     (before != after) != *negate
                 }
@@ -1398,7 +1477,11 @@ impl Machine<'_> {
                     } else {
                         let length = end.saturating_sub(begin);
                         let (from, to) = if *back {
-                            if pos < length { (0, 0) } else { (pos - length, pos) }
+                            if pos < length {
+                                (0, 0)
+                            } else {
+                                (pos - length, pos)
+                            }
                         } else {
                             (pos, pos + length)
                         };
@@ -1408,7 +1491,9 @@ impl Machine<'_> {
                             let same = (0..length).all(|offset| {
                                 let a = u32::from(self.input[begin + offset]);
                                 let b = u32::from(self.input[from + offset]);
-                                a == b || (ignore_case && canonicalize(a, unicode) == canonicalize(b, unicode))
+                                a == b
+                                    || (ignore_case
+                                        && canonicalize(a, unicode) == canonicalize(b, unicode))
                             });
                             if same {
                                 pos = if *back { from } else { to };
@@ -1515,7 +1600,9 @@ mod tests {
         let regex = Regex::new(pattern, Flags::parse(flags).unwrap()).expect("compile");
         let units: Vec<u16> = input.encode_utf16().collect();
         let mut steps = 10_000_000;
-        let found = regex.exec(&units, 0, regex.flags.sticky, &mut steps).ok()??;
+        let found = regex
+            .exec(&units, 0, regex.flags.sticky, &mut steps)
+            .ok()??;
         Some(
             found
                 .groups
@@ -1536,7 +1623,10 @@ mod tests {
         assert_eq!(whole("a{2,3}?", "", "aaaa").as_deref(), Some("aa"));
         assert_eq!(whole("[a-c]+", "", "xxabcabx").as_deref(), Some("abcab"));
         assert_eq!(whole("[^a-c]+", "", "abxyzc").as_deref(), Some("xyz"));
-        assert_eq!(whole("\\d+\\s\\w", "", "ab 123 x").as_deref(), Some("123 x"));
+        assert_eq!(
+            whole("\\d+\\s\\w", "", "ab 123 x").as_deref(),
+            Some("123 x")
+        );
         assert_eq!(whole("^$", "", ""), Some(String::new()));
         assert_eq!(whole("a|ab|abc", "", "abc").as_deref(), Some("a"));
         assert_eq!(whole("HeLLo", "i", "say hello").as_deref(), Some("hello"));
@@ -1549,14 +1639,19 @@ mod tests {
     fn captures_backreferences_and_named_groups() {
         assert_eq!(
             find("(a)(b)?(c)", "", "ac"),
-            Some(vec![Some("ac".into()), Some("a".into()), None, Some("c".into())])
+            Some(vec![
+                Some("ac".into()),
+                Some("a".into()),
+                None,
+                Some("c".into())
+            ])
         );
         assert_eq!(whole("(\\w)\\1", "", "abccd").as_deref(), Some("cc"));
-        assert_eq!(whole("(?<q>['\"]).*?\\k<q>", "", "say 'hi' \"x\"").as_deref(), Some("'hi'"));
         assert_eq!(
-            find("(a*)*", "", "b"),
-            Some(vec![Some("".into()), None])
+            whole("(?<q>['\"]).*?\\k<q>", "", "say 'hi' \"x\"").as_deref(),
+            Some("'hi'")
         );
+        assert_eq!(find("(a*)*", "", "b"), Some(vec![Some("".into()), None]));
         assert_eq!(
             find("(z)((a+)?(b+)?(c))*", "", "zaacbbbcac"),
             Some(vec![
@@ -1575,7 +1670,10 @@ mod tests {
         assert_eq!(whole("a(?=b)", "", "acab").as_deref(), Some("a"));
         assert_eq!(whole("a(?!b)", "", "abac").map(|_| ()), Some(()));
         assert_eq!(whole("(?<=\\$)\\d+", "", "cost $42").as_deref(), Some("42"));
-        assert_eq!(whole("(?<!\\$)\\b\\d+", "", "$42 17").as_deref(), Some("17"));
+        assert_eq!(
+            whole("(?<!\\$)\\b\\d+", "", "$42 17").as_deref(),
+            Some("17")
+        );
         assert_eq!(whole("\\bfoo\\b", "", "a foo b").as_deref(), Some("foo"));
         assert_eq!(whole("(?<=(\\d)(\\d))x", "", "12x").as_deref(), Some("x"));
     }
@@ -1583,7 +1681,10 @@ mod tests {
     #[test]
     fn unicode_mode_and_errors() {
         assert_eq!(whole(".", "u", "\u{1F600}").as_deref(), Some("\u{1F600}"));
-        assert_eq!(whole("\\u{1F600}", "u", "x\u{1F600}").as_deref(), Some("\u{1F600}"));
+        assert_eq!(
+            whole("\\u{1F600}", "u", "x\u{1F600}").as_deref(),
+            Some("\u{1F600}")
+        );
         assert_eq!(whole("\\p{Lu}+", "u", "abCDe").as_deref(), Some("CD"));
         assert!(Regex::new("(", Flags::default()).is_err());
         assert!(Regex::new("a**", Flags::default()).is_err());

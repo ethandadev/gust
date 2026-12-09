@@ -34,7 +34,8 @@ struct Fixture {
 impl Fixture {
     fn start() -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/hardening_fixture.py");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/hardening_fixture.py");
         let mut process = FixtureProcess(
             Command::new("python3")
                 .arg(script)
@@ -169,7 +170,10 @@ fn rejects_invalid_urls() {
     for url in invalid {
         let error = fetch_typed(url).expect_err(&format!("{url:?} must be refused"));
         assert_eq!(error.kind, ErrorKind::InvalidUrl, "{url:?}: {error}");
-        assert!(error.detail.contains("absolute HTTPS URL"), "{url:?}: {error}");
+        assert!(
+            error.detail.contains("absolute HTTPS URL"),
+            "{url:?}: {error}"
+        );
     }
 
     for url in [
@@ -197,7 +201,11 @@ fn fetches_verified_https_and_matches_curl() {
     assert_eq!(result.content_type, "application/octet-stream");
     assert_eq!(result.body, BODY);
     assert!(result.headers_elapsed.is_some());
-    assert!(result.protocol.starts_with("http/"), "{:?}", result.protocol);
+    assert!(
+        result.protocol.starts_with("http/"),
+        "{:?}",
+        result.protocol
+    );
     assert_eq!(result.cache, CacheState::Network);
 
     let curl = Command::new("/usr/bin/curl")
@@ -241,9 +249,21 @@ fn fetches_verified_https_and_matches_curl() {
         ErrorKind::Certificate,
         "certificate verification",
     );
-    expect_error(fixture.fetch("/loop"), ErrorKind::TooManyRedirects, "too many redirects");
-    expect_error(fixture.fetch("/outside"), ErrorKind::RedirectBlocked, "loopback host");
-    expect_error(fixture.fetch("/downgrade"), ErrorKind::RedirectBlocked, "redirect does not point");
+    expect_error(
+        fixture.fetch("/loop"),
+        ErrorKind::TooManyRedirects,
+        "too many redirects",
+    );
+    expect_error(
+        fixture.fetch("/outside"),
+        ErrorKind::RedirectBlocked,
+        "loopback host",
+    );
+    expect_error(
+        fixture.fetch("/downgrade"),
+        ErrorKind::RedirectBlocked,
+        "redirect does not point",
+    );
     expect_error(fixture.fetch("/oversized"), ErrorKind::TooLarge, "32 MiB");
     assert!(fixture.fetch("/truncated").is_err());
 }
@@ -265,10 +285,17 @@ fn rejects_wrong_name_expired_and_untrusted_certificates() {
             .err()
             .unwrap_or_else(|| panic!("{kind} certificate was accepted"));
         assert_eq!(error.kind, ErrorKind::Certificate, "{kind}: {error}");
-        assert!(error.detail.contains("certificate verification"), "{kind}: {error}");
+        assert!(
+            error.detail.contains("certificate verification"),
+            "{kind}: {error}"
+        );
 
         // With only the system trust store, none of them chain to a real root.
-        assert_eq!(error_kind(fetch_typed(&url)), ErrorKind::Certificate, "{kind}");
+        assert_eq!(
+            error_kind(fetch_typed(&url)),
+            ErrorKind::Certificate,
+            "{kind}"
+        );
     }
 }
 
@@ -282,7 +309,10 @@ fn reports_connection_and_name_failures_by_kind() {
     // The .invalid top-level domain never resolves.
     let kind = error_kind(fetch_typed("https://gust-test.invalid/"));
     assert!(
-        matches!(kind, ErrorKind::Dns | ErrorKind::Offline | ErrorKind::Timeout),
+        matches!(
+            kind,
+            ErrorKind::Dns | ErrorKind::Offline | ErrorKind::Timeout
+        ),
         "{kind:?}"
     );
 }
@@ -310,7 +340,10 @@ fn error_kinds_have_stable_text_for_the_interface() {
     for kind in kinds {
         assert!(names.insert(kind.as_str()), "duplicate name {kind:?}");
         assert!(!kind.title().is_empty() && !kind.help().is_empty());
-        assert!(kind.as_str().bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-'));
+        assert!(kind
+            .as_str()
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-'));
     }
     let error = NetError {
         kind: ErrorKind::Certificate,
@@ -326,11 +359,25 @@ fn error_kinds_have_stable_text_for_the_interface() {
 #[test]
 fn follows_at_most_ten_redirects_and_refuses_unsafe_targets() {
     let fixture = Fixture::start();
-    let last = fixture.fetch("/chain/10").expect("ten redirects are allowed");
+    let last = fixture
+        .fetch("/chain/10")
+        .expect("ten redirects are allowed");
     assert_eq!(last.url, fixture.url("/chain/0"));
-    expect_error(fixture.fetch("/chain/11"), ErrorKind::TooManyRedirects, "too many redirects");
-    expect_error(fixture.fetch("/userinfo-redirect"), ErrorKind::RedirectBlocked, "redirect does not point");
-    expect_error(fixture.fetch("/port0-redirect"), ErrorKind::RedirectBlocked, "redirect does not point");
+    expect_error(
+        fixture.fetch("/chain/11"),
+        ErrorKind::TooManyRedirects,
+        "too many redirects",
+    );
+    expect_error(
+        fixture.fetch("/userinfo-redirect"),
+        ErrorKind::RedirectBlocked,
+        "redirect does not point",
+    );
+    expect_error(
+        fixture.fetch("/port0-redirect"),
+        ErrorKind::RedirectBlocked,
+        "redirect does not point",
+    );
     for path in ["/scheme-redirect", "/file-redirect"] {
         let error = fixture.fetch(path).expect_err("unsafe redirect target");
         assert!(
@@ -346,11 +393,19 @@ fn follows_at_most_ten_redirects_and_refuses_unsafe_targets() {
 #[test]
 fn sends_no_cookies_credentials_or_referrer_and_ignores_set_cookie() {
     let fixture = Fixture::start();
-    let cookie = fixture.fetch("/set-cookie").expect("fetch Set-Cookie response");
+    let cookie = fixture
+        .fetch("/set-cookie")
+        .expect("fetch Set-Cookie response");
     assert_eq!(cookie.body, b"ok");
     let echo = fixture.fetch("/headers").expect("echo request headers");
     let headers = String::from_utf8(echo.body).unwrap();
-    for name in ["cookie", "referer", "authorization", "origin", "proxy-authorization"] {
+    for name in [
+        "cookie",
+        "referer",
+        "authorization",
+        "origin",
+        "proxy-authorization",
+    ] {
         assert!(
             !headers.contains(&format!("\"{name}\"")),
             "unexpected {name} header in {headers}"
@@ -366,7 +421,9 @@ fn declines_http_authentication_challenges() {
     let fixture = Fixture::start();
     for path in ["/auth-basic", "/auth-negotiate"] {
         let started = Instant::now();
-        let response = fixture.fetch(path).expect("challenge response is delivered");
+        let response = fixture
+            .fetch(path)
+            .expect("challenge response is delivered");
         assert_eq!(response.status, 401, "{path}");
         assert_eq!(response.body, b"denied");
         assert!(started.elapsed() < Duration::from_secs(2), "{path} hung");
@@ -377,7 +434,9 @@ fn declines_http_authentication_challenges() {
 fn decodes_gzip_deflate_and_brotli_and_bounds_decoded_size() {
     let fixture = Fixture::start();
     for path in ["/gzip", "/deflate", "/br"] {
-        let response = fixture.fetch(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let response = fixture
+            .fetch(path)
+            .unwrap_or_else(|error| panic!("{path}: {error}"));
         assert_eq!(response.body, BODY, "{path}");
     }
     assert!(fixture.fetch("/bad-gzip").is_err());
@@ -389,17 +448,19 @@ fn decodes_gzip_deflate_and_brotli_and_bounds_decoded_size() {
 fn stalled_and_trickling_servers_time_out() {
     let fixture = Fixture::start();
     let started = Instant::now();
-    expect_error(
-        fixture.fetch("/stall"),
-        ErrorKind::Timeout,
-        "timed out",
+    expect_error(fixture.fetch("/stall"), ErrorKind::Timeout, "timed out");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "idle timeout ignored"
     );
-    assert!(started.elapsed() < Duration::from_secs(8), "idle timeout ignored");
 
     // One byte every half second never goes idle, so the resource timeout ends it.
     let started = Instant::now();
     assert_eq!(error_kind(fixture.fetch("/trickle")), ErrorKind::Timeout);
-    assert!(started.elapsed() < Duration::from_secs(12), "resource timeout ignored");
+    assert!(
+        started.elapsed() < Duration::from_secs(12),
+        "resource timeout ignored"
+    );
 }
 
 #[test]
@@ -424,7 +485,9 @@ fn scripts_require_valid_same_origin_https_before_connecting() {
         "data:text/javascript,print(0)",
         "file:///etc/passwd",
     ] {
-        let error = fetch_script(document, src).expect_err("off-origin or invalid script URL").to_string();
+        let error = fetch_script(document, src)
+            .expect_err("off-origin or invalid script URL")
+            .to_string();
         assert!(error.contains("script URL must share"), "{src}: {error}");
     }
 
@@ -435,7 +498,9 @@ fn scripts_require_valid_same_origin_https_before_connecting() {
         "https://localhost:99999/",
         "https://%6cocalhost/",
     ] {
-        let error = fetch_script(document, "/script.js").expect_err("invalid document URL").to_string();
+        let error = fetch_script(document, "/script.js")
+            .expect_err("invalid document URL")
+            .to_string();
         assert!(error.contains("HTTPS document URL"), "{document}: {error}");
     }
 }
@@ -461,13 +526,29 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
     assert_eq!(script("max-compressed.js").unwrap().len(), 256 * 1024);
 
     for (src, kind, detail) in [
-        ("/script-other-port", ErrorKind::Blocked, "script redirect must stay"),
+        (
+            "/script-other-port",
+            ErrorKind::Blocked,
+            "script redirect must stay",
+        ),
         ("/outside", ErrorKind::Blocked, "script redirect must stay"),
-        ("/downgrade", ErrorKind::RedirectBlocked, "redirect does not point"),
-        ("missing.js", ErrorKind::BadResponse, "script returned HTTP 404"),
+        (
+            "/downgrade",
+            ErrorKind::RedirectBlocked,
+            "redirect does not point",
+        ),
+        (
+            "missing.js",
+            ErrorKind::BadResponse,
+            "script returned HTTP 404",
+        ),
         ("plain.js", ErrorKind::Blocked, "JavaScript Content-Type"),
         ("no-mime.js", ErrorKind::Blocked, "JavaScript Content-Type"),
-        ("combined-mime.js", ErrorKind::Blocked, "JavaScript Content-Type"),
+        (
+            "combined-mime.js",
+            ErrorKind::Blocked,
+            "JavaScript Content-Type",
+        ),
         ("bad-utf8.js", ErrorKind::BadResponse, "valid UTF-8"),
         ("oversized.js", ErrorKind::TooLarge, "256 KiB"),
         ("large-compressed.js", ErrorKind::TooLarge, "256 KiB"),
@@ -523,7 +604,10 @@ fn revalidates_with_etag_and_last_modified() {
     for (name, body) in [("etag", "etag-body"), ("last-modified", "lm-body")] {
         let url = fixture.cache_url(name);
         let first = fixture.fetch_url(&url).unwrap();
-        assert_eq!((first.cache, body_text(&first).as_str()), (CacheState::Network, body));
+        assert_eq!(
+            (first.cache, body_text(&first).as_str()),
+            (CacheState::Network, body)
+        );
         // no-cache and max-age=0 are stored but must be confirmed every time.
         for _ in 0..2 {
             let again = fixture.fetch_url(&url).unwrap();
@@ -541,9 +625,15 @@ fn replaces_an_entry_when_the_validator_no_longer_matches() {
     let url = fixture.cache_url("changes");
     assert_eq!(body_text(&fixture.fetch_url(&url).unwrap()), "A");
     let second = fixture.fetch_url(&url).unwrap();
-    assert_eq!((second.cache, body_text(&second).as_str()), (CacheState::Network, "B"));
+    assert_eq!(
+        (second.cache, body_text(&second).as_str()),
+        (CacheState::Network, "B")
+    );
     let third = fixture.fetch_url(&url).unwrap();
-    assert_eq!((third.cache, body_text(&third).as_str()), (CacheState::Revalidated, "B"));
+    assert_eq!(
+        (third.cache, body_text(&third).as_str()),
+        (CacheState::Revalidated, "B")
+    );
     assert_eq!(fixture.stats("/cache/changes"), (3, 2));
 }
 
@@ -580,7 +670,10 @@ fn cached_pages_keep_their_security_headers_and_scripts_are_checked_again() {
 
     // A cacheable script is downloaded once.
     for _ in 0..3 {
-        assert_eq!(fixture.script("cached.js").unwrap(), "print('Crossing 港');\n");
+        assert_eq!(
+            fixture.script("cached.js").unwrap(),
+            "print('Crossing 港');\n"
+        );
     }
     assert_eq!(fixture.stats("/assets/cached.js"), (1, 0));
 
@@ -629,16 +722,25 @@ fn renderer_entitlements_stay_minimal() {
 
     // Only the renderer gets entitlements, and the signing flags keep the hardened runtime.
     let script = std::fs::read_to_string(root.join("scripts/package.sh")).unwrap();
-    let signs: Vec<&str> = script.lines().filter(|line| line.contains("codesign --force")).collect();
+    let signs: Vec<&str> = script
+        .lines()
+        .filter(|line| line.contains("codesign --force"))
+        .collect();
     assert_eq!(signs.len(), 2, "{signs:?}");
     assert!(signs.iter().all(|line| line.contains("--options runtime")));
     assert_eq!(
-        signs.iter().filter(|line| line.contains("--entitlements")).count(),
+        signs
+            .iter()
+            .filter(|line| line.contains("--entitlements"))
+            .count(),
         1
     );
     assert!(signs[0].contains("renderer.entitlements") && signs[0].contains("$helper"));
     let renderer_info = std::fs::read_to_string(root.join("native/Renderer-Info.plist")).unwrap();
     assert!(!renderer_info.contains("NSAppTransportSecurity"));
     let app_info = std::fs::read_to_string(root.join("native/Info.plist")).unwrap();
-    assert!(!app_info.contains("NSAppTransportSecurity"), "ATS must not be relaxed");
+    assert!(
+        !app_info.contains("NSAppTransportSecurity"),
+        "ATS must not be relaxed"
+    );
 }

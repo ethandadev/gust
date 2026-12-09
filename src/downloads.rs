@@ -76,8 +76,11 @@ unsafe extern "C" {
     ) -> c_int;
     fn gust_downloads_list_json(manager: *mut c_void) -> *mut c_char;
     fn gust_downloads_free_string(text: *mut c_char);
-    fn gust_download_sanitize_filename(name: *const c_char, out: *mut c_char, capacity: usize)
-        -> usize;
+    fn gust_download_sanitize_filename(
+        name: *const c_char,
+        out: *mut c_char,
+        capacity: usize,
+    ) -> usize;
     fn gust_download_parse_content_disposition(
         header: *const c_char,
         out: *mut c_char,
@@ -208,7 +211,10 @@ pub struct ConnectionStats {
 }
 
 fn text(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
@@ -234,12 +240,17 @@ impl Manager {
         let manager = unsafe {
             gust_downloads_create(
                 directory.as_ptr(),
-                state.as_ref().map_or(std::ptr::null(), |state| state.as_ptr()),
+                state
+                    .as_ref()
+                    .map_or(std::ptr::null(), |state| state.as_ptr()),
                 max_concurrent,
                 max_file_bytes,
             )
         };
-        assert!(!manager.is_null(), "the native downloads manager did not start");
+        assert!(
+            !manager.is_null(),
+            "the native downloads manager did not start"
+        );
         Self(manager)
     }
 
@@ -292,7 +303,11 @@ impl Manager {
                 protocol.len(),
             )
         };
-        ConnectionStats { requests, reused, protocol: text(&protocol) }
+        ConnectionStats {
+            requests,
+            reused,
+            protocol: text(&protocol),
+        }
     }
 
     /// # Safety
@@ -431,8 +446,11 @@ impl Manager {
         content_type: &str,
         content_disposition: &str,
     ) -> bool {
-        let (url, content_type, content_disposition) =
-            (c_string(url), c_string(content_type), c_string(content_disposition));
+        let (url, content_type, content_disposition) = (
+            c_string(url),
+            c_string(content_type),
+            c_string(content_disposition),
+        );
         // SAFETY: all arguments are valid NUL terminated strings for the call.
         unsafe {
             gust_downloads_claim_response(

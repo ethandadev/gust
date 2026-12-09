@@ -172,7 +172,6 @@ impl From<NetError> for String {
     }
 }
 
-
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NativeBytes {

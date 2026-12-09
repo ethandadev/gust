@@ -9,18 +9,27 @@ impl Evaluator<'_> {
     pub(super) fn proxy_ref(&self, id: ObjectId) -> Result<Option<(ObjectId, ObjectId)>, Error> {
         let index = self.realm.check_object(id)?;
         match &self.realm.objects[index].kind {
-            ObjectKind::Proxy { target, handler, .. } => match (target, handler) {
+            ObjectKind::Proxy {
+                target, handler, ..
+            } => match (target, handler) {
                 (Some(target), Some(handler)) => Ok(Some((*target, *handler))),
-                _ => Err(Error::type_error("cannot perform an operation on a revoked proxy")),
+                _ => Err(Error::type_error(
+                    "cannot perform an operation on a revoked proxy",
+                )),
             },
             _ => Ok(None),
         }
     }
 
     /// The proxy parts of `value` when it is a live proxy object.
-    pub(super) fn proxy_of(&self, value: &Value) -> Result<Option<(ObjectId, ObjectId, ObjectId)>, Error> {
+    pub(super) fn proxy_of(
+        &self,
+        value: &Value,
+    ) -> Result<Option<(ObjectId, ObjectId, ObjectId)>, Error> {
         match value {
-            Value::Object(id) => Ok(self.proxy_ref(*id)?.map(|(target, handler)| (*id, target, handler))),
+            Value::Object(id) => Ok(self
+                .proxy_ref(*id)?
+                .map(|(target, handler)| (*id, target, handler))),
             _ => Ok(None),
         }
     }
@@ -37,14 +46,19 @@ impl Evaluator<'_> {
         match trap {
             Value::Undefined | Value::Null => Ok(None),
             trap if self.is_callable(&trap) => Ok(Some(trap)),
-            _ => Err(Error::type_error(format_args!("proxy trap {name} is not a function"))),
+            _ => Err(Error::type_error(format_args!(
+                "proxy trap {name} is not a function"
+            ))),
         }
     }
 
     pub(super) fn proxy_create(&mut self, args: &[Value]) -> Result<Value, Error> {
-        let (Some(Value::Object(target)), Some(Value::Object(handler))) = (args.first(), args.get(1))
+        let (Some(Value::Object(target)), Some(Value::Object(handler))) =
+            (args.first(), args.get(1))
         else {
-            return Err(Error::type_error("Proxy target and handler must be objects"));
+            return Err(Error::type_error(
+                "Proxy target and handler must be objects",
+            ));
         };
         let (target, handler) = (*target, *handler);
         let callable = self.is_callable(&Value::Object(target));
@@ -77,7 +91,10 @@ impl Evaluator<'_> {
         };
         if let Some(proxy) = proxy {
             let index = self.realm.check_object(proxy)?;
-            if let ObjectKind::Proxy { target, handler, .. } = &mut self.realm.objects[index].kind {
+            if let ObjectKind::Proxy {
+                target, handler, ..
+            } = &mut self.realm.objects[index].kind
+            {
                 *target = None;
                 *handler = None;
             }
@@ -119,7 +136,12 @@ impl Evaluator<'_> {
                 let accepted = self.invoke(
                     trap,
                     Value::Object(handler),
-                    &[Value::Object(target), key_value, value, Value::Object(proxy)],
+                    &[
+                        Value::Object(target),
+                        key_value,
+                        value,
+                        Value::Object(proxy),
+                    ],
                 )?;
                 if !accepted.is_truthy() {
                     return Err(Error::readonly(format_args!(
@@ -177,10 +199,16 @@ impl Evaluator<'_> {
                 if matches!(result, Value::Object(_) | Value::Null) {
                     Ok(result)
                 } else {
-                    Err(Error::type_error("getPrototypeOf trap must return an object or null"))
+                    Err(Error::type_error(
+                        "getPrototypeOf trap must return an object or null",
+                    ))
                 }
             }
-            None => self.call_builtin(Builtin::ObjectGetPrototypeOf, Value::Undefined, &[Value::Object(target)]),
+            None => self.call_builtin(
+                Builtin::ObjectGetPrototypeOf,
+                Value::Undefined,
+                &[Value::Object(target)],
+            ),
         }
     }
 
@@ -270,11 +298,14 @@ impl Evaluator<'_> {
         if let Some((_, target, handler)) = self.proxy_of(value)? {
             return match self.trap(handler, "ownKeys")? {
                 Some(trap) => {
-                    let result = self.invoke(trap, Value::Object(handler), &[Value::Object(target)])?;
+                    let result =
+                        self.invoke(trap, Value::Object(handler), &[Value::Object(target)])?;
                     let list = self.list_from_array_like(&result)?;
                     for key in &list {
                         if !matches!(key, Value::String(_) | Value::Symbol(..)) {
-                            return Err(Error::type_error("ownKeys trap result must contain only strings and symbols"));
+                            return Err(Error::type_error(
+                                "ownKeys trap result must contain only strings and symbols",
+                            ));
                         }
                     }
                     Ok(list)
@@ -301,7 +332,9 @@ impl Evaluator<'_> {
         for key in self.own_keys_of(value)? {
             let Value::String(name) = &key else { continue };
             let descriptor = self.proxy_get_own_property_descriptor(target, handler, &key)?;
-            if descriptor != Value::Undefined && self.get_property(&descriptor, "enumerable")?.is_truthy() {
+            if descriptor != Value::Undefined
+                && self.get_property(&descriptor, "enumerable")?.is_truthy()
+            {
                 result.push(name.clone());
             }
         }
@@ -320,7 +353,11 @@ impl Evaluator<'_> {
         match self.trap(handler, "apply")? {
             Some(trap) => {
                 let list = self.new_array(args.to_vec())?;
-                self.invoke(trap, Value::Object(handler), &[Value::Object(target), receiver, list])
+                self.invoke(
+                    trap,
+                    Value::Object(handler),
+                    &[Value::Object(target), receiver, list],
+                )
             }
             None => self.invoke(Value::Object(target), receiver, args),
         }

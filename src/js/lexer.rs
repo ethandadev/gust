@@ -503,7 +503,10 @@ impl Lexer<'_> {
                 // Legacy octal (`017`) and non-octal decimal (`089`) literals: no separators.
                 self.consume_while(|ch| ch.is_ascii_digit());
                 if self.peek() == Some('_') {
-                    return Err(Error::syntax(start, "numeric separator in a legacy literal"));
+                    return Err(Error::syntax(
+                        start,
+                        "numeric separator in a legacy literal",
+                    ));
                 }
                 if self.source[start..self.cursor].bytes().all(|b| b < b'8') {
                     if matches!(self.peek(), Some('.' | 'e' | 'E')) {
@@ -662,7 +665,9 @@ impl Lexer<'_> {
                 }
                 name.push(decoded);
                 escaped = true;
-            } else if (name.is_empty() && identifier_start(ch)) || (!name.is_empty() && identifier_part(ch)) {
+            } else if (name.is_empty() && identifier_start(ch))
+                || (!name.is_empty() && identifier_part(ch))
+            {
                 self.advance();
                 name.push(ch);
             } else {
@@ -737,11 +742,42 @@ fn line_break(ch: char) -> bool {
 pub(super) fn is_reserved_word(word: &str) -> bool {
     matches!(
         word,
-        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
-            | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
-            | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null"
-            | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
-            | "var" | "void" | "while" | "with"
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
     )
 }
 

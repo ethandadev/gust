@@ -15,7 +15,9 @@ impl Evaluator<'_> {
             Native::ObjectValues | Native::ObjectEntries => {
                 let target = arg(0);
                 if matches!(target, Value::Null | Value::Undefined) {
-                    return Err(Error::type_error("cannot convert undefined or null to object"));
+                    return Err(Error::type_error(
+                        "cannot convert undefined or null to object",
+                    ));
                 }
                 let mut items = Vec::new();
                 for key in self.own_keys(&target)? {
@@ -47,7 +49,8 @@ impl Evaluator<'_> {
                     if native != Native::ObjectPreventExtensions {
                         for key in object.property_order.clone() {
                             object.non_configurable.insert(key.clone());
-                            if native == Native::ObjectFreeze && !object.accessors.contains_key(&key)
+                            if native == Native::ObjectFreeze
+                                && !object.accessors.contains_key(&key)
                             {
                                 object.non_writable.insert(key);
                             }
@@ -84,14 +87,21 @@ impl Evaluator<'_> {
             Native::ObjectDefineProperties => {
                 let target = arg(0);
                 if !matches!(target, Value::Object(_) | Value::HostObject(_)) {
-                    return Err(Error::type_error("Object.defineProperties called on non-object"));
+                    return Err(Error::type_error(
+                        "Object.defineProperties called on non-object",
+                    ));
                 }
                 let props = arg(1);
                 if matches!(props, Value::Null | Value::Undefined) {
-                    return Err(Error::type_error("cannot convert undefined or null to object"));
+                    return Err(Error::type_error(
+                        "cannot convert undefined or null to object",
+                    ));
                 }
-                let mut keys: Vec<Value> =
-                    self.own_keys(&props)?.into_iter().map(Value::String).collect();
+                let mut keys: Vec<Value> = self
+                    .own_keys(&props)?
+                    .into_iter()
+                    .map(Value::String)
+                    .collect();
                 keys.extend(self.own_symbol_keys(&props, true)?);
                 let mut descriptors = Vec::new();
                 for key in keys {
@@ -155,26 +165,34 @@ impl Evaluator<'_> {
             }
             Native::ObjectProtoValueOf => {
                 if matches!(this, Value::Null | Value::Undefined) {
-                    return Err(Error::type_error("cannot convert undefined or null to object"));
+                    return Err(Error::type_error(
+                        "cannot convert undefined or null to object",
+                    ));
                 }
                 Ok(this)
             }
             Native::FunctionApply => {
                 if !self.is_callable(&this) {
-                    return Err(Error::type_error("Function.prototype.apply needs a function"));
+                    return Err(Error::type_error(
+                        "Function.prototype.apply needs a function",
+                    ));
                 }
                 let list = self.list_from_array_like(&arg(1))?;
                 self.invoke(this, arg(0), &list)
             }
             Native::FunctionToString => {
                 if !self.is_callable(&this) {
-                    return Err(Error::type_error("Function.prototype.toString needs a function"));
+                    return Err(Error::type_error(
+                        "Function.prototype.toString needs a function",
+                    ));
                 }
                 let name = match self.get_property(&this, "name")? {
                     Value::String(name) => name,
                     _ => String::new(),
                 };
-                Ok(Value::String(format!("function {name}() {{ [native code] }}")))
+                Ok(Value::String(format!(
+                    "function {name}() {{ [native code] }}"
+                )))
             }
             Native::ProxyRevocable => self.proxy_revocable(args),
             Native::InternalDefineGlobal => {
@@ -193,11 +211,19 @@ impl Evaluator<'_> {
                 let list = self.list_from_array_like(&arg(1))?;
                 let target = arg(0);
                 if !self.is_constructor(&target) {
-                    return Err(Error::type_error("Reflect.construct target is not a constructor"));
+                    return Err(Error::type_error(
+                        "Reflect.construct target is not a constructor",
+                    ));
                 }
-                let new_target = if args.len() > 2 { arg(2) } else { target.clone() };
+                let new_target = if args.len() > 2 {
+                    arg(2)
+                } else {
+                    target.clone()
+                };
                 if !self.is_constructor(&new_target) {
-                    return Err(Error::type_error("Reflect.construct newTarget is not a constructor"));
+                    return Err(Error::type_error(
+                        "Reflect.construct newTarget is not a constructor",
+                    ));
                 }
                 self.construct_with(target, &list, new_target)
             }
@@ -281,7 +307,9 @@ impl Evaluator<'_> {
         if matches!(value, Value::Object(_) | Value::HostObject(_)) {
             Ok(())
         } else {
-            Err(Error::type_error(format_args!("{name} target must be an object")))
+            Err(Error::type_error(format_args!(
+                "{name} target must be an object"
+            )))
         }
     }
 
@@ -326,7 +354,10 @@ impl Evaluator<'_> {
     }
 
     fn is_error_object(&self, id: ObjectId) -> Result<bool, Error> {
-        let error_prototype = match self.realm.objects[Builtin::Error as usize].properties.get("prototype") {
+        let error_prototype = match self.realm.objects[Builtin::Error as usize]
+            .properties
+            .get("prototype")
+        {
             Some(Value::Object(prototype)) => *prototype,
             _ => return Ok(false),
         };
@@ -435,7 +466,9 @@ impl Evaluator<'_> {
             )?;
         }
         if let Value::Object(id) = &value {
-            if let ObjectKind::Primitive(inner) = &self.realm.objects[self.realm.check_object(*id)?].kind {
+            if let ObjectKind::Primitive(inner) =
+                &self.realm.objects[self.realm.check_object(*id)?].kind
+            {
                 value = inner.clone();
             }
         }

@@ -34,8 +34,18 @@ pub struct PermissionInfo {
     pub engine: Engine,
 }
 
-const fn p(name: &'static str, warning: Option<&'static str>, optional_ok: bool, engine: Engine) -> PermissionInfo {
-    PermissionInfo { name, warning, optional_ok, engine }
+const fn p(
+    name: &'static str,
+    warning: Option<&'static str>,
+    optional_ok: bool,
+    engine: Engine,
+) -> PermissionInfo {
+    PermissionInfo {
+        name,
+        warning,
+        optional_ok,
+        engine,
+    }
 }
 
 const HISTORY_READ: &str = "Read your browsing history";
@@ -132,9 +142,13 @@ pub fn audit_manifest(manifest: &Manifest) -> Vec<String> {
     }
     for name in &manifest.optional_permissions {
         match lookup(name) {
-            None => out.push(format!("optional permission \"{name}\" is unknown and is ignored")),
+            None => out.push(format!(
+                "optional permission \"{name}\" is unknown and is ignored"
+            )),
             Some(info) if !info.optional_ok => {
-                out.push(format!("permission \"{name}\" cannot be listed in optional_permissions"));
+                out.push(format!(
+                    "permission \"{name}\" cannot be listed in optional_permissions"
+                ));
             }
             Some(_) => {}
         }
@@ -159,7 +173,9 @@ impl PermissionSet {
 
     /// Parse the `{permissions: [...], origins: [...]}` argument of `permissions.*`.
     pub fn from_json(value: &Json) -> Result<PermissionSet, String> {
-        let obj = value.as_object().ok_or("expected an object with \"permissions\" and/or \"origins\"")?;
+        let obj = value
+            .as_object()
+            .ok_or("expected an object with \"permissions\" and/or \"origins\"")?;
         for key in obj.keys() {
             if key != "permissions" && key != "origins" {
                 return Err(format!("unexpected property \"{key}\""));
@@ -181,12 +197,15 @@ impl PermissionSet {
         let mut set = PermissionSet::default();
         for name in list("permissions")? {
             if name.contains("://") || name == "<all_urls>" {
-                return Err(format!("\"{name}\" is a host pattern; put it in \"origins\""));
+                return Err(format!(
+                    "\"{name}\" is a host pattern; put it in \"origins\""
+                ));
             }
             set.api.insert(name);
         }
         for origin in list("origins")? {
-            let pattern = MatchPattern::parse(&origin).map_err(|e| format!("invalid origin \"{origin}\": {e}"))?;
+            let pattern = MatchPattern::parse(&origin)
+                .map_err(|e| format!("invalid origin \"{origin}\": {e}"))?;
             set.hosts.push(pattern);
         }
         Ok(set)
@@ -194,13 +213,22 @@ impl PermissionSet {
 
     pub fn to_json(&self) -> Json {
         Json::obj([
-            ("permissions", Json::Arr(self.api.iter().map(|s| Json::str(s)).collect())),
-            ("origins", Json::Arr(self.hosts.sources().iter().map(|s| Json::str(s)).collect())),
+            (
+                "permissions",
+                Json::Arr(self.api.iter().map(|s| Json::str(s)).collect()),
+            ),
+            (
+                "origins",
+                Json::Arr(self.hosts.sources().iter().map(|s| Json::str(s)).collect()),
+            ),
         ])
     }
 
     pub fn union(&self, other: &PermissionSet) -> PermissionSet {
-        PermissionSet { api: self.api.union(&other.api).cloned().collect(), hosts: self.hosts.union(&other.hosts) }
+        PermissionSet {
+            api: self.api.union(&other.api).cloned().collect(),
+            hosts: self.hosts.union(&other.hosts),
+        }
     }
 
     /// Remove `other`'s API names and exactly-equal host patterns.
@@ -209,7 +237,12 @@ impl PermissionSet {
         PermissionSet {
             api: self.api.difference(&other.api).cloned().collect(),
             hosts: MatchPatternSet::new(
-                self.hosts.patterns().iter().filter(|p| !drop.contains(p.as_str())).cloned().collect(),
+                self.hosts
+                    .patterns()
+                    .iter()
+                    .filter(|p| !drop.contains(p.as_str()))
+                    .cloned()
+                    .collect(),
             ),
         }
     }
@@ -263,9 +296,21 @@ pub fn host_warnings(hosts: &MatchPatternSet) -> Vec<PromptWarning> {
     if hosts.is_empty() {
         return vec![];
     }
-    let warn = |text: String, details: Vec<String>| PromptWarning { kind: WarningKind::Host, text, details };
-    if hosts.has_all_hosts() || hosts.patterns().iter().any(|p| p.host == HostSpec::Any && !p.as_str().starts_with("file:")) {
-        return vec![warn("Read and change all your data on all websites".into(), vec![])];
+    let warn = |text: String, details: Vec<String>| PromptWarning {
+        kind: WarningKind::Host,
+        text,
+        details,
+    };
+    if hosts.has_all_hosts()
+        || hosts
+            .patterns()
+            .iter()
+            .any(|p| p.host == HostSpec::Any && !p.as_str().starts_with("file:"))
+    {
+        return vec![warn(
+            "Read and change all your data on all websites".into(),
+            vec![],
+        )];
     }
     let mut sites: Vec<String> = Vec::new();
     let mut files = false;
@@ -282,12 +327,24 @@ pub fn host_warnings(hosts: &MatchPatternSet) -> Vec<PromptWarning> {
     let mut out = Vec::new();
     match sites.len() {
         0 => {}
-        1 => out.push(warn(format!("Read and change your data on {}", sites[0]), vec![])),
-        2 => out.push(warn(format!("Read and change your data on {} and {}", sites[0], sites[1]), vec![])),
-        n => out.push(warn(format!("Read and change your data on {n} websites"), sites)),
+        1 => out.push(warn(
+            format!("Read and change your data on {}", sites[0]),
+            vec![],
+        )),
+        2 => out.push(warn(
+            format!("Read and change your data on {} and {}", sites[0], sites[1]),
+            vec![],
+        )),
+        n => out.push(warn(
+            format!("Read and change your data on {n} websites"),
+            sites,
+        )),
     }
     if files {
-        out.push(warn("Read and change your data on local files".into(), vec![]));
+        out.push(warn(
+            "Read and change your data on local files".into(),
+            vec![],
+        ));
     }
     out
 }
@@ -307,7 +364,11 @@ pub fn api_warnings<'a, I: IntoIterator<Item = &'a String>>(names: I) -> Vec<Pro
     }
     texts
         .into_iter()
-        .map(|t| PromptWarning { kind: WarningKind::Api, text: t.to_string(), details: vec![] })
+        .map(|t| PromptWarning {
+            kind: WarningKind::Api,
+            text: t.to_string(),
+            details: vec![],
+        })
         .collect()
 }
 
@@ -320,7 +381,10 @@ pub fn required_permissions(manifest: &Manifest) -> PermissionSet {
             hosts.push(pattern.clone());
         }
     }
-    PermissionSet { api: manifest.permissions.iter().cloned().collect(), hosts }
+    PermissionSet {
+        api: manifest.permissions.iter().cloned().collect(),
+        hosts,
+    }
 }
 
 pub fn optional_permissions(manifest: &Manifest) -> PermissionSet {
@@ -373,10 +437,18 @@ impl fmt::Display for PermissionError {
             PermissionError::NotDeclared(p) => {
                 write!(f, "Only permissions or origins listed in the manifest's optional or required permissions may be requested (\"{p}\").")
             }
-            PermissionError::CannotBeOptional(p) => write!(f, "The permission \"{p}\" cannot be requested at runtime."),
-            PermissionError::NeedsUserGesture => f.write_str("This function must be called during a user gesture"),
-            PermissionError::RemoveRequired(p) => write!(f, "You cannot remove required permissions (\"{p}\")."),
-            PermissionError::NoActiveTab => f.write_str("The extension has not been granted the \"activeTab\" permission."),
+            PermissionError::CannotBeOptional(p) => {
+                write!(f, "The permission \"{p}\" cannot be requested at runtime.")
+            }
+            PermissionError::NeedsUserGesture => {
+                f.write_str("This function must be called during a user gesture")
+            }
+            PermissionError::RemoveRequired(p) => {
+                write!(f, "You cannot remove required permissions (\"{p}\").")
+            }
+            PermissionError::NoActiveTab => {
+                f.write_str("The extension has not been granted the \"activeTab\" permission.")
+            }
             PermissionError::InvalidState(m) => f.write_str(m),
         }
     }
@@ -412,13 +484,21 @@ pub struct PermissionState {
 impl PermissionState {
     /// `hosts_granted_on_install`: Chrome grants declared hosts at install (the user may withhold
     /// them later); pass `false` to model hosts as ungranted until the user allows them.
-    pub fn new(ext_id: &str, manifest: &Manifest, hosts_granted_on_install: bool) -> PermissionState {
+    pub fn new(
+        ext_id: &str,
+        manifest: &Manifest,
+        hosts_granted_on_install: bool,
+    ) -> PermissionState {
         PermissionState {
             ext_id: ext_id.to_string(),
             required: required_permissions(manifest),
             optional: optional_permissions(manifest),
             granted: PermissionSet::default(),
-            site_access: if hosts_granted_on_install { SiteAccess::OnAllSites } else { SiteAccess::OnClick },
+            site_access: if hosts_granted_on_install {
+                SiteAccess::OnAllSites
+            } else {
+                SiteAccess::OnClick
+            },
             active_tab: BTreeMap::new(),
             file_access: false,
             allowed_in_private: false,
@@ -450,7 +530,11 @@ impl PermissionState {
     /// Change the site-access mode. Specific sites must lie within the declared required hosts.
     pub fn set_site_access(&mut self, mode: SiteAccess) -> Result<(), PermissionError> {
         if let SiteAccess::OnSpecificSites(sites) = &mode {
-            if let Some(bad) = sites.patterns().iter().find(|s| !self.required.hosts.patterns().iter().any(|r| r.subsumes(s))) {
+            if let Some(bad) = sites
+                .patterns()
+                .iter()
+                .find(|s| !self.required.hosts.patterns().iter().any(|r| r.subsumes(s)))
+            {
                 return Err(PermissionError::NotDeclared(bad.as_str().to_string()));
             }
         }
@@ -480,7 +564,8 @@ impl PermissionState {
         if self.effective_hosts().matches(url) {
             return true;
         }
-        tab.and_then(|t| self.active_tab.get(&t)).is_some_and(|g| g.origin == url.origin())
+        tab.and_then(|t| self.active_tab.get(&t))
+            .is_some_and(|g| g.origin == url.origin())
     }
 
     pub fn can_access_str(&self, url: &str, tab: Option<u32>) -> bool {
@@ -490,7 +575,12 @@ impl PermissionState {
     /// `permissions.getAll()`.
     pub fn get_all(&self) -> PermissionSet {
         PermissionSet {
-            api: self.required.api.union(&self.granted.api).cloned().collect(),
+            api: self
+                .required
+                .api
+                .union(&self.granted.api)
+                .cloned()
+                .collect(),
             hosts: self.effective_hosts(),
         }
     }
@@ -528,7 +618,13 @@ impl PermissionState {
             if effective.patterns().iter().any(|e| e.subsumes(pattern)) {
                 continue;
             }
-            let declared = self.optional.hosts.patterns().iter().chain(self.required.hosts.patterns()).any(|d| d.subsumes(pattern));
+            let declared = self
+                .optional
+                .hosts
+                .patterns()
+                .iter()
+                .chain(self.required.hosts.patterns())
+                .any(|d| d.subsumes(pattern));
             if !declared {
                 return Err(PermissionError::NotDeclared(pattern.as_str().to_string()));
             }
@@ -551,7 +647,11 @@ impl PermissionState {
     }
 
     /// Second half: apply the user's answer. Returns what was newly granted (for `onAdded`).
-    pub fn complete_request(&mut self, prompt: &PermissionPrompt, accepted: bool) -> Option<PermissionSet> {
+    pub fn complete_request(
+        &mut self,
+        prompt: &PermissionPrompt,
+        accepted: bool,
+    ) -> Option<PermissionSet> {
         if !accepted || prompt.ext_id != self.ext_id {
             return None;
         }
@@ -565,7 +665,12 @@ impl PermissionState {
             return Err(PermissionError::RemoveRequired(name.clone()));
         }
         let required_hosts: BTreeSet<String> = self.required.hosts.sources().into_iter().collect();
-        if let Some(h) = set.hosts.patterns().iter().find(|h| required_hosts.contains(h.as_str())) {
+        if let Some(h) = set
+            .hosts
+            .patterns()
+            .iter()
+            .find(|h| required_hosts.contains(h.as_str()))
+        {
             return Err(PermissionError::RemoveRequired(h.as_str().to_string()));
         }
         let before = self.granted.clone();
@@ -580,14 +685,25 @@ impl PermissionState {
         if !self.required.api.contains("activeTab") {
             return Err(PermissionError::NoActiveTab);
         }
-        let parts = parse_url(url).filter(|u| u.is_hierarchical()).ok_or(PermissionError::NoActiveTab)?;
-        self.active_tab.insert(tab, ActiveTabGrant { origin: parts.origin() });
+        let parts = parse_url(url)
+            .filter(|u| u.is_hierarchical())
+            .ok_or(PermissionError::NoActiveTab)?;
+        self.active_tab.insert(
+            tab,
+            ActiveTabGrant {
+                origin: parts.origin(),
+            },
+        );
         Ok(())
     }
 
     /// Navigation committed in `tab`: the grant survives only same-origin navigations.
     pub fn on_navigation(&mut self, tab: u32, new_url: &str) {
-        let same = parse_url(new_url).is_some_and(|u| self.active_tab.get(&tab).is_some_and(|g| g.origin == u.origin()));
+        let same = parse_url(new_url).is_some_and(|u| {
+            self.active_tab
+                .get(&tab)
+                .is_some_and(|g| g.origin == u.origin())
+        });
         if !same {
             self.active_tab.remove(&tab);
         }
@@ -613,7 +729,10 @@ impl PermissionState {
         Json::obj([
             ("granted", self.granted.to_json()),
             ("site_access", Json::str(mode)),
-            ("sites", Json::Arr(sites.sources().iter().map(|s| Json::str(s)).collect())),
+            (
+                "sites",
+                Json::Arr(sites.sources().iter().map(|s| Json::str(s)).collect()),
+            ),
             ("file_access", Json::Bool(self.file_access)),
             ("allowed_in_private", Json::Bool(self.allowed_in_private)),
         ])
@@ -624,36 +743,62 @@ impl PermissionState {
     pub fn restore(&mut self, saved: &str) -> Result<(), PermissionError> {
         let bad = |m: &str| PermissionError::InvalidState(m.to_string());
         let root = super::json::parse(saved, Limits::DEFAULT).map_err(|e| bad(&e.to_string()))?;
-        let granted = PermissionSet::from_json(root.get("granted").ok_or_else(|| bad("missing \"granted\""))?)
-            .map_err(|e| PermissionError::InvalidState(e))?;
+        let granted = PermissionSet::from_json(
+            root.get("granted")
+                .ok_or_else(|| bad("missing \"granted\""))?,
+        )
+        .map_err(|e| PermissionError::InvalidState(e))?;
         for name in &granted.api {
             if !self.optional.api.contains(name) || lookup(name).is_none_or(|i| !i.optional_ok) {
                 return Err(PermissionError::NotDeclared(name.clone()));
             }
         }
         for pattern in granted.hosts.patterns() {
-            let declared = self.optional.hosts.patterns().iter().chain(self.required.hosts.patterns()).any(|d| d.subsumes(pattern));
+            let declared = self
+                .optional
+                .hosts
+                .patterns()
+                .iter()
+                .chain(self.required.hosts.patterns())
+                .any(|d| d.subsumes(pattern));
             if !declared {
                 return Err(PermissionError::NotDeclared(pattern.as_str().to_string()));
             }
         }
-        let mode = root.get("site_access").and_then(Json::as_str).ok_or_else(|| bad("missing \"site_access\""))?;
+        let mode = root
+            .get("site_access")
+            .and_then(Json::as_str)
+            .ok_or_else(|| bad("missing \"site_access\""))?;
         let site_access = match mode {
             "on_click" => SiteAccess::OnClick,
             "all_sites" => SiteAccess::OnAllSites,
             "specific_sites" => {
-                let list = root.get("sites").and_then(Json::as_array).ok_or_else(|| bad("missing \"sites\""))?;
+                let list = root
+                    .get("sites")
+                    .and_then(Json::as_array)
+                    .ok_or_else(|| bad("missing \"sites\""))?;
                 let strings: Vec<&str> = list.iter().filter_map(Json::as_str).collect();
                 if strings.len() != list.len() {
                     return Err(bad("\"sites\" must contain strings"));
                 }
-                let set = MatchPatternSet::parse_all(&strings).map_err(|(i, e)| PermissionError::InvalidState(format!("sites[{i}]: {e}")))?;
+                let set = MatchPatternSet::parse_all(&strings)
+                    .map_err(|(i, e)| PermissionError::InvalidState(format!("sites[{i}]: {e}")))?;
                 SiteAccess::OnSpecificSites(set)
             }
-            other => return Err(PermissionError::InvalidState(format!("unknown site_access \"{other}\""))),
+            other => {
+                return Err(PermissionError::InvalidState(format!(
+                    "unknown site_access \"{other}\""
+                )))
+            }
         };
-        let file_access = root.get("file_access").and_then(Json::as_bool).unwrap_or(false);
-        let allowed_in_private = root.get("allowed_in_private").and_then(Json::as_bool).unwrap_or(false);
+        let file_access = root
+            .get("file_access")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let allowed_in_private = root
+            .get("allowed_in_private")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
         let previous = (self.granted.clone(), self.site_access.clone());
         self.granted = granted;
         if let Err(e) = self.set_site_access(site_access) {
@@ -672,7 +817,10 @@ mod tests {
     use super::*;
 
     fn manifest(extra: &str) -> Manifest {
-        Manifest::parse_str(&format!(r#"{{"manifest_version":3,"name":"Test Ext","version":"1.2",{extra}}}"#)).unwrap()
+        Manifest::parse_str(&format!(
+            r#"{{"manifest_version":3,"name":"Test Ext","version":"1.2",{extra}}}"#
+        ))
+        .unwrap()
     }
 
     fn set(perms: &[&str], origins: &[&str]) -> PermissionSet {
@@ -703,11 +851,17 @@ mod tests {
 
     #[test]
     fn audit_reports_unknown_and_misplaced_permissions() {
-        let m = manifest(r#""permissions":["storage","bogus","webRequestBlocking"],"optional_permissions":["activeTab","tabs","nope"]"#);
+        let m = manifest(
+            r#""permissions":["storage","bogus","webRequestBlocking"],"optional_permissions":["activeTab","tabs","nope"]"#,
+        );
         let notes = audit_manifest(&m);
         assert!(notes.iter().any(|n| n.contains("\"bogus\"")));
-        assert!(notes.iter().any(|n| n.contains("webRequestBlocking") && n.contains("manifest_version 2")));
-        assert!(notes.iter().any(|n| n.contains("activeTab") && n.contains("optional")));
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("webRequestBlocking") && n.contains("manifest_version 2")));
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("activeTab") && n.contains("optional")));
         assert!(notes.iter().any(|n| n.contains("\"nope\"")));
         assert_eq!(notes.len(), 4);
         assert!(audit_manifest(&manifest(r#""permissions":["storage","tabs"]"#)).is_empty());
@@ -721,9 +875,17 @@ mod tests {
 
     #[test]
     fn install_prompt_api_warnings_dedupe_and_order() {
-        let m = manifest(r#""permissions":["storage","tabs","bookmarks","webNavigation","sessions","alarms"]"#);
+        let m = manifest(
+            r#""permissions":["storage","tabs","bookmarks","webNavigation","sessions","alarms"]"#,
+        );
         let prompt = install_prompt(&m);
-        assert_eq!(texts(&prompt), vec!["Read your browsing history", "Read and change your bookmarks"]);
+        assert_eq!(
+            texts(&prompt),
+            vec![
+                "Read your browsing history",
+                "Read and change your bookmarks"
+            ]
+        );
         assert_eq!(prompt.ext_name, "Test Ext");
         assert_eq!(prompt.ext_version, "1.2");
     }
@@ -731,38 +893,68 @@ mod tests {
     #[test]
     fn history_supersedes_read_only_history() {
         let m = manifest(r#""permissions":["tabs","history"]"#);
-        assert_eq!(texts(&install_prompt(&m)), vec!["Read and change your browsing history"]);
+        assert_eq!(
+            texts(&install_prompt(&m)),
+            vec!["Read and change your browsing history"]
+        );
     }
 
     #[test]
     fn host_warning_shapes() {
         let all = manifest(r#""host_permissions":["<all_urls>"]"#);
-        assert_eq!(texts(&install_prompt(&all)), vec!["Read and change all your data on all websites"]);
+        assert_eq!(
+            texts(&install_prompt(&all)),
+            vec!["Read and change all your data on all websites"]
+        );
         let star = manifest(r#""host_permissions":["*://*/*","https://a.com/*"]"#);
-        assert_eq!(texts(&install_prompt(&star)), vec!["Read and change all your data on all websites"]);
-        let one = manifest(r#""host_permissions":["https://*.example.com/*","http://example.com/x"]"#);
-        assert_eq!(texts(&install_prompt(&one)), vec!["Read and change your data on example.com"]);
+        assert_eq!(
+            texts(&install_prompt(&star)),
+            vec!["Read and change all your data on all websites"]
+        );
+        let one =
+            manifest(r#""host_permissions":["https://*.example.com/*","http://example.com/x"]"#);
+        assert_eq!(
+            texts(&install_prompt(&one)),
+            vec!["Read and change your data on example.com"]
+        );
         let two = manifest(r#""host_permissions":["https://a.com/*","https://b.com/*"]"#);
-        assert_eq!(texts(&install_prompt(&two)), vec!["Read and change your data on a.com and b.com"]);
-        let many = manifest(r#""host_permissions":["https://a.com/*","https://b.com/*","https://c.com/*"]"#);
+        assert_eq!(
+            texts(&install_prompt(&two)),
+            vec!["Read and change your data on a.com and b.com"]
+        );
+        let many = manifest(
+            r#""host_permissions":["https://a.com/*","https://b.com/*","https://c.com/*"]"#,
+        );
         let prompt = install_prompt(&many);
-        assert_eq!(texts(&prompt), vec!["Read and change your data on 3 websites"]);
+        assert_eq!(
+            texts(&prompt),
+            vec!["Read and change your data on 3 websites"]
+        );
         assert_eq!(prompt.warnings[0].details, vec!["a.com", "b.com", "c.com"]);
         let file = manifest(r#""host_permissions":["file:///*"]"#);
-        assert_eq!(texts(&install_prompt(&file)), vec!["Read and change your data on local files"]);
+        assert_eq!(
+            texts(&install_prompt(&file)),
+            vec!["Read and change your data on local files"]
+        );
     }
 
     #[test]
     fn content_script_matches_count_as_host_access() {
-        let m = manifest(r#""content_scripts":[{"matches":["https://news.example/*"],"js":["a.js"]}]"#);
-        assert_eq!(texts(&install_prompt(&m)), vec!["Read and change your data on news.example"]);
+        let m =
+            manifest(r#""content_scripts":[{"matches":["https://news.example/*"],"js":["a.js"]}]"#);
+        assert_eq!(
+            texts(&install_prompt(&m)),
+            vec!["Read and change your data on news.example"]
+        );
         let st = PermissionState::new("e", &m, true);
         assert!(st.can_access_str("https://news.example/story", None));
     }
 
     #[test]
     fn optional_permissions_are_counted_not_listed() {
-        let m = manifest(r#""optional_permissions":["bookmarks"],"optional_host_permissions":["https://*/*"]"#);
+        let m = manifest(
+            r#""optional_permissions":["bookmarks"],"optional_host_permissions":["https://*/*"]"#,
+        );
         let prompt = install_prompt(&m);
         assert!(prompt.warnings.is_empty());
         assert_eq!(prompt.optional_count, 2);
@@ -772,14 +964,22 @@ mod tests {
 
     #[test]
     fn permission_set_json() {
-        let v = crate::ext::json::parse(r#"{"permissions":["bookmarks"],"origins":["https://a.com/*"]}"#, Limits::DEFAULT).unwrap();
+        let v = crate::ext::json::parse(
+            r#"{"permissions":["bookmarks"],"origins":["https://a.com/*"]}"#,
+            Limits::DEFAULT,
+        )
+        .unwrap();
         let s = PermissionSet::from_json(&v).unwrap();
         assert!(s.api.contains("bookmarks"));
         assert_eq!(s.hosts.sources(), vec!["https://a.com/*"]);
         assert_eq!(PermissionSet::from_json(&s.to_json()).unwrap(), s);
         for bad in [
-            r#"[]"#, r#"{"permissions":"x"}"#, r#"{"origins":["bad"]}"#, r#"{"permissions":["https://a.com/*"]}"#,
-            r#"{"permissions":[1]}"#, r#"{"extra":1}"#,
+            r#"[]"#,
+            r#"{"permissions":"x"}"#,
+            r#"{"origins":["bad"]}"#,
+            r#"{"permissions":["https://a.com/*"]}"#,
+            r#"{"permissions":[1]}"#,
+            r#"{"extra":1}"#,
         ] {
             let v = crate::ext::json::parse(bad, Limits::DEFAULT).unwrap();
             assert!(PermissionSet::from_json(&v).is_err(), "{bad}");
@@ -791,10 +991,14 @@ mod tests {
 
     #[test]
     fn request_flow_for_api_permission() {
-        let mut st = state(r#""permissions":["storage"],"optional_permissions":["bookmarks","history"]"#);
+        let mut st =
+            state(r#""permissions":["storage"],"optional_permissions":["bookmarks","history"]"#);
         let want = set(&["bookmarks"], &[]);
         assert!(!st.contains(&want));
-        assert_eq!(st.begin_request("Test Ext", &want, false), Err(PermissionError::NeedsUserGesture));
+        assert_eq!(
+            st.begin_request("Test Ext", &want, false),
+            Err(PermissionError::NeedsUserGesture)
+        );
         let prompt = match st.begin_request("Test Ext", &want, true).unwrap() {
             RequestOutcome::NeedsPrompt(p) => p,
             other => panic!("{other:?}"),
@@ -808,7 +1012,10 @@ mod tests {
         let added = st.complete_request(&prompt, true).unwrap();
         assert_eq!(added, want);
         assert!(st.has_api("bookmarks") && st.contains(&want));
-        assert_eq!(st.begin_request("Test Ext", &want, false).unwrap(), RequestOutcome::AlreadyGranted);
+        assert_eq!(
+            st.begin_request("Test Ext", &want, false).unwrap(),
+            RequestOutcome::AlreadyGranted
+        );
         assert!(st.get_all().api.contains("bookmarks") && st.get_all().api.contains("storage"));
         // Removal
         let removed = st.remove(&want).unwrap();
@@ -819,17 +1026,44 @@ mod tests {
 
     #[test]
     fn request_validation() {
-        let st = state(r#""permissions":["storage"],"optional_permissions":["bookmarks","activeTab"],"optional_host_permissions":["https://*.a.com/*"]"#);
-        assert_eq!(st.begin_request("x", &PermissionSet::default(), true), Err(PermissionError::Empty));
-        assert_eq!(st.begin_request("x", &set(&["history"], &[]), true), Err(PermissionError::NotDeclared("history".into())));
-        assert_eq!(st.begin_request("x", &set(&["activeTab"], &[]), true), Err(PermissionError::CannotBeOptional("activeTab".into())));
-        assert!(matches!(st.begin_request("x", &set(&[], &["https://evil.com/*"]), true), Err(PermissionError::NotDeclared(_))));
-        assert!(matches!(st.begin_request("x", &set(&[], &["https://*/*"]), true), Err(PermissionError::NotDeclared(_))));
+        let st = state(
+            r#""permissions":["storage"],"optional_permissions":["bookmarks","activeTab"],"optional_host_permissions":["https://*.a.com/*"]"#,
+        );
+        assert_eq!(
+            st.begin_request("x", &PermissionSet::default(), true),
+            Err(PermissionError::Empty)
+        );
+        assert_eq!(
+            st.begin_request("x", &set(&["history"], &[]), true),
+            Err(PermissionError::NotDeclared("history".into()))
+        );
+        assert_eq!(
+            st.begin_request("x", &set(&["activeTab"], &[]), true),
+            Err(PermissionError::CannotBeOptional("activeTab".into()))
+        );
+        assert!(matches!(
+            st.begin_request("x", &set(&[], &["https://evil.com/*"]), true),
+            Err(PermissionError::NotDeclared(_))
+        ));
+        assert!(matches!(
+            st.begin_request("x", &set(&[], &["https://*/*"]), true),
+            Err(PermissionError::NotDeclared(_))
+        ));
         // A pattern inside the declared optional host is fine; a wider-than-declared one is not.
-        assert!(matches!(st.begin_request("x", &set(&[], &["https://b.a.com/x*"]), true), Ok(RequestOutcome::NeedsPrompt(_))));
-        assert!(matches!(st.begin_request("x", &set(&[], &["http://b.a.com/*"]), true), Err(PermissionError::NotDeclared(_))));
+        assert!(matches!(
+            st.begin_request("x", &set(&[], &["https://b.a.com/x*"]), true),
+            Ok(RequestOutcome::NeedsPrompt(_))
+        ));
+        assert!(matches!(
+            st.begin_request("x", &set(&[], &["http://b.a.com/*"]), true),
+            Err(PermissionError::NotDeclared(_))
+        ));
         // Requesting something already effective needs no gesture.
-        assert_eq!(st.begin_request("x", &set(&["storage"], &[]), false).unwrap(), RequestOutcome::AlreadyGranted);
+        assert_eq!(
+            st.begin_request("x", &set(&["storage"], &[]), false)
+                .unwrap(),
+            RequestOutcome::AlreadyGranted
+        );
     }
 
     #[test]
@@ -841,7 +1075,10 @@ mod tests {
             RequestOutcome::NeedsPrompt(p) => p,
             other => panic!("{other:?}"),
         };
-        assert_eq!(prompt.warnings[0].text, "Read and change your data on www.a.com");
+        assert_eq!(
+            prompt.warnings[0].text,
+            "Read and change your data on www.a.com"
+        );
         st.complete_request(&prompt, true);
         assert!(st.can_access_str("https://www.a.com/page", None));
         assert!(!st.can_access_str("https://other.a.com/page", None));
@@ -855,16 +1092,29 @@ mod tests {
     #[test]
     fn cannot_remove_required_permissions() {
         let mut st = state(r#""permissions":["storage"],"host_permissions":["https://a.com/*"]"#);
-        assert_eq!(st.remove(&set(&["storage"], &[])), Err(PermissionError::RemoveRequired("storage".into())));
-        assert!(matches!(st.remove(&set(&[], &["https://a.com/*"])), Err(PermissionError::RemoveRequired(_))));
+        assert_eq!(
+            st.remove(&set(&["storage"], &[])),
+            Err(PermissionError::RemoveRequired("storage".into()))
+        );
+        assert!(matches!(
+            st.remove(&set(&[], &["https://a.com/*"])),
+            Err(PermissionError::RemoveRequired(_))
+        ));
         assert!(st.has_api("storage"));
     }
 
     #[test]
     fn prompt_for_another_extension_is_ignored() {
         let mut a = state(r#""optional_permissions":["bookmarks"]"#);
-        let b = PermissionState::new("other", &manifest(r#""optional_permissions":["bookmarks"]"#), true);
-        let prompt = match b.begin_request("B", &set(&["bookmarks"], &[]), true).unwrap() {
+        let b = PermissionState::new(
+            "other",
+            &manifest(r#""optional_permissions":["bookmarks"]"#),
+            true,
+        );
+        let prompt = match b
+            .begin_request("B", &set(&["bookmarks"], &[]), true)
+            .unwrap()
+        {
             RequestOutcome::NeedsPrompt(p) => p,
             other => panic!("{other:?}"),
         };
@@ -886,14 +1136,17 @@ mod tests {
         assert!(st.get_all().hosts.is_empty());
 
         let only = MatchPatternSet::parse_all(&["https://x.a.com/*"]).unwrap();
-        st.set_site_access(SiteAccess::OnSpecificSites(only)).unwrap();
+        st.set_site_access(SiteAccess::OnSpecificSites(only))
+            .unwrap();
         assert!(st.can_access_str("https://x.a.com/p", None));
         assert!(!st.can_access_str("https://y.a.com/p", None));
         assert!(!st.can_access_str("https://b.com/", None));
 
         // Sites outside the declared hosts are refused.
         let wide = MatchPatternSet::parse_all(&["https://evil.com/*"]).unwrap();
-        assert!(st.set_site_access(SiteAccess::OnSpecificSites(wide)).is_err());
+        assert!(st
+            .set_site_access(SiteAccess::OnSpecificSites(wide))
+            .is_err());
         assert!(st.can_access_str("https://x.a.com/p", None)); // unchanged
 
         st.set_site_access(SiteAccess::OnAllSites).unwrap();
@@ -915,7 +1168,11 @@ mod tests {
 
     #[test]
     fn hosts_not_granted_on_install_model() {
-        let st = PermissionState::new("e", &manifest(r#""host_permissions":["https://a.com/*"]"#), false);
+        let st = PermissionState::new(
+            "e",
+            &manifest(r#""host_permissions":["https://a.com/*"]"#),
+            false,
+        );
         assert!(!st.can_access_str("https://a.com/", None));
         assert_eq!(*st.site_access(), SiteAccess::OnClick);
     }
@@ -961,7 +1218,10 @@ mod tests {
     #[test]
     fn active_tab_requires_the_permission_and_a_web_url() {
         let mut none = state(r#""permissions":["storage"]"#);
-        assert_eq!(none.grant_active_tab(1, "https://a.com/"), Err(PermissionError::NoActiveTab));
+        assert_eq!(
+            none.grant_active_tab(1, "https://a.com/"),
+            Err(PermissionError::NoActiveTab)
+        );
         let mut st = state(r#""permissions":["activeTab"]"#);
         assert!(st.grant_active_tab(1, "about:blank").is_err());
         assert!(st.grant_active_tab(1, "nonsense").is_err());
@@ -977,7 +1237,10 @@ mod tests {
         if let RequestOutcome::NeedsPrompt(p) = st.begin_request("x", &want, true).unwrap() {
             st.complete_request(&p, true);
         }
-        st.set_site_access(SiteAccess::OnSpecificSites(MatchPatternSet::parse_all(&["https://x.a.com/*"]).unwrap())).unwrap();
+        st.set_site_access(SiteAccess::OnSpecificSites(
+            MatchPatternSet::parse_all(&["https://x.a.com/*"]).unwrap(),
+        ))
+        .unwrap();
         st.set_file_access(true);
         st.set_allowed_in_private(true);
         let saved = st.to_json().to_json_string();
@@ -993,7 +1256,8 @@ mod tests {
 
     #[test]
     fn restore_rejects_tampered_state_and_changes_nothing() {
-        let extra = r#""host_permissions":["https://a.com/*"],"optional_permissions":["bookmarks"]"#;
+        let extra =
+            r#""host_permissions":["https://a.com/*"],"optional_permissions":["bookmarks"]"#;
         let mut st = state(extra);
         for bad in [
             r#"{"granted":{"permissions":["history"],"origins":[]},"site_access":"all_sites"}"#,

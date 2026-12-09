@@ -436,13 +436,8 @@ impl Evaluator<'_> {
             PromiseJob::React(Reaction::Task(task), outcome) => {
                 self.task_settled(task, outcome.rejected, outcome.value.clone())
             }
-            PromiseJob::React(Reaction::AsyncGeneratorReturn(generator), outcome) => {
-                self.async_generator_return_settled(
-                    generator,
-                    outcome.rejected,
-                    outcome.value.clone(),
-                )
-            }
+            PromiseJob::React(Reaction::AsyncGeneratorReturn(generator), outcome) => self
+                .async_generator_return_settled(generator, outcome.rejected, outcome.value.clone()),
             PromiseJob::React(
                 Reaction::Then {
                     fulfilled,

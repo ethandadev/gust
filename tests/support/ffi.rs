@@ -46,7 +46,12 @@ fn exported_functions_refuse_null_pointers() {
     assert!(!gust_rust_form_input(null(), 0, context));
     assert!(!gust_rust_form_set_input(null_mut(), 0, b"x".as_ptr(), 1));
     assert!(!gust_rust_form_submission(null(), 0, true, context));
-    assert!(!gust_rust_complete_module_import(null_mut(), 0, null(), null()));
+    assert!(!gust_rust_complete_module_import(
+        null_mut(),
+        0,
+        null(),
+        null()
+    ));
     assert!(!gust_rust_module_dependencies(null(), 4, context));
     assert!(!gust_rust_video_event(
         null_mut(),
@@ -144,7 +149,12 @@ fn exported_functions_refuse_invalid_text_and_sizes() {
     gust_rust_socket_event(document, 0, 1, invalid.as_ptr(), invalid.len(), 0, true);
     gust_rust_socket_event(document, 0, 1, b"x".as_ptr(), 64 * 1024 + 1, 0, true);
     assert!(!gust_rust_form_set_input(document, 0, null(), 4));
-    assert!(!gust_rust_form_set_input(document, 0, b"x".as_ptr(), 64 * 1024 + 1));
+    assert!(!gust_rust_form_set_input(
+        document,
+        0,
+        b"x".as_ptr(),
+        64 * 1024 + 1
+    ));
     assert!(!gust_rust_video_event(
         document,
         0,

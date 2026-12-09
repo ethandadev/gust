@@ -8,9 +8,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::parser::{
-    self, collect_variables, has_use_strict_directive, ArrayItem, Binary, Bindings, Declaration,
-    declarator_names, Declarator, Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function,
-    FunctionKind, Pattern, Stmt, SwitchCase, Unary,
+    self, collect_variables, declarator_names, has_use_strict_directive, ArrayItem, Binary,
+    Bindings, Declaration, Declarator, Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop,
+    ForOfTarget, Function, FunctionKind, Pattern, Stmt, SwitchCase, Unary,
 };
 use super::{
     number_string, Error, Failure, Host, ObjectId, Value, MAX_SOURCE_BYTES, MAX_STEPS,
@@ -52,13 +52,13 @@ mod classes;
 mod coroutine;
 mod date;
 mod iterators;
-mod task;
 mod json;
 mod library;
 mod native;
 mod objects;
 mod regexp;
 mod stdlib;
+mod task;
 mod trusted_types;
 pub use trusted_types::TrustedType;
 use trusted_types::{TrustedTypePolicy, TrustedTypes};
@@ -537,7 +537,8 @@ impl Realm {
             _ => None,
         };
         let mut object = Object::new(kind);
-        object.prototype = if let Some(prototype) = named.and_then(|name| self.intrinsics.get(name)) {
+        object.prototype = if let Some(prototype) = named.and_then(|name| self.intrinsics.get(name))
+        {
             Some(*prototype)
         } else if callable && self.function_prototype.is_some() {
             self.function_prototype
@@ -1071,7 +1072,10 @@ fn stack_floor() -> usize {
         // SAFETY: these queries only read the calling thread's own stack bounds.
         let (top, size) = unsafe {
             let thread = pthread_self();
-            (pthread_get_stackaddr_np(thread), pthread_get_stacksize_np(thread))
+            (
+                pthread_get_stackaddr_np(thread),
+                pthread_get_stacksize_np(thread),
+            )
         };
         if top != 0 && size != 0 {
             let reserve = STACK_RESERVE.min(size / 4);
@@ -1108,7 +1112,9 @@ impl<'a> Evaluator<'a> {
 
     fn nested<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
         let marker = 0u8;
-        if self.nesting >= MAX_EXECUTION_NESTING || (&marker as *const u8 as usize) < self.stack_floor {
+        if self.nesting >= MAX_EXECUTION_NESTING
+            || (&marker as *const u8 as usize) < self.stack_floor
+        {
             return Err(Error::range("Maximum call stack size exceeded"));
         }
         self.nesting += 1;
@@ -1290,19 +1296,19 @@ impl<'a> Evaluator<'a> {
                         result = Err(error);
                     } else {
                         result = if let Some((binding, body)) = handler {
-                        let value = self.exception_value(error)?;
-                        let env = self.realm.environment(frame.env, false)?;
-                        let nested = Frame {
-                            env,
-                            receiver: frame.receiver.clone(),
+                            let value = self.exception_value(error)?;
+                            let env = self.realm.environment(frame.env, false)?;
+                            let nested = Frame {
+                                env,
+                                receiver: frame.receiver.clone(),
+                            };
+                            if let Some(name) = binding {
+                                self.define(env, name, Declaration::Let, Some(value))?;
+                            }
+                            self.execute_block(body, &nested)
+                        } else {
+                            Err(error)
                         };
-                        if let Some(name) = binding {
-                            self.define(env, name, Declaration::Let, Some(value))?;
-                        }
-                        self.execute_block(body, &nested)
-                    } else {
-                        Err(error)
-                    };
                     }
                 }
                 if let Some(finalizer) = finalizer {
@@ -1818,40 +1824,40 @@ impl<'a> Evaluator<'a> {
         labels: &[&str],
         completion_value: &mut Value,
     ) -> Result<Option<Completion>, Error> {
-            match &spec.target {
-                ForOfTarget::Declare(mode, name) if *mode != Declaration::Var => {
+        match &spec.target {
+            ForOfTarget::Declare(mode, name) if *mode != Declaration::Var => {
+                if self.realm.environments[frame.env].captured {
+                    frame.env = self.realm.environment(outer.env, false)?;
+                    self.define(frame.env, name, *mode, None)?;
+                }
+                self.initialize(frame.env, name, item)?;
+            }
+            ForOfTarget::Declare(_, name) => {
+                let env = self.realm.environments[frame.env].variables;
+                self.initialize(env, name, item)?;
+            }
+            ForOfTarget::Pattern(mode, pattern) => {
+                let target = if *mode == Declaration::Var {
+                    self.realm.environments[frame.env].variables
+                } else {
                     if self.realm.environments[frame.env].captured {
                         frame.env = self.realm.environment(outer.env, false)?;
-                        self.define(frame.env, name, *mode, None)?;
-                    }
-                    self.initialize(frame.env, name, item)?;
-                }
-                ForOfTarget::Declare(_, name) => {
-                    let env = self.realm.environments[frame.env].variables;
-                    self.initialize(env, name, item)?;
-                }
-                ForOfTarget::Pattern(mode, pattern) => {
-                    let target = if *mode == Declaration::Var {
-                        self.realm.environments[frame.env].variables
-                    } else {
-                        if self.realm.environments[frame.env].captured {
-                            frame.env = self.realm.environment(outer.env, false)?;
-                            for name in pattern_names {
-                                self.define(frame.env, name, *mode, None)?;
-                            }
+                        for name in pattern_names {
+                            self.define(frame.env, name, *mode, None)?;
                         }
-                        frame.env
-                    };
-                    self.bind_pattern(pattern, item, &*frame, Some(target))?;
-                }
-                ForOfTarget::AssignPattern(pattern) => {
-                    self.bind_pattern(pattern, item, &*frame, None)?;
-                }
-                ForOfTarget::Expression(target) => {
-                    let reference = self.reference(target, &*frame)?;
-                    self.write(&reference, item)?;
-                }
+                    }
+                    frame.env
+                };
+                self.bind_pattern(pattern, item, &*frame, Some(target))?;
             }
+            ForOfTarget::AssignPattern(pattern) => {
+                self.bind_pattern(pattern, item, &*frame, None)?;
+            }
+            ForOfTarget::Expression(target) => {
+                let reference = self.reference(target, &*frame)?;
+                self.write(&reference, item)?;
+            }
+        }
         self.loop_iteration(&spec.body, frame, completion_value, labels)
     }
 
@@ -2119,17 +2125,23 @@ impl<'a> Evaluator<'a> {
         let raw = site.raw.iter().cloned().map(Value::String).collect();
         let strings = self.new_array(cooked)?;
         let raw = self.new_array(raw)?;
-        self.call_native(Native::ObjectFreeze, Value::Undefined, std::slice::from_ref(&raw))?;
+        self.call_native(
+            Native::ObjectFreeze,
+            Value::Undefined,
+            std::slice::from_ref(&raw),
+        )?;
         if let Value::Object(id) = &strings {
             let object = &mut self.realm.objects[id.index];
             object.properties.insert("raw".into(), raw);
             object.property_order.push("raw".into());
             object.non_enumerable.insert("raw".into());
         }
-        self.call_native(Native::ObjectFreeze, Value::Undefined, std::slice::from_ref(&strings))?;
-        self.realm
-            .template_objects
-            .insert(site.id, strings.clone());
+        self.call_native(
+            Native::ObjectFreeze,
+            Value::Undefined,
+            std::slice::from_ref(&strings),
+        )?;
+        self.realm.template_objects.insert(site.id, strings.clone());
         Ok(strings)
     }
 
@@ -2178,7 +2190,9 @@ impl<'a> Evaluator<'a> {
                         Reference::Property(base, key) => self.delete_key(&base, &key)?,
                     };
                     if !deleted && self.strict {
-                        return Err(Error::type_error("cannot delete a non-configurable property"));
+                        return Err(Error::type_error(
+                            "cannot delete a non-configurable property",
+                        ));
                     }
                     Ok(Value::Bool(deleted))
                 }
@@ -2400,7 +2414,10 @@ impl<'a> Evaluator<'a> {
             return Err(Error::type_error("value is not a constructor"));
         };
         let index = self.realm.check_object(id)?;
-        if matches!(self.realm.objects[index].kind, ObjectKind::Builtin(Builtin::Proxy)) {
+        if matches!(
+            self.realm.objects[index].kind,
+            ObjectKind::Builtin(Builtin::Proxy)
+        ) {
             return self.proxy_create(args);
         }
         if let ObjectKind::Proxy { constructor, .. } = self.realm.objects[index].kind {
@@ -2445,7 +2462,9 @@ impl<'a> Evaluator<'a> {
                 }
                 return Ok(date);
             }
-            ObjectKind::Builtin(builtin @ (Builtin::Number | Builtin::Boolean | Builtin::String)) => {
+            ObjectKind::Builtin(
+                builtin @ (Builtin::Number | Builtin::Boolean | Builtin::String),
+            ) => {
                 let primitive = self.call_builtin(*builtin, Value::Undefined, args)?;
                 let wrapper = self.realm.new_object(ObjectKind::Primitive(primitive))?;
                 let prototype = self.get_property(&new_target, "prototype")?;
@@ -2481,7 +2500,8 @@ impl<'a> Evaluator<'a> {
                     FunctionKind::Ordinary
                         | FunctionKind::Constructor
                         | FunctionKind::DerivedConstructor
-                ) && !closure.function.asynchronous && !closure.function.generator =>
+                ) && !closure.function.asynchronous
+                    && !closure.function.generator =>
             {
                 closure.function.kind
             }
@@ -2700,10 +2720,8 @@ impl<'a> Evaluator<'a> {
                 if let Some(index) = array_index(key) {
                     if let Some(unit) = text.encode_utf16().nth(index as usize) {
                         return Ok(Value::String(
-                            char::from_u32(u32::from(unit)).map_or_else(
-                                || String::from('\u{fffd}'),
-                                |ch| ch.to_string(),
-                            ),
+                            char::from_u32(u32::from(unit))
+                                .map_or_else(|| String::from('\u{fffd}'), |ch| ch.to_string()),
                         ));
                     }
                 }
@@ -2979,7 +2997,9 @@ impl<'a> Evaluator<'a> {
                 let left = self.to_primitive(&left, native::Hint::Default)?;
                 let right = self.to_primitive(&right, native::Hint::Default)?;
                 if matches!(left, Value::Symbol(..)) || matches!(right, Value::Symbol(..)) {
-                    return Err(Error::type_error("cannot convert a symbol to a string or number"));
+                    return Err(Error::type_error(
+                        "cannot convert a symbol to a string or number",
+                    ));
                 }
                 Ok((left, right))
             }
@@ -3007,7 +3027,10 @@ impl<'a> Evaluator<'a> {
         let statements = parser::parse(source, "").map_err(|error| match error.kind {
             Failure::Syntax => Error::runtime(
                 "SyntaxError",
-                error.message.trim_start_matches(|c| c == ':' || c == ' ').to_owned(),
+                error
+                    .message
+                    .trim_start_matches(|c| c == ':' || c == ' ')
+                    .to_owned(),
             ),
             _ => error,
         })?;
@@ -3582,7 +3605,11 @@ impl<'a> Evaluator<'a> {
                 let mut value = args.get(index).cloned().unwrap_or(Value::Undefined);
                 if matches!(value, Value::Undefined) {
                     if let Some(initializer) = initializer {
-                        value = self.named_expression(initializer, &frame, &Value::String(name.clone()))?;
+                        value = self.named_expression(
+                            initializer,
+                            &frame,
+                            &Value::String(name.clone()),
+                        )?;
                     }
                 }
                 self.initialize(env, name, value)?;
@@ -3604,7 +3631,12 @@ impl<'a> Evaluator<'a> {
             let skip = closure.function.params.len();
             let array = self.realm.new_object(ObjectKind::Array { length: 0 })?;
             for (offset, value) in args.iter().skip(skip).enumerate() {
-                self.define_data(&array, &Value::String(offset.to_string()), value.clone(), true)?;
+                self.define_data(
+                    &array,
+                    &Value::String(offset.to_string()),
+                    value.clone(),
+                    true,
+                )?;
             }
             let env = self.realm.environments[frame.env].variables;
             self.define(env, rest, Declaration::Var, Some(array))?;
@@ -5042,7 +5074,11 @@ impl<'a> Evaluator<'a> {
                 self.set_prototype(&result, &prototype)?;
                 let properties = args.get(1).cloned().unwrap_or(Value::Undefined);
                 if properties != Value::Undefined {
-                    self.call_native(Native::ObjectDefineProperties, Value::Undefined, &[result.clone(), properties])?;
+                    self.call_native(
+                        Native::ObjectDefineProperties,
+                        Value::Undefined,
+                        &[result.clone(), properties],
+                    )?;
                 }
                 Ok(result)
             }

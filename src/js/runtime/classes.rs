@@ -63,10 +63,12 @@ impl Evaluator<'_> {
                         Value::Object(proto) => Some(proto),
                         Value::Null => None,
                         // Built-in constructors without a prototype object keep the default.
-                        Value::Undefined if matches!(
-                            self.realm.objects[id.index].kind,
-                            ObjectKind::Builtin(_)
-                        ) => {
+                        Value::Undefined
+                            if matches!(
+                                self.realm.objects[id.index].kind,
+                                ObjectKind::Builtin(_)
+                            ) =>
+                        {
                             parent_constructor = Some(*id);
                             None
                         }
@@ -76,10 +78,9 @@ impl Evaluator<'_> {
                             ));
                         }
                     };
-                    has_parent_prototype = !matches!(
-                        self.realm.objects[id.index].kind,
-                        ObjectKind::Builtin(_)
-                    ) || parent_prototype.is_some();
+                    has_parent_prototype =
+                        !matches!(self.realm.objects[id.index].kind, ObjectKind::Builtin(_))
+                            || parent_prototype.is_some();
                     parent_constructor = Some(*id);
                 }
                 _ => {
@@ -113,13 +114,23 @@ impl Evaluator<'_> {
         if let Some(parent) = parent_constructor {
             self.realm.objects[constructor_id.index].prototype = Some(parent);
         }
-        self.define_data(&constructor, &Value::String("prototype".into()), prototype.clone(), false)?;
+        self.define_data(
+            &constructor,
+            &Value::String("prototype".into()),
+            prototype.clone(),
+            false,
+        )?;
         {
             let object = &mut self.realm.objects[constructor_id.index];
             object.non_writable.insert("prototype".into());
             object.non_configurable.insert("prototype".into());
         }
-        self.define_data(&prototype, &Value::String("constructor".into()), constructor.clone(), false)?;
+        self.define_data(
+            &prototype,
+            &Value::String("constructor".into()),
+            constructor.clone(),
+            false,
+        )?;
 
         let mut elements = Vec::new();
         let mut statics = Vec::new();
@@ -238,46 +249,49 @@ impl Evaluator<'_> {
     pub(super) fn is_constructor(&self, value: &Value) -> bool {
         match value {
             Value::HostFunction(_) => true,
-            Value::Object(id) => match self.realm.objects.get(id.index).map(|object| &object.kind) {
-                Some(ObjectKind::Function(closure)) => {
-                    matches!(
-                        closure.function.kind,
-                        FunctionKind::Ordinary
-                            | FunctionKind::Constructor
-                            | FunctionKind::DerivedConstructor
-                    ) && !closure.function.asynchronous && !closure.function.generator
+            Value::Object(id) => {
+                match self.realm.objects.get(id.index).map(|object| &object.kind) {
+                    Some(ObjectKind::Function(closure)) => {
+                        matches!(
+                            closure.function.kind,
+                            FunctionKind::Ordinary
+                                | FunctionKind::Constructor
+                                | FunctionKind::DerivedConstructor
+                        ) && !closure.function.asynchronous
+                            && !closure.function.generator
+                    }
+                    Some(ObjectKind::BoundFunction { .. }) => true,
+                    Some(ObjectKind::Proxy { constructor, .. }) => *constructor,
+                    Some(ObjectKind::Builtin(builtin)) => matches!(
+                        builtin,
+                        Builtin::Object
+                            | Builtin::Proxy
+                            | Builtin::Array
+                            | Builtin::Set
+                            | Builtin::RegExp
+                            | Builtin::MapConstructor
+                            | Builtin::WeakMap
+                            | Builtin::WeakSet
+                            | Builtin::Error
+                            | Builtin::TypeError
+                            | Builtin::ReferenceError
+                            | Builtin::RangeError
+                            | Builtin::SyntaxError
+                            | Builtin::URIError
+                            | Builtin::EvalError
+                            | Builtin::Promise
+                            | Builtin::ArrayBuffer
+                            | Builtin::Uint8Array
+                            | Builtin::Float32Array
+                            | Builtin::Date
+                            | Builtin::Number
+                            | Builtin::Boolean
+                            | Builtin::String
+                            | Builtin::FunctionConstructor
+                    ),
+                    _ => false,
                 }
-                Some(ObjectKind::BoundFunction { .. }) => true,
-                Some(ObjectKind::Proxy { constructor, .. }) => *constructor,
-                Some(ObjectKind::Builtin(builtin)) => matches!(
-                    builtin,
-                    Builtin::Object
-                        | Builtin::Proxy
-                        | Builtin::Array
-                        | Builtin::Set
-                        | Builtin::RegExp
-                        | Builtin::MapConstructor
-                        | Builtin::WeakMap
-                        | Builtin::WeakSet
-                        | Builtin::Error
-                        | Builtin::TypeError
-                        | Builtin::ReferenceError
-                        | Builtin::RangeError
-                        | Builtin::SyntaxError
-                        | Builtin::URIError
-                        | Builtin::EvalError
-                        | Builtin::Promise
-                        | Builtin::ArrayBuffer
-                        | Builtin::Uint8Array
-                        | Builtin::Float32Array
-                        | Builtin::Date
-                        | Builtin::Number
-                        | Builtin::Boolean
-                        | Builtin::String
-                        | Builtin::FunctionConstructor
-                ),
-                _ => false,
-            },
+            }
             _ => false,
         }
     }
@@ -359,7 +373,9 @@ impl Evaluator<'_> {
             self.special_binding(frame, "%this"),
             self.special_binding(frame, "%fn"),
         ) else {
-            return Err(Error::syntax_detail("super() is only valid in a derived constructor"));
+            return Err(Error::syntax_detail(
+                "super() is only valid in a derived constructor",
+            ));
         };
         let callee = self.realm.environments[fn_env].bindings["%fn"]
             .value
@@ -381,8 +397,13 @@ impl Evaluator<'_> {
             return Err(Error::type_error("super constructor is not a constructor"));
         };
         let result = self.construct_with(parent, &values, new_target)?;
-        if self.realm.environments[this_env].bindings["%this"].value.is_some() {
-            return Err(Error::reference("super constructor may only be called once"));
+        if self.realm.environments[this_env].bindings["%this"]
+            .value
+            .is_some()
+        {
+            return Err(Error::reference(
+                "super constructor may only be called once",
+            ));
         }
         self.initialize(this_env, "%this", result.clone())?;
         self.run_field_initializers(&callee, &result)?;
@@ -400,7 +421,8 @@ impl Evaluator<'_> {
         let Some(env) = self.special_binding(frame, "%home") else {
             return Err(Error::syntax_detail("'super' keyword unexpected here"));
         };
-        let Some(Value::Object(home)) = self.realm.environments[env].bindings["%home"].value.clone()
+        let Some(Value::Object(home)) =
+            self.realm.environments[env].bindings["%home"].value.clone()
         else {
             return Ok(Value::Undefined);
         };

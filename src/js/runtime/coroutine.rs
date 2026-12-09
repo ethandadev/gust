@@ -242,10 +242,7 @@ mod tests {
             resumes += 1;
             log.borrow_mut().push(format!("r{resumes}"));
         }
-        assert_eq!(
-            log.borrow().join(","),
-            "kept0,r1,kept1,r2,kept2,r3,r4"
-        );
+        assert_eq!(log.borrow().join(","), "kept0,r1,kept1,r2,kept2,r3,r4");
     }
 
     #[test]

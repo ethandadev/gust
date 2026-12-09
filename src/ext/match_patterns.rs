@@ -41,7 +41,10 @@ pub struct UrlParts {
 
 impl UrlParts {
     pub fn is_hierarchical(&self) -> bool {
-        matches!(self.scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp" | "file")
+        matches!(
+            self.scheme.as_str(),
+            "http" | "https" | "ws" | "wss" | "ftp" | "file"
+        )
     }
 
     /// `scheme://host[:port]`, the string used as an origin key.
@@ -128,7 +131,11 @@ pub fn parse_url(input: &str) -> Option<UrlParts> {
     } else {
         rest
     };
-    let after = if scheme != "file" { after.trim_start_matches('/') } else { after };
+    let after = if scheme != "file" {
+        after.trim_start_matches('/')
+    } else {
+        after
+    };
 
     let auth_end = after.find(['/', '?']).unwrap_or(after.len());
     let (authority, tail) = after.split_at(auth_end);
@@ -138,7 +145,10 @@ pub fn parse_url(input: &str) -> Option<UrlParts> {
     if scheme != "file" && host.is_empty() {
         return None;
     }
-    if host.chars().any(|c| matches!(c, ' ' | '<' | '>' | '^' | '|' | '%' | '\\')) {
+    if host
+        .chars()
+        .any(|c| matches!(c, ' ' | '<' | '>' | '^' | '|' | '%' | '\\'))
+    {
         return None;
     }
     let port = match port {
@@ -161,7 +171,14 @@ pub fn parse_url(input: &str) -> Option<UrlParts> {
         spec.push('#');
         spec.push_str(f);
     }
-    Some(UrlParts { spec, scheme, host, port, path_and_query, fragment })
+    Some(UrlParts {
+        spec,
+        scheme,
+        host,
+        port,
+        path_and_query,
+        fragment,
+    })
 }
 
 fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
@@ -257,7 +274,10 @@ impl Glob {
                 c => tokens.push(Token::Lit(c)),
             }
         }
-        Glob { source: pattern.to_string(), tokens }
+        Glob {
+            source: pattern.to_string(),
+            tokens,
+        }
     }
 
     pub fn source(&self) -> &str {
@@ -403,7 +423,9 @@ impl MatchPattern {
         let (scheme_text, rest) = input.split_once("://").ok_or(PatternError::MissingScheme)?;
         let scheme = match scheme_text {
             "*" => SchemeSpec::Web,
-            "http" | "https" | "ws" | "wss" | "ftp" | "file" => SchemeSpec::Exact(scheme_text.to_string()),
+            "http" | "https" | "ws" | "wss" | "ftp" | "file" => {
+                SchemeSpec::Exact(scheme_text.to_string())
+            }
             other => return Err(PatternError::UnsupportedScheme(other.to_string())),
         };
         let slash = rest.find('/').ok_or(PatternError::MissingPath)?;
@@ -427,7 +449,13 @@ impl MatchPattern {
         }
         let (host_text, port) = split_pattern_port(host_and_port)?;
         let host = parse_pattern_host(host_text)?;
-        Ok(MatchPattern { source: input.to_string(), scheme, host, port, path: Glob::new(path, false) })
+        Ok(MatchPattern {
+            source: input.to_string(),
+            scheme,
+            host,
+            port,
+            path: Glob::new(path, false),
+        })
     }
 
     pub fn as_str(&self) -> &str {
@@ -579,7 +607,11 @@ fn parse_pattern_host(host: &str) -> Result<HostSpec, PatternError> {
         return Err(invalid());
     }
     let name = name.to_ascii_lowercase();
-    Ok(if wild { HostSpec::Subdomains(name) } else { HostSpec::Exact(name) })
+    Ok(if wild {
+        HostSpec::Subdomains(name)
+    } else {
+        HostSpec::Exact(name)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +668,10 @@ impl MatchPatternSet {
 
     /// Every pattern of `other` is covered by some pattern of `self`.
     pub fn subsumes_set(&self, other: &MatchPatternSet) -> bool {
-        other.patterns.iter().all(|o| self.patterns.iter().any(|p| p.subsumes(o)))
+        other
+            .patterns
+            .iter()
+            .all(|o| self.patterns.iter().any(|p| p.subsumes(o)))
     }
 
     pub fn union(&self, other: &MatchPatternSet) -> MatchPatternSet {
@@ -661,11 +696,17 @@ mod tests {
     }
 
     fn yes(pattern: &str, url: &str) {
-        assert!(pat(pattern).matches_str(url), "{pattern} should match {url}");
+        assert!(
+            pat(pattern).matches_str(url),
+            "{pattern} should match {url}"
+        );
     }
 
     fn no(pattern: &str, url: &str) {
-        assert!(!pat(pattern).matches_str(url), "{pattern} should not match {url}");
+        assert!(
+            !pat(pattern).matches_str(url),
+            "{pattern} should not match {url}"
+        );
     }
 
     // ---- URL parsing -----------------------------------------------------
@@ -703,11 +744,26 @@ mod tests {
 
     #[test]
     fn resolves_dot_segments() {
-        assert_eq!(parse_url("http://a.com/x/../y").unwrap().path_and_query, "/y");
-        assert_eq!(parse_url("http://a.com/x/./y/").unwrap().path_and_query, "/x/y/");
-        assert_eq!(parse_url("http://a.com/../../y").unwrap().path_and_query, "/y");
-        assert_eq!(parse_url("http://a.com/x/%2e%2e/y").unwrap().path_and_query, "/y");
-        assert_eq!(parse_url("http://a.com/a/b/..").unwrap().path_and_query, "/a/");
+        assert_eq!(
+            parse_url("http://a.com/x/../y").unwrap().path_and_query,
+            "/y"
+        );
+        assert_eq!(
+            parse_url("http://a.com/x/./y/").unwrap().path_and_query,
+            "/x/y/"
+        );
+        assert_eq!(
+            parse_url("http://a.com/../../y").unwrap().path_and_query,
+            "/y"
+        );
+        assert_eq!(
+            parse_url("http://a.com/x/%2e%2e/y").unwrap().path_and_query,
+            "/y"
+        );
+        assert_eq!(
+            parse_url("http://a.com/a/b/..").unwrap().path_and_query,
+            "/a/"
+        );
     }
 
     #[test]
@@ -733,13 +789,29 @@ mod tests {
         let b = parse_url("about:blank").unwrap();
         assert!(!b.is_hierarchical());
         assert_eq!(b.spec, "about:blank");
-        assert_eq!(parse_url("data:text/html,hi#x").unwrap().fragment.as_deref(), Some("x"));
+        assert_eq!(
+            parse_url("data:text/html,hi#x")
+                .unwrap()
+                .fragment
+                .as_deref(),
+            Some("x")
+        );
     }
 
     #[test]
     fn rejects_bad_urls() {
-        for bad in ["", "example.com", "://x", "1http://a", "http://", "http://a:99999/", "http://a:b/",
-                    "http://a b/", "http://a.com/\u{1}", "http://%41/"] {
+        for bad in [
+            "",
+            "example.com",
+            "://x",
+            "1http://a",
+            "http://",
+            "http://a:99999/",
+            "http://a:b/",
+            "http://a b/",
+            "http://a.com/\u{1}",
+            "http://%41/",
+        ] {
             assert!(parse_url(bad).is_none(), "{bad:?}");
         }
         assert!(parse_url(&format!("http://a.com/{}", "x".repeat(MAX_URL_LEN))).is_none());
@@ -755,16 +827,34 @@ mod tests {
         yes("https://*/foo*", "https://example.com/foo/bar.html");
         yes("https://*/foo*", "https://www.google.com/foo");
         no("https://*/foo*", "https://www.google.com/bar");
-        yes("https://*.google.com/foo*bar", "https://www.google.com/foo/baz/bar");
-        yes("https://*.google.com/foo*bar", "https://docs.google.com/foobar");
-        no("https://*.google.com/foo*bar", "https://docs.google.com/foobaz");
-        yes("https://example.org/foo/bar.html", "https://example.org/foo/bar.html");
-        no("https://example.org/foo/bar.html", "https://example.org/foo/bar.htmlx");
+        yes(
+            "https://*.google.com/foo*bar",
+            "https://www.google.com/foo/baz/bar",
+        );
+        yes(
+            "https://*.google.com/foo*bar",
+            "https://docs.google.com/foobar",
+        );
+        no(
+            "https://*.google.com/foo*bar",
+            "https://docs.google.com/foobaz",
+        );
+        yes(
+            "https://example.org/foo/bar.html",
+            "https://example.org/foo/bar.html",
+        );
+        no(
+            "https://example.org/foo/bar.html",
+            "https://example.org/foo/bar.htmlx",
+        );
         yes("file:///foo*", "file:///foo/bar.html");
         yes("file:///foo*", "file:///foo");
         yes("http://127.0.0.1/*", "http://127.0.0.1/");
         yes("http://127.0.0.1/*", "http://127.0.0.1/foo/bar.html");
-        yes("*://mail.google.com/*", "http://mail.google.com/foo/baz/bar");
+        yes(
+            "*://mail.google.com/*",
+            "http://mail.google.com/foo/baz/bar",
+        );
         yes("*://mail.google.com/*", "https://mail.google.com/foobar");
         yes("<all_urls>", "http://example.org/foo/bar.html");
         yes("<all_urls>", "file:///bar/baz.html");
@@ -773,11 +863,11 @@ mod tests {
     #[test]
     fn invalid_patterns_from_documentation() {
         for bad in [
-            "https://www.google.com",   // no path
-            "https://*foo/bar",         // wildcard not followed by '.'
-            "https://foo.*.bar/baz",    // wildcard in the middle
-            "http:/bar",                // missing //
-            "foo://*",                  // unsupported scheme
+            "https://www.google.com", // no path
+            "https://*foo/bar",       // wildcard not followed by '.'
+            "https://foo.*.bar/baz",  // wildcard in the middle
+            "http:/bar",              // missing //
+            "foo://*",                // unsupported scheme
             "",
             "example.com/*",
             "http:///*",
@@ -802,14 +892,35 @@ mod tests {
     #[test]
     fn error_messages_are_specific() {
         assert_eq!(MatchPattern::parse("").unwrap_err(), PatternError::Empty);
-        assert_eq!(MatchPattern::parse("a.com/*").unwrap_err(), PatternError::MissingScheme);
-        assert_eq!(MatchPattern::parse("http://a.com").unwrap_err(), PatternError::MissingPath);
-        assert!(MatchPattern::parse("foo://a/*").unwrap_err().to_string().contains("unsupported scheme \"foo\""));
-        assert!(matches!(MatchPattern::parse("http://*foo/*"), Err(PatternError::InvalidHost(_))));
-        assert!(matches!(MatchPattern::parse("http://a:1x/*"), Err(PatternError::InvalidPort(_))));
-        assert_eq!(MatchPattern::parse("file://h/*").unwrap_err(), PatternError::FileHost);
+        assert_eq!(
+            MatchPattern::parse("a.com/*").unwrap_err(),
+            PatternError::MissingScheme
+        );
+        assert_eq!(
+            MatchPattern::parse("http://a.com").unwrap_err(),
+            PatternError::MissingPath
+        );
+        assert!(MatchPattern::parse("foo://a/*")
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported scheme \"foo\""));
+        assert!(matches!(
+            MatchPattern::parse("http://*foo/*"),
+            Err(PatternError::InvalidHost(_))
+        ));
+        assert!(matches!(
+            MatchPattern::parse("http://a:1x/*"),
+            Err(PatternError::InvalidPort(_))
+        ));
+        assert_eq!(
+            MatchPattern::parse("file://h/*").unwrap_err(),
+            PatternError::FileHost
+        );
         let long = format!("http://a.com/{}", "x".repeat(MAX_PATTERN_LEN));
-        assert_eq!(MatchPattern::parse(&long).unwrap_err(), PatternError::TooLong);
+        assert_eq!(
+            MatchPattern::parse(&long).unwrap_err(),
+            PatternError::TooLong
+        );
     }
 
     // ---- Scheme semantics -------------------------------------------------
@@ -826,10 +937,23 @@ mod tests {
 
     #[test]
     fn all_urls_covers_supported_schemes_only() {
-        for url in ["http://a.com/", "https://a.com/x", "ws://a.com/", "wss://a.com/", "ftp://a.com/", "file:///x"] {
+        for url in [
+            "http://a.com/",
+            "https://a.com/x",
+            "ws://a.com/",
+            "wss://a.com/",
+            "ftp://a.com/",
+            "file:///x",
+        ] {
             yes("<all_urls>", url);
         }
-        for url in ["about:blank", "data:text/html,x", "javascript:alert(1)", "blob:https://a.com/1", "chrome://settings/"] {
+        for url in [
+            "about:blank",
+            "data:text/html,x",
+            "javascript:alert(1)",
+            "blob:https://a.com/1",
+            "chrome://settings/",
+        ] {
             no("<all_urls>", url);
         }
     }
@@ -898,7 +1022,10 @@ mod tests {
     #[test]
     fn path_matches_include_the_query_but_not_the_fragment() {
         yes("https://a.com/*", "https://a.com/?q=1");
-        yes("https://a.com/search?q=*", "https://a.com/search?q=rust&x=1");
+        yes(
+            "https://a.com/search?q=*",
+            "https://a.com/search?q=rust&x=1",
+        );
         no("https://a.com/", "https://a.com/?q=1");
         yes("https://a.com/", "https://a.com/#top");
         yes("https://a.com/", "https://a.com");
@@ -968,7 +1095,11 @@ mod tests {
         assert!(!pat("https://*/foo*").is_all_hosts());
         assert!(!pat("https://*.com/*").is_all_hosts());
         assert!(!pat("https://*:8080/*").is_all_hosts());
-        assert!(MatchPatternSet::parse_all(&["https://a.com/*", "<all_urls>"]).unwrap().has_all_hosts());
+        assert!(
+            MatchPatternSet::parse_all(&["https://a.com/*", "<all_urls>"])
+                .unwrap()
+                .has_all_hosts()
+        );
     }
 
     #[test]

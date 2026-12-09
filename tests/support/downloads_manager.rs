@@ -70,7 +70,14 @@ impl Fixture {
     /// Fetches a fixture URL with system curl, trusting only the fixture root.
     fn curl(&self, path: &str) {
         let status = Command::new("/usr/bin/curl")
-            .args(["--disable", "--silent", "--fail", "--noproxy", "*", "--cacert"])
+            .args([
+                "--disable",
+                "--silent",
+                "--fail",
+                "--noproxy",
+                "*",
+                "--cacert",
+            ])
             .arg(&self.ca_pem)
             .arg(self.url(path))
             .stdout(Stdio::null())
@@ -115,7 +122,13 @@ impl TempDir {
     fn files(&self) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(&self.0)
             .expect("read temp dir")
-            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
         names.sort();
         names
@@ -209,7 +222,10 @@ fn downloads_to_disk_with_atomic_rename_and_quarantine() {
     assert_eq!(info.mime_type, "application/octet-stream");
     assert!(!info.dangerous);
     assert!(info.error.is_empty());
-    assert_eq!(std::fs::read(&info.path).expect("read download"), expected(size));
+    assert_eq!(
+        std::fs::read(&info.path).expect("read download"),
+        expected(size)
+    );
     assert_eq!(info.path, directory.join("report.bin").to_string_lossy());
 
     // The .download file was renamed away, not copied.
@@ -220,7 +236,9 @@ fn downloads_to_disk_with_atomic_rename_and_quarantine() {
     // flags;hex timestamp;agent name (the system fills in the running app);uuid
     assert_eq!(attribute.split(';').count(), 4, "attribute {attribute:?}");
     let mode = std::os::unix::fs::PermissionsExt::mode(
-        &std::fs::metadata(&info.path).expect("metadata").permissions(),
+        &std::fs::metadata(&info.path)
+            .expect("metadata")
+            .permissions(),
     );
     assert_eq!(mode & 0o777, 0o644);
 }
@@ -233,7 +251,10 @@ fn streams_into_a_partial_file_before_the_final_name_appears() {
     let size = 1_000_000;
     let id = manager
         .start(
-            &fixture.url(&format!("/file/{size}?chunk=50000&delay=40&cd={}", percent("attachment; filename=\"big.bin\""))),
+            &fixture.url(&format!(
+                "/file/{size}?chunk=50000&delay=40&cd={}",
+                percent("attachment; filename=\"big.bin\"")
+            )),
             None,
         )
         .expect("start");
@@ -253,7 +274,10 @@ fn streams_into_a_partial_file_before_the_final_name_appears() {
     });
     assert!(saw_partial, "never observed a growing .download file");
     assert!(!partial.exists());
-    assert_eq!(std::fs::read(directory.join("big.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("big.bin")).expect("read"),
+        expected(size)
+    );
 }
 
 #[test]
@@ -266,13 +290,18 @@ fn never_overwrites_and_numbers_duplicates() {
     let manager = manager_for(&fixture, &directory);
 
     let url = |name: &str| {
-        fixture.url(&format!("/file/1000?cd={}", percent(&format!("attachment; filename=\"{name}\""))))
+        fixture.url(&format!(
+            "/file/1000?cd={}",
+            percent(&format!("attachment; filename=\"{name}\""))
+        ))
     };
     let first = manager.start(&url("existing.txt"), None).expect("first");
     let second = manager.start(&url("existing.txt"), None).expect("second");
     let blocked = manager.start(&url("blocked.bin"), None).expect("blocked");
     let tarball = manager.start(&url("data.tar.gz"), None).expect("tarball");
-    let tarball_again = manager.start(&url("data.tar.gz"), None).expect("tarball again");
+    let tarball_again = manager
+        .start(&url("data.tar.gz"), None)
+        .expect("tarball again");
 
     let mut names = Vec::new();
     for id in [&first, &second, &blocked, &tarball, &tarball_again] {
@@ -289,8 +318,14 @@ fn never_overwrites_and_numbers_duplicates() {
             "existing (2).txt"
         ]
     );
-    assert_eq!(std::fs::read(directory.join("existing.txt")).expect("read"), b"keep me");
-    assert_eq!(std::fs::read(directory.join("blocked.bin.download")).expect("read"), b"stale");
+    assert_eq!(
+        std::fs::read(directory.join("existing.txt")).expect("read"),
+        b"keep me"
+    );
+    assert_eq!(
+        std::fs::read(directory.join("blocked.bin.download")).expect("read"),
+        b"stale"
+    );
 }
 
 #[test]
@@ -317,13 +352,22 @@ fn hostile_names_stay_inside_the_download_folder() {
     let mut names = Vec::new();
     for id in [&a, &b, &c, &d, &e, &f] {
         let info = wait_for_state(&manager, id, State::Completed);
-        assert!(info.path.starts_with(&format!("{}/", directory.to_string_lossy())));
+        assert!(info
+            .path
+            .starts_with(&format!("{}/", directory.to_string_lossy())));
         names.push(info.filename);
     }
     names.sort();
     assert_eq!(
         names,
-        ["download", "escape.txt", "invoicefdp.exe", "passwd", "suggested.txt", "winescape.txt"]
+        [
+            "download",
+            "escape.txt",
+            "invoicefdp.exe",
+            "passwd",
+            "suggested.txt",
+            "winescape.txt"
+        ]
     );
     // Nothing escaped into the parent.
     assert_eq!(parent.files(), ["inner"]);
@@ -339,19 +383,29 @@ fn names_come_from_rfc5987_suggestions_and_the_url_in_that_order() {
         .start(
             &fixture.url(&format!(
                 "/file/10?cd={}",
-                percent("attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC%20rates.txt")
+                percent(
+                    "attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E2%82%AC%20rates.txt"
+                )
             )),
             Some("suggested.txt"),
         )
         .expect("rfc5987");
-    let suggested = manager.start(&fixture.url("/file/10"), Some("suggested.txt")).expect("suggested");
+    let suggested = manager
+        .start(&fixture.url("/file/10"), Some("suggested.txt"))
+        .expect("suggested");
     let from_url = manager.start(&fixture.url("/file/10"), None).expect("url");
     let from_encoded_url = manager
         .start(&fixture.url("/file/10?x=1#frag"), None)
         .expect("url with query");
 
-    assert_eq!(wait_for_state(&manager, &rfc, State::Completed).filename, "\u{20ac} rates.txt");
-    assert_eq!(wait_for_state(&manager, &suggested, State::Completed).filename, "suggested.txt");
+    assert_eq!(
+        wait_for_state(&manager, &rfc, State::Completed).filename,
+        "\u{20ac} rates.txt"
+    );
+    assert_eq!(
+        wait_for_state(&manager, &suggested, State::Completed).filename,
+        "suggested.txt"
+    );
     let a = wait_for_state(&manager, &from_url, State::Completed).filename;
     let b = wait_for_state(&manager, &from_encoded_url, State::Completed).filename;
     let mut both = [a, b];
@@ -365,13 +419,28 @@ fn flags_dangerous_downloads_but_still_saves_and_quarantines_them() {
     let directory = TempDir::new("danger");
     let manager = manager_for(&fixture, &directory);
     let exe = manager
-        .start(&fixture.url(&format!("/file/50?cd={}", percent("attachment; filename=\"setup.exe\""))), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/50?cd={}",
+                percent("attachment; filename=\"setup.exe\"")
+            )),
+            None,
+        )
         .expect("exe");
     let by_type = manager
-        .start(&fixture.url("/file/50?type=application%2Fx-sh&cd=attachment"), Some("script"))
+        .start(
+            &fixture.url("/file/50?type=application%2Fx-sh&cd=attachment"),
+            Some("script"),
+        )
         .expect("typed");
     let safe = manager
-        .start(&fixture.url(&format!("/file/50?cd={}", percent("attachment; filename=\"photo.png\""))), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/50?cd={}",
+                percent("attachment; filename=\"photo.png\"")
+            )),
+            None,
+        )
         .expect("safe");
 
     let exe = wait_for_state(&manager, &exe, State::Completed);
@@ -405,7 +474,13 @@ fn accepts_only_https_urls_and_never_follows_a_downgrade() {
     assert_eq!(manager.list_json(), "[]");
 
     let downgrade = manager
-        .start(&fixture.url(&format!("/redirect?to={}", percent("http://127.0.0.1:1/file"))), None)
+        .start(
+            &fixture.url(&format!(
+                "/redirect?to={}",
+                percent("http://127.0.0.1:1/file")
+            )),
+            None,
+        )
         .expect("start");
     let info = wait_for_state(&manager, &downgrade, State::Failed);
     assert!(info.error.contains("HTTPS"), "error {:?}", info.error);
@@ -413,9 +488,18 @@ fn accepts_only_https_urls_and_never_follows_a_downgrade() {
 
     // A redirect that stays on HTTPS is followed and names the file from its final URL.
     let same = manager
-        .start(&fixture.url(&format!("/redirect?to={}", percent(&fixture.url("/file/20?cd=attachment%3B%20filename%3Dmoved.bin")))), None)
+        .start(
+            &fixture.url(&format!(
+                "/redirect?to={}",
+                percent(&fixture.url("/file/20?cd=attachment%3B%20filename%3Dmoved.bin"))
+            )),
+            None,
+        )
         .expect("start");
-    assert_eq!(wait_for_state(&manager, &same, State::Completed).filename, "moved.bin");
+    assert_eq!(
+        wait_for_state(&manager, &same, State::Completed).filename,
+        "moved.bin"
+    );
 }
 
 #[test]
@@ -424,9 +508,15 @@ fn reports_http_errors_without_leaving_files() {
     let directory = TempDir::new("errors");
     let manager = manager_for(&fixture, &directory);
     for code in [404, 500, 403] {
-        let id = manager.start(&fixture.url(&format!("/status/{code}")), None).expect("start");
+        let id = manager
+            .start(&fixture.url(&format!("/status/{code}")), None)
+            .expect("start");
         let info = wait_for_state(&manager, &id, State::Failed);
-        assert!(info.error.contains(&code.to_string()), "error {:?}", info.error);
+        assert!(
+            info.error.contains(&code.to_string()),
+            "error {:?}",
+            info.error
+        );
         assert!(info.filename.is_empty());
     }
     assert!(directory.files().is_empty());
@@ -445,14 +535,20 @@ fn detects_a_truncated_body_and_keeps_the_partial_file() {
     let directory = TempDir::new("truncated");
     let manager = manager_for(&fixture, &directory);
     let id = manager
-        .start(&fixture.url("/file/200000?break=70000&cd=attachment%3B%20filename%3Dcut.bin"), None)
+        .start(
+            &fixture.url("/file/200000?break=70000&cd=attachment%3B%20filename%3Dcut.bin"),
+            None,
+        )
         .expect("start");
     let info = wait_for_state(&manager, &id, State::Failed);
     assert!(!info.error.is_empty());
     // The truncated file never gets its final name.
     assert!(!directory.join("cut.bin").exists());
     assert_eq!(directory.files(), ["cut.bin.download"]);
-    assert!(info.resumable, "a strong ETag makes the partial file resumable");
+    assert!(
+        info.resumable,
+        "a strong ETag makes the partial file resumable"
+    );
 }
 
 #[test]
@@ -462,7 +558,10 @@ fn reports_speed_and_eta_while_downloading() {
     let manager = manager_for(&fixture, &directory);
     let size = 2_000_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?chunk=50000&delay=50")), None)
+        .start(
+            &fixture.url(&format!("/file/{size}?chunk=50000&delay=50")),
+            None,
+        )
         .expect("start");
 
     let mut best_speed = 0.0f64;
@@ -472,16 +571,26 @@ fn reports_speed_and_eta_while_downloading() {
         if info.state == State::Downloading && info.total == size as i64 {
             best_speed = best_speed.max(info.bytes_per_second);
             if info.bytes_per_second > 0.0 && info.eta_seconds >= 0.0 {
-                eta = Some((info.bytes_per_second, info.eta_seconds, size as i64 - info.received));
+                eta = Some((
+                    info.bytes_per_second,
+                    info.eta_seconds,
+                    size as i64 - info.received,
+                ));
             }
         }
         info.state == State::Completed
     });
     // About 50 KB per 50 ms is roughly 1 MB/s; allow a wide band for a busy machine.
-    assert!(best_speed > 100_000.0 && best_speed < 20_000_000.0, "speed {best_speed}");
+    assert!(
+        best_speed > 100_000.0 && best_speed < 20_000_000.0,
+        "speed {best_speed}"
+    );
     let (speed, eta, remaining) = eta.expect("saw an ETA");
     assert!((0.0..60.0).contains(&eta), "eta {eta}");
-    assert!((eta - remaining as f64 / speed).abs() < 1.5, "eta {eta} remaining {remaining} speed {speed}");
+    assert!(
+        (eta - remaining as f64 / speed).abs() < 1.5,
+        "eta {eta} remaining {remaining} speed {speed}"
+    );
     let done = manager.info(&id).expect("info");
     assert_eq!(done.bytes_per_second, 0.0);
     assert_eq!(done.eta_seconds, -1.0);
@@ -491,7 +600,9 @@ static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 extern "C" fn collect_event(json: *const std::ffi::c_char, context: *mut c_void) {
     // SAFETY: the native side passes a valid NUL terminated string for this call.
-    let text = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+    let text = unsafe { CStr::from_ptr(json) }
+        .to_string_lossy()
+        .into_owned();
     // SAFETY: `context` is the Arc raw pointer leaked by the test, valid for the whole test.
     let sink = unsafe { &*(context as *const Mutex<Vec<String>>) };
     sink.lock().expect("events").push(text);
@@ -508,31 +619,55 @@ fn delivers_progress_and_state_events_as_json() {
     unsafe { manager.set_event_callback(Some(collect_event), context) };
 
     let id = manager
-        .start(&fixture.url("/file/1200000?chunk=50000&delay=30&cd=attachment%3B%20filename%3Devents.bin"), None)
+        .start(
+            &fixture
+                .url("/file/1200000?chunk=50000&delay=30&cd=attachment%3B%20filename%3Devents.bin"),
+            None,
+        )
         .expect("start");
     wait_for_state(&manager, &id, State::Completed);
     wait_until("final event", || {
-        sink.lock().expect("events").iter().any(|event| event.contains("\"state\":\"completed\""))
+        sink.lock()
+            .expect("events")
+            .iter()
+            .any(|event| event.contains("\"state\":\"completed\""))
     });
     // SAFETY: clearing the callback makes the context unused.
     unsafe { manager.set_event_callback(None, std::ptr::null_mut()) };
 
     let events = sink.lock().expect("events").clone();
-    assert!(events.iter().any(|event| event.contains("\"event\":\"added\"")));
-    assert!(events.iter().any(|event| event.contains("\"event\":\"progress\"")));
-    assert!(events.iter().any(|event| event.contains("\"state\":\"downloading\"")));
+    assert!(events
+        .iter()
+        .any(|event| event.contains("\"event\":\"added\"")));
+    assert!(events
+        .iter()
+        .any(|event| event.contains("\"event\":\"progress\"")));
+    assert!(events
+        .iter()
+        .any(|event| event.contains("\"state\":\"downloading\"")));
     let last = events.last().expect("last event");
-    assert!(last.contains("\"state\":\"completed\""), "last event {last}");
-    assert!(last.contains("\"filename\":\"events.bin\""), "last event {last}");
+    assert!(
+        last.contains("\"state\":\"completed\""),
+        "last event {last}"
+    );
+    assert!(
+        last.contains("\"filename\":\"events.bin\""),
+        "last event {last}"
+    );
     assert!(last.contains(&format!("\"id\":\"{id}\"")));
 
     // The JSON list agrees with the last event.
     let list = manager.list_json();
-    assert!(list.starts_with('[') && list.contains("\"filename\":\"events.bin\""), "{list}");
+    assert!(
+        list.starts_with('[') && list.contains("\"filename\":\"events.bin\""),
+        "{list}"
+    );
 }
 
 fn partial_size(path: &Path) -> u64 {
-    std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+    std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
 }
 
 /// Waits until at least `bytes` have been received while the download is running.
@@ -550,7 +685,8 @@ fn pause_keeps_the_partial_file_and_resume_continues_with_a_range_request() {
     let directory = TempDir::new("pause");
     let manager = manager_for(&fixture, &directory);
     let size = 2_000_000;
-    let path = format!("/file/{size}?chunk=50000&delay=40&lm=1&cd=attachment%3B%20filename%3Dpause.bin");
+    let path =
+        format!("/file/{size}?chunk=50000&delay=40&lm=1&cd=attachment%3B%20filename%3Dpause.bin");
     let id = manager.start(&fixture.url(&path), None).expect("start");
 
     wait_for_bytes(&manager, &id, 300_000);
@@ -569,7 +705,10 @@ fn pause_keeps_the_partial_file_and_resume_continues_with_a_range_request() {
     assert!(manager.resume(&id));
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("pause.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("pause.bin")).expect("read"),
+        expected(size)
+    );
     assert_eq!(directory.files(), ["pause.bin"]);
     assert!(done.quarantined);
 
@@ -579,7 +718,10 @@ fn pause_keeps_the_partial_file_and_resume_continues_with_a_range_request() {
         .iter()
         .find(|line| line.contains(&format!("range=bytes={}-", paused.received)))
         .unwrap_or_else(|| panic!("no Range request for {} in {requests:?}", paused.received));
-    assert!(resumed.contains(&format!("if-range=\"fixture-{size}-0\"")), "{resumed}");
+    assert!(
+        resumed.contains(&format!("if-range=\"fixture-{size}-0\"")),
+        "{resumed}"
+    );
 }
 
 #[test]
@@ -589,20 +731,38 @@ fn retry_resumes_a_dropped_connection_from_where_it_stopped() {
     let manager = manager_for(&fixture, &directory);
     let size = 300_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?break=120000&cd=attachment%3B%20filename%3Dretry.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?break=120000&cd=attachment%3B%20filename%3Dretry.bin"
+            )),
+            None,
+        )
         .expect("start");
     let failed = wait_for_state(&manager, &id, State::Failed);
     // The reset can discard bytes still in flight, so only bound what arrived.
-    assert!(failed.received > 0 && failed.received <= 120_000, "received {}", failed.received);
-    assert_eq!(partial_size(&directory.join("retry.bin.download")), failed.received as u64);
+    assert!(
+        failed.received > 0 && failed.received <= 120_000,
+        "received {}",
+        failed.received
+    );
+    assert_eq!(
+        partial_size(&directory.join("retry.bin.download")),
+        failed.received as u64
+    );
     assert!(failed.resumable);
     assert!(directory.join("retry.bin.download").exists());
 
     assert!(manager.retry(&id));
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.filename, "retry.bin");
-    assert_eq!(std::fs::read(directory.join("retry.bin")).expect("read"), expected(size));
-    assert!(fixture.requests().iter().any(|line| line.contains(&format!("range=bytes={}-", failed.received))));
+    assert_eq!(
+        std::fs::read(directory.join("retry.bin")).expect("read"),
+        expected(size)
+    );
+    assert!(fixture
+        .requests()
+        .iter()
+        .any(|line| line.contains(&format!("range=bytes={}-", failed.received))));
     assert!(done.error.is_empty());
 }
 
@@ -613,7 +773,12 @@ fn resume_starts_over_when_the_server_ignores_range() {
     let manager = manager_for(&fixture, &directory);
     let size = 1_500_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?ranges=0&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dfull.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?ranges=0&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dfull.bin"
+            )),
+            None,
+        )
         .expect("start");
     wait_for_bytes(&manager, &id, 200_000);
     assert!(manager.pause(&id));
@@ -621,7 +786,10 @@ fn resume_starts_over_when_the_server_ignores_range() {
     let done = wait_for_state(&manager, &id, State::Completed);
     // Restarted from byte zero: no duplicated or missing bytes.
     assert_eq!(done.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("full.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("full.bin")).expect("read"),
+        expected(size)
+    );
 }
 
 #[test]
@@ -640,7 +808,10 @@ fn resume_downloads_the_new_content_when_the_file_changed() {
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
     // If-Range no longer matched, so the server sent version 1 from the start.
-    assert_eq!(std::fs::read(directory.join("changed.bin")).expect("read"), expected_version(size, 1));
+    assert_eq!(
+        std::fs::read(directory.join("changed.bin")).expect("read"),
+        expected_version(size, 1)
+    );
 }
 
 #[test]
@@ -650,16 +821,27 @@ fn resume_without_a_validator_restarts_instead_of_guessing() {
     let manager = manager_for(&fixture, &directory);
     let size = 1_500_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?etag=0&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dplain.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?etag=0&chunk=50000&delay=30&cd=attachment%3B%20filename%3Dplain.bin"
+            )),
+            None,
+        )
         .expect("start");
     wait_for_bytes(&manager, &id, 200_000);
     assert!(manager.pause(&id));
     assert!(!manager.info(&id).expect("info").resumable);
     assert!(manager.resume(&id));
     wait_for_state(&manager, &id, State::Completed);
-    assert_eq!(std::fs::read(directory.join("plain.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("plain.bin")).expect("read"),
+        expected(size)
+    );
     assert!(
-        fixture.requests().iter().all(|line| line.contains("range=-")),
+        fixture
+            .requests()
+            .iter()
+            .all(|line| line.contains("range=-")),
         "a Range header was sent without a validator: {:?}",
         fixture.requests()
     );
@@ -672,22 +854,38 @@ fn cancel_deletes_the_partial_file_and_retry_downloads_again() {
     let manager = manager_for(&fixture, &directory);
     let size = 1_000_000;
     let id = manager
-        .start(&fixture.url(&format!("/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dcancel.bin")), None)
+        .start(
+            &fixture.url(&format!(
+                "/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dcancel.bin"
+            )),
+            None,
+        )
         .expect("start");
     wait_for_bytes(&manager, &id, 100_000);
     assert!(manager.cancel(&id));
     let cancelled = manager.info(&id).expect("info");
     assert_eq!(cancelled.state, State::Cancelled);
-    assert!(directory.files().is_empty(), "files left: {:?}", directory.files());
+    assert!(
+        directory.files().is_empty(),
+        "files left: {:?}",
+        directory.files()
+    );
     std::thread::sleep(Duration::from_millis(200));
-    assert!(directory.files().is_empty(), "late bytes were written: {:?}", directory.files());
+    assert!(
+        directory.files().is_empty(),
+        "late bytes were written: {:?}",
+        directory.files()
+    );
     assert!(!manager.cancel(&id), "cancelling twice is refused");
     assert!(!manager.pause(&id));
 
     assert!(manager.retry(&id));
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.received, size as i64);
-    assert_eq!(std::fs::read(directory.join("cancel.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("cancel.bin")).expect("read"),
+        expected(size)
+    );
     assert!(!manager.retry(&id), "a finished download cannot be retried");
     assert!(!manager.cancel(&id));
     assert!(!manager.resume(&id));
@@ -699,31 +897,46 @@ fn remove_forgets_entries_and_only_trashes_files_when_asked() {
     let directory = TempDir::new("remove");
     let manager = manager_for(&fixture, &directory);
     let url = |name: &str, extra: &str| {
-        fixture.url(&format!("/file/200000?{extra}cd=attachment%3B%20filename%3D{name}"))
+        fixture.url(&format!(
+            "/file/200000?{extra}cd=attachment%3B%20filename%3D{name}"
+        ))
     };
 
     let kept = manager.start(&url("kept.bin", ""), None).expect("kept");
     wait_for_state(&manager, &kept, State::Completed);
     assert!(manager.remove(&kept, false));
     assert!(manager.info(&kept).is_none());
-    assert!(directory.join("kept.bin").exists(), "removing an entry must not delete the file");
+    assert!(
+        directory.join("kept.bin").exists(),
+        "removing an entry must not delete the file"
+    );
 
-    let trashed = manager.start(&url("trashed.bin", ""), None).expect("trashed");
+    let trashed = manager
+        .start(&url("trashed.bin", ""), None)
+        .expect("trashed");
     wait_for_state(&manager, &trashed, State::Completed);
     assert!(manager.remove(&trashed, true));
     assert!(!directory.join("trashed.bin").exists());
 
-    let running = manager.start(&url("running.bin", "chunk=20000&delay=30&"), None).expect("running");
+    let running = manager
+        .start(&url("running.bin", "chunk=20000&delay=30&"), None)
+        .expect("running");
     wait_for_bytes(&manager, &running, 40_000);
     assert!(manager.remove(&running, false));
     assert!(manager.info(&running).is_none());
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(directory.files(), ["kept.bin"], "a removed download leaves no partial file");
+    assert_eq!(
+        directory.files(),
+        ["kept.bin"],
+        "a removed download leaves no partial file"
+    );
 
     assert!(!manager.remove("no-such-id", false));
     assert!(manager.info("no-such-id").is_none());
 
-    let failed = manager.start(&fixture.url("/status/500"), None).expect("failed");
+    let failed = manager
+        .start(&fixture.url("/status/500"), None)
+        .expect("failed");
     wait_for_state(&manager, &failed, State::Failed);
     let other = manager.start(&url("other.bin", ""), None).expect("other");
     wait_for_state(&manager, &other, State::Completed);
@@ -734,7 +947,9 @@ fn remove_forgets_entries_and_only_trashes_files_when_asked() {
 
 extern "C" fn collect_reveal(path: *const std::ffi::c_char, context: *mut c_void) {
     // SAFETY: the native side passes a valid NUL terminated string for this call.
-    let text = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    let text = unsafe { CStr::from_ptr(path) }
+        .to_string_lossy()
+        .into_owned();
     // SAFETY: `context` is the Arc raw pointer owned by the test.
     let sink = unsafe { &*(context as *const Mutex<Vec<String>>) };
     sink.lock().expect("reveals").push(text);
@@ -750,20 +965,40 @@ fn reveal_in_finder_targets_the_file_the_partial_file_or_the_folder() {
     unsafe { manager.set_reveal_callback(Some(collect_reveal), Arc::as_ptr(&sink) as *mut c_void) };
 
     let slow = manager
-        .start(&fixture.url("/file/1000000?chunk=20000&delay=30&cd=attachment%3B%20filename%3Dshow.bin"), None)
+        .start(
+            &fixture
+                .url("/file/1000000?chunk=20000&delay=30&cd=attachment%3B%20filename%3Dshow.bin"),
+            None,
+        )
         .expect("start");
     wait_for_bytes(&manager, &slow, 20_000);
     assert!(manager.reveal(&slow));
-    let partial = directory.join("show.bin.download").to_string_lossy().into_owned();
-    wait_until("partial reveal", || sink.lock().expect("reveals").len() == 1);
+    let partial = directory
+        .join("show.bin.download")
+        .to_string_lossy()
+        .into_owned();
+    wait_until("partial reveal", || {
+        sink.lock().expect("reveals").len() == 1
+    });
     assert_eq!(sink.lock().expect("reveals")[0], partial);
 
     assert!(manager.cancel(&slow));
-    assert!(!manager.reveal(&slow), "no file left: only the folder is shown");
+    assert!(
+        !manager.reveal(&slow),
+        "no file left: only the folder is shown"
+    );
     wait_until("folder reveal", || sink.lock().expect("reveals").len() == 2);
-    assert_eq!(sink.lock().expect("reveals")[1], directory.path().to_string_lossy());
+    assert_eq!(
+        sink.lock().expect("reveals")[1],
+        directory.path().to_string_lossy()
+    );
 
-    let done = manager.start(&fixture.url("/file/100?cd=attachment%3B%20filename%3Ddone.bin"), None).expect("start");
+    let done = manager
+        .start(
+            &fixture.url("/file/100?cd=attachment%3B%20filename%3Ddone.bin"),
+            None,
+        )
+        .expect("start");
     let info = wait_for_state(&manager, &done, State::Completed);
     assert!(manager.reveal(&done));
     wait_until("file reveal", || sink.lock().expect("reveals").len() == 3);
@@ -793,7 +1028,10 @@ fn the_list_survives_a_relaunch_and_interrupted_downloads_resume() {
     {
         let manager = persistent_manager(&fixture, &directory, &state);
         done_id = manager
-            .start(&fixture.url("/file/5000?cd=attachment%3B%20filename%3Dsetup.exe"), None)
+            .start(
+                &fixture.url("/file/5000?cd=attachment%3B%20filename%3Dsetup.exe"),
+                None,
+            )
             .expect("done");
         done_before = wait_for_state(&manager, &done_id, State::Completed);
 
@@ -804,7 +1042,9 @@ fn the_list_survives_a_relaunch_and_interrupted_downloads_resume() {
         assert!(manager.pause(&paused_id));
         paused_before = manager.info(&paused_id).expect("info");
 
-        failed_id = manager.start(&fixture.url("/status/404"), None).expect("failed");
+        failed_id = manager
+            .start(&fixture.url("/status/404"), None)
+            .expect("failed");
         wait_for_state(&manager, &failed_id, State::Failed);
 
         cancelled_id = manager
@@ -815,14 +1055,27 @@ fn the_list_survives_a_relaunch_and_interrupted_downloads_resume() {
 
         // Still transferring when the app quits.
         running_id = manager
-            .start(&fixture.url(&format!("/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Drunning.bin")), None)
+            .start(
+                &fixture.url(&format!(
+                    "/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Drunning.bin"
+                )),
+                None,
+            )
             .expect("running");
         wait_for_bytes(&manager, &running_id, 150_000);
     } // dropping the manager is the app quitting: it stops transfers and saves the list
 
-    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&state).expect("state file").permissions());
-    assert_eq!(mode & 0o777, 0o600, "the list contains URLs, so it is private");
-    assert!(std::fs::read_to_string(&state).expect("state").contains("\"version\""));
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&state).expect("state file").permissions(),
+    );
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "the list contains URLs, so it is private"
+    );
+    assert!(std::fs::read_to_string(&state)
+        .expect("state")
+        .contains("\"version\""));
 
     let manager = persistent_manager(&fixture, &directory, &state);
     let done = manager.info(&done_id).expect("completed entry survives");
@@ -841,10 +1094,22 @@ fn the_list_survives_a_relaunch_and_interrupted_downloads_resume() {
     assert_eq!(failed.state, State::Failed);
     assert!(failed.error.contains("404"));
 
-    assert_eq!(manager.info(&cancelled_id).expect("cancelled entry survives").state, State::Cancelled);
+    assert_eq!(
+        manager
+            .info(&cancelled_id)
+            .expect("cancelled entry survives")
+            .state,
+        State::Cancelled
+    );
 
-    let running = manager.info(&running_id).expect("interrupted entry survives");
-    assert_eq!(running.state, State::Paused, "an interrupted transfer comes back paused");
+    let running = manager
+        .info(&running_id)
+        .expect("interrupted entry survives");
+    assert_eq!(
+        running.state,
+        State::Paused,
+        "an interrupted transfer comes back paused"
+    );
     assert!(running.received >= 150_000);
     assert_eq!(
         partial_size(&directory.join("running.bin.download")),
@@ -865,12 +1130,31 @@ fn the_list_survives_a_relaunch_and_interrupted_downloads_resume() {
     assert!(manager.resume(&running_id));
     wait_for_state(&manager, &paused_id, State::Completed);
     wait_for_state(&manager, &running_id, State::Completed);
-    assert_eq!(std::fs::read(directory.join("paused.bin")).expect("read"), expected(size));
-    assert_eq!(std::fs::read(directory.join("running.bin")).expect("read"), expected(size));
+    assert_eq!(
+        std::fs::read(directory.join("paused.bin")).expect("read"),
+        expected(size)
+    );
+    assert_eq!(
+        std::fs::read(directory.join("running.bin")).expect("read"),
+        expected(size)
+    );
     let requests = fixture.requests();
-    assert!(requests.iter().any(|line| line.contains(&format!("range=bytes={}-", paused_before.received))), "{requests:?}");
-    assert!(requests.iter().any(|line| line.contains(&format!("range=bytes={}-", running.received))), "{requests:?}");
-    assert!(!directory.files().iter().any(|name| name.ends_with(".download")));
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.contains(&format!("range=bytes={}-", paused_before.received))),
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.contains(&format!("range=bytes={}-", running.received))),
+        "{requests:?}"
+    );
+    assert!(!directory
+        .files()
+        .iter()
+        .any(|name| name.ends_with(".download")));
 }
 
 #[test]
@@ -884,12 +1168,18 @@ fn a_missing_partial_file_means_the_download_starts_again() {
     {
         let manager = persistent_manager(&fixture, &directory, &state);
         id = manager
-            .start(&fixture.url(&format!("/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dlost.bin")), None)
+            .start(
+                &fixture.url(&format!(
+                    "/file/{size}?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dlost.bin"
+                )),
+                None,
+            )
             .expect("start");
         wait_for_bytes(&manager, &id, 100_000);
         assert!(manager.pause(&id));
     }
-    std::fs::remove_file(directory.join("lost.bin.download")).expect("user deleted the partial file");
+    std::fs::remove_file(directory.join("lost.bin.download"))
+        .expect("user deleted the partial file");
 
     let manager = persistent_manager(&fixture, &directory, &state);
     let info = manager.info(&id).expect("entry");
@@ -899,8 +1189,13 @@ fn a_missing_partial_file_means_the_download_starts_again() {
     let before = fixture.requests().len();
     assert!(manager.resume(&id));
     wait_for_state(&manager, &id, State::Completed);
-    assert_eq!(std::fs::read(directory.join("lost.bin")).expect("read"), expected(size));
-    assert!(fixture.requests()[before..].iter().all(|line| line.contains("range=-")));
+    assert_eq!(
+        std::fs::read(directory.join("lost.bin")).expect("read"),
+        expected(size)
+    );
+    assert!(fixture.requests()[before..]
+        .iter()
+        .all(|line| line.contains("range=-")));
 }
 
 #[test]
@@ -910,7 +1205,13 @@ fn a_damaged_or_forged_list_cannot_inject_downloads() {
     let support = TempDir::new("forged-state");
     let state = support.join("downloads.json");
 
-    for garbage in ["", "not json", "[]", "{\"downloads\": 7}", "{\"downloads\": [1, \"two\", null]}"] {
+    for garbage in [
+        "",
+        "not json",
+        "[]",
+        "{\"downloads\": 7}",
+        "{\"downloads\": [1, \"two\", null]}",
+    ] {
         std::fs::write(&state, garbage).expect("write list");
         let manager = persistent_manager(&fixture, &directory, &state);
         assert_eq!(manager.list_json(), "[]", "{garbage:?}");
@@ -925,16 +1226,35 @@ fn a_damaged_or_forged_list_cannot_inject_downloads() {
     let list = [
         entry("good", "https://example.com/a.bin", &dir, "a.bin", 3),
         entry("downgraded", "http://example.com/a.bin", &dir, "a.bin", 3),
-        entry("credentials", "https://user:pw@example.com/a.bin", &dir, "a.bin", 3),
-        entry("traversal", "https://example.com/a.bin", &dir, "../../etc/passwd", 2),
+        entry(
+            "credentials",
+            "https://user:pw@example.com/a.bin",
+            &dir,
+            "a.bin",
+            3,
+        ),
+        entry(
+            "traversal",
+            "https://example.com/a.bin",
+            &dir,
+            "../../etc/passwd",
+            2,
+        ),
         entry("slash", "https://example.com/a.bin", &dir, "sub/a.bin", 2),
         entry("hidden", "https://example.com/a.bin", &dir, ".ssh", 2),
-        entry("relative", "https://example.com/a.bin", "relative/dir", "a.bin", 3),
+        entry(
+            "relative",
+            "https://example.com/a.bin",
+            "relative/dir",
+            "a.bin",
+            3,
+        ),
         entry("badstate", "https://example.com/a.bin", &dir, "a.bin", 99),
         entry("good", "https://example.com/dup.bin", &dir, "dup.bin", 3),
     ]
     .join(",");
-    std::fs::write(&state, format!("{{\"version\":1,\"downloads\":[{list}]}}")).expect("write list");
+    std::fs::write(&state, format!("{{\"version\":1,\"downloads\":[{list}]}}"))
+        .expect("write list");
 
     let manager = persistent_manager(&fixture, &directory, &state);
     let json = manager.list_json();
@@ -973,7 +1293,12 @@ fn concurrent_downloads_are_capped_and_queued_ones_start_as_slots_free_up() {
     let ids: Vec<String> = (0..5)
         .map(|n| {
             manager
-                .start(&fixture.url(&format!("/file/600000?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dq{n}.bin")), None)
+                .start(
+                    &fixture.url(&format!(
+                        "/file/600000?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dq{n}.bin"
+                    )),
+                    None,
+                )
                 .expect("start")
         })
         .collect();
@@ -982,21 +1307,32 @@ fn concurrent_downloads_are_capped_and_queued_ones_start_as_slots_free_up() {
     let mut saw_queued = false;
     wait_until("all complete", || {
         let current = states(&manager, &ids);
-        let active = current.iter().filter(|state| **state == State::Downloading).count();
+        let active = current
+            .iter()
+            .filter(|state| **state == State::Downloading)
+            .count();
         peak = peak.max(active);
         assert!(active <= 2, "{active} active: {current:?}");
         saw_queued |= current.contains(&State::Queued);
         // Queued downloads start in the order they were added.
         let first_queued = current.iter().position(|state| *state == State::Queued);
         if let Some(index) = first_queued {
-            assert!(!current[index..].iter().any(|state| matches!(state, State::Downloading | State::Completed)), "{current:?}");
+            assert!(
+                !current[index..]
+                    .iter()
+                    .any(|state| matches!(state, State::Downloading | State::Completed)),
+                "{current:?}"
+            );
         }
         current.iter().all(|state| *state == State::Completed)
     });
     assert_eq!(peak, 2);
     assert!(saw_queued);
     for n in 0..5 {
-        assert_eq!(std::fs::read(directory.join(&format!("q{n}.bin"))).expect("read"), expected(600_000));
+        assert_eq!(
+            std::fs::read(directory.join(&format!("q{n}.bin"))).expect("read"),
+            expected(600_000)
+        );
     }
 }
 
@@ -1006,7 +1342,11 @@ fn pausing_an_active_download_hands_its_slot_to_the_next_queued_one() {
     let directory = TempDir::new("slots");
     let manager = Manager::new(directory.path(), None, 1, 1 << 30);
     manager.set_fixture_root(&fixture.ca_der);
-    let url = |name: &str| fixture.url(&format!("/file/800000?chunk=20000&delay=30&cd=attachment%3B%20filename%3D{name}"));
+    let url = |name: &str| {
+        fixture.url(&format!(
+            "/file/800000?chunk=20000&delay=30&cd=attachment%3B%20filename%3D{name}"
+        ))
+    };
     let first = manager.start(&url("one.bin"), None).expect("one");
     let second = manager.start(&url("two.bin"), None).expect("two");
     assert_eq!(manager.info(&second).expect("info").state, State::Queued);
@@ -1015,7 +1355,10 @@ fn pausing_an_active_download_hands_its_slot_to_the_next_queued_one() {
     assert!(manager.pause(&first));
     wait_for_bytes(&manager, &second, 50_000);
     assert_eq!(manager.info(&first).expect("info").state, State::Paused);
-    assert_eq!(manager.info(&second).expect("info").state, State::Downloading);
+    assert_eq!(
+        manager.info(&second).expect("info").state,
+        State::Downloading
+    );
 
     // A queued download can itself be paused, and resumed into the queue.
     let third = manager.start(&url("three.bin"), None).expect("three");
@@ -1031,7 +1374,10 @@ fn pausing_an_active_download_hands_its_slot_to_the_next_queued_one() {
     assert!(manager.resume(&third));
     wait_for_state(&manager, &third, State::Completed);
     for name in ["one.bin", "two.bin", "three.bin"] {
-        assert_eq!(std::fs::read(directory.join(name)).expect("read"), expected(800_000));
+        assert_eq!(
+            std::fs::read(directory.join(name)).expect("read"),
+            expected(800_000)
+        );
     }
 }
 
@@ -1042,12 +1388,21 @@ fn the_concurrency_limit_defaults_to_four_when_unset() {
     let manager = Manager::new(directory.path(), None, 0, 0);
     manager.set_fixture_root(&fixture.ca_der);
     let ids: Vec<String> = (0..7)
-        .map(|_| manager.start(&fixture.url("/file/400000?chunk=50000&delay=30"), None).expect("start"))
+        .map(|_| {
+            manager
+                .start(&fixture.url("/file/400000?chunk=50000&delay=30"), None)
+                .expect("start")
+        })
         .collect();
     let mut peak = 0;
     wait_until("all complete", || {
         let current = states(&manager, &ids);
-        peak = peak.max(current.iter().filter(|state| **state == State::Downloading).count());
+        peak = peak.max(
+            current
+                .iter()
+                .filter(|state| **state == State::Downloading)
+                .count(),
+        );
         current.iter().all(|state| *state == State::Completed)
     });
     assert_eq!(peak, 4);
@@ -1062,32 +1417,63 @@ fn files_over_the_size_limit_are_refused_before_and_while_streaming() {
     manager.set_fixture_root(&fixture.ca_der);
 
     // Announced up front: refused from the headers alone, nothing is created.
-    let announced = manager.start(&fixture.url("/file/200000"), None).expect("announced");
+    let announced = manager
+        .start(&fixture.url("/file/200000"), None)
+        .expect("announced");
     let info = wait_for_state(&manager, &announced, State::Failed);
     assert!(info.error.contains("larger"), "error {:?}", info.error);
     assert_eq!(info.received, 0);
-    let absurd = manager.start(&fixture.url("/file/10?declared=999999999999999"), None).expect("absurd");
-    assert!(wait_for_state(&manager, &absurd, State::Failed).error.contains("larger"));
-    assert!(directory.files().is_empty(), "files: {:?}", directory.files());
+    let absurd = manager
+        .start(&fixture.url("/file/10?declared=999999999999999"), None)
+        .expect("absurd");
+    assert!(wait_for_state(&manager, &absurd, State::Failed)
+        .error
+        .contains("larger"));
+    assert!(
+        directory.files().is_empty(),
+        "files: {:?}",
+        directory.files()
+    );
 
     // No Content-Length: the limit is enforced as bytes arrive and the file is removed.
     let streamed = manager
-        .start(&fixture.url("/file/400000?chunked=1&chunk=20000&delay=10"), None)
+        .start(
+            &fixture.url("/file/400000?chunked=1&chunk=20000&delay=10"),
+            None,
+        )
         .expect("streamed");
     let info = wait_for_state(&manager, &streamed, State::Failed);
     assert!(info.error.contains("larger"), "error {:?}", info.error);
     assert!(info.received <= (limit + 20_000) as i64 * 2);
-    assert!(directory.files().is_empty(), "files: {:?}", directory.files());
+    assert!(
+        directory.files().is_empty(),
+        "files: {:?}",
+        directory.files()
+    );
 
     // Exactly at the limit is fine, with or without a Content-Length.
-    let exact = manager.start(&fixture.url("/file/100000?cd=attachment%3B%20filename%3Dexact.bin"), None).expect("exact");
+    let exact = manager
+        .start(
+            &fixture.url("/file/100000?cd=attachment%3B%20filename%3Dexact.bin"),
+            None,
+        )
+        .expect("exact");
     wait_for_state(&manager, &exact, State::Completed);
     let chunked = manager
-        .start(&fixture.url("/file/100000?chunked=1&cd=attachment%3B%20filename%3Dchunked.bin"), None)
+        .start(
+            &fixture.url("/file/100000?chunked=1&cd=attachment%3B%20filename%3Dchunked.bin"),
+            None,
+        )
         .expect("chunked");
     wait_for_state(&manager, &chunked, State::Completed);
-    assert_eq!(std::fs::read(directory.join("exact.bin")).expect("read"), expected(100_000));
-    assert_eq!(std::fs::read(directory.join("chunked.bin")).expect("read"), expected(100_000));
+    assert_eq!(
+        std::fs::read(directory.join("exact.bin")).expect("read"),
+        expected(100_000)
+    );
+    assert_eq!(
+        std::fs::read(directory.join("chunked.bin")).expect("read"),
+        expected(100_000)
+    );
 }
 
 #[test]
@@ -1101,7 +1487,9 @@ fn too_many_unfinished_downloads_are_refused_but_finished_ones_do_not_count() {
     for _ in 0..100 {
         ids.push(manager.start(&slow, None).expect("within the limit"));
     }
-    let error = manager.start(&slow, None).expect_err("the 101st unfinished download");
+    let error = manager
+        .start(&slow, None)
+        .expect_err("the 101st unfinished download");
     assert!(error.contains("Too many"), "error {error:?}");
 
     // Cancelled entries no longer count as open.
@@ -1125,7 +1513,11 @@ fn a_huge_saved_list_is_trimmed_to_the_listing_limit() {
             )
         })
         .collect();
-    std::fs::write(&state, format!("{{\"version\":1,\"downloads\":[{}]}}", entries.join(","))).expect("write");
+    std::fs::write(
+        &state,
+        format!("{{\"version\":1,\"downloads\":[{}]}}", entries.join(",")),
+    )
+    .expect("write");
     let manager = persistent_manager(&fixture, &directory, &state);
     assert_eq!(manager.list_json().matches("\"id\":").count(), 1000);
     assert!(manager.info("id-0").is_some() && manager.info("id-999").is_some());
@@ -1135,7 +1527,10 @@ fn a_huge_saved_list_is_trimmed_to_the_listing_limit() {
     let oversized = TempDir::new("oversized-state");
     let big = oversized.join("downloads.json");
     std::fs::write(&big, vec![b' '; 9 * 1024 * 1024]).expect("write");
-    assert_eq!(persistent_manager(&fixture, &directory, &big).list_json(), "[]");
+    assert_eq!(
+        persistent_manager(&fixture, &directory, &big).list_json(),
+        "[]"
+    );
 }
 
 #[test]
@@ -1159,7 +1554,13 @@ fn navigation_responses_are_claimed_only_when_they_should_be_saved() {
     assert!(manager.claim_response(&url, 200, "text/html", "attachment"));
     let list = manager.list_json();
     assert_eq!(list.matches("\"id\":").count(), 2, "{list}");
-    wait_until("both downloads", || manager.list_json().matches("\"state\":\"completed\"").count() == 2);
+    wait_until("both downloads", || {
+        manager
+            .list_json()
+            .matches("\"state\":\"completed\"")
+            .count()
+            == 2
+    });
     let mut names = directory.files();
     names.sort();
     assert_eq!(names, ["claimed (1).bin", "claimed.bin"]);

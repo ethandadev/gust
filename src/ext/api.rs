@@ -18,7 +18,8 @@ use std::fmt::Write as _;
 use super::manifest::{normalize_ext_path, Manifest};
 use super::permissions::{lookup, Engine};
 
-pub const RUNTIME_STATE: &str = "No extension API is exposed to scripts yet: the statuses below describe the Rust \
+pub const RUNTIME_STATE: &str =
+    "No extension API is exposed to scripts yet: the statuses below describe the Rust \
 foundation in src/ext, not what a page can call. Binding it needs the hooks in docs/EXTENSIONS.md.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +103,11 @@ impl Namespace {
             };
         }
         let count = |s: ApiStatus| self.members.iter().filter(|m| m.status == s).count();
-        let (i, st, mi) = (count(ApiStatus::Implemented), count(ApiStatus::Stub), count(ApiStatus::Missing));
+        let (i, st, mi) = (
+            count(ApiStatus::Implemented),
+            count(ApiStatus::Stub),
+            count(ApiStatus::Missing),
+        );
         match (i, st, mi) {
             (_, 0, 0) => Rollup::Implemented,
             (0, 0, _) => Rollup::Missing,
@@ -113,13 +118,28 @@ impl Namespace {
 }
 
 const fn method(name: &'static str, status: ApiStatus, note: &'static str) -> Member {
-    Member { name, kind: MemberKind::Method, status, note }
+    Member {
+        name,
+        kind: MemberKind::Method,
+        status,
+        note,
+    }
 }
 const fn event(name: &'static str, status: ApiStatus, note: &'static str) -> Member {
-    Member { name, kind: MemberKind::Event, status, note }
+    Member {
+        name,
+        kind: MemberKind::Event,
+        status,
+        note,
+    }
 }
 const fn prop(name: &'static str, status: ApiStatus, note: &'static str) -> Member {
-    Member { name, kind: MemberKind::Property, status, note }
+    Member {
+        name,
+        kind: MemberKind::Property,
+        status,
+        note,
+    }
 }
 
 use ApiStatus::{Implemented as I, Missing as M, Stub as S};
@@ -133,7 +153,15 @@ const fn ns(
     members: &'static [Member],
     note: &'static str,
 ) -> Namespace {
-    Namespace { name, permission, availability, engine, status, members, note }
+    Namespace {
+        name,
+        permission,
+        availability,
+        engine,
+        status,
+        members,
+        note,
+    }
 }
 
 const BOTH: Availability = Availability::Both;
@@ -148,8 +176,16 @@ const STORAGE_AREA_MEMBERS: &[Member] = &[
     method("set", I, "all-or-nothing; quotas enforced"),
     method("remove", I, ""),
     method("clear", I, ""),
-    method("getBytesInUse", I, "Chrome only; Firefox has no getBytesInUse"),
-    event("onChanged", I, "change records are produced by StorageManager"),
+    method(
+        "getBytesInUse",
+        I,
+        "Chrome only; Firefox has no getBytesInUse",
+    ),
+    event(
+        "onChanged",
+        I,
+        "change records are produced by StorageManager",
+    ),
 ];
 
 const SESSION_MEMBERS: &[Member] = &[
@@ -158,12 +194,20 @@ const SESSION_MEMBERS: &[Member] = &[
     method("remove", I, ""),
     method("clear", I, ""),
     method("getBytesInUse", I, ""),
-    method("setAccessLevel", I, "content script access gated by StorageManager::authorize"),
+    method(
+        "setAccessLevel",
+        I,
+        "content script access gated by StorageManager::authorize",
+    ),
     event("onChanged", I, ""),
 ];
 
 const MANAGED_MEMBERS: &[Member] = &[
-    method("get", I, "always empty: there is no enterprise policy source"),
+    method(
+        "get",
+        I,
+        "always empty: there is no enterprise policy source",
+    ),
     method("getBytesInUse", I, ""),
     event("onChanged", S, "never fires"),
 ];
@@ -171,19 +215,39 @@ const MANAGED_MEMBERS: &[Member] = &[
 const RUNTIME_MEMBERS: &[Member] = &[
     method("sendMessage", I, "messaging::Router"),
     method("connect", I, "messaging::Router"),
-    method("getManifest", I, "Manifest model; needs JSON serialisation of the raw manifest"),
+    method(
+        "getManifest",
+        I,
+        "Manifest model; needs JSON serialisation of the raw manifest",
+    ),
     method("getURL", I, "api::extension_url"),
     method("getPlatformInfo", S, "canned: os=mac"),
     method("setUninstallURL", S, "accepted and ignored"),
     method("requestUpdateCheck", S, "always reports no_update"),
     method("openOptionsPage", M, "needs UI hook"),
     method("reload", M, "needs lifecycle hook"),
-    method("getBackgroundPage", M, "MV2; needs the background page's window object"),
+    method(
+        "getBackgroundPage",
+        M,
+        "MV2; needs the background page's window object",
+    ),
     method("getContexts", M, ""),
-    method("sendNativeMessage", M, "native messaging host launch is not planned"),
-    method("connectNative", M, "native messaging host launch is not planned"),
+    method(
+        "sendNativeMessage",
+        M,
+        "native messaging host launch is not planned",
+    ),
+    method(
+        "connectNative",
+        M,
+        "native messaging host launch is not planned",
+    ),
     prop("id", I, "extension id"),
-    prop("lastError", I, "set by the shim for the duration of a callback"),
+    prop(
+        "lastError",
+        I,
+        "set by the shim for the duration of a callback",
+    ),
     event("onMessage", I, ""),
     event("onConnect", I, ""),
     event("onMessageExternal", I, "externally_connectable policy"),
@@ -212,7 +276,11 @@ const PERMISSIONS_MEMBERS: &[Member] = &[
 ];
 
 const SCRIPTING_MEMBERS: &[Member] = &[
-    method("registerContentScripts", I, "content_scripts::ScriptRegistry"),
+    method(
+        "registerContentScripts",
+        I,
+        "content_scripts::ScriptRegistry",
+    ),
     method("unregisterContentScripts", I, ""),
     method("getRegisteredContentScripts", I, ""),
     method("updateContentScripts", I, ""),
@@ -223,8 +291,16 @@ const SCRIPTING_MEMBERS: &[Member] = &[
 
 const EXTENSION_MEMBERS: &[Member] = &[
     method("getURL", I, "legacy alias of runtime.getURL"),
-    method("isAllowedFileSchemeAccess", I, "PermissionState::file_access"),
-    method("isAllowedIncognitoAccess", I, "PermissionState::allowed_in_private"),
+    method(
+        "isAllowedFileSchemeAccess",
+        I,
+        "PermissionState::file_access",
+    ),
+    method(
+        "isAllowedIncognitoAccess",
+        I,
+        "PermissionState::allowed_in_private",
+    ),
     method("getBackgroundPage", M, ""),
     method("getViews", M, ""),
     prop("inIncognitoContext", S, "always false"),
@@ -250,7 +326,11 @@ const TABS_MEMBERS: &[Member] = &[
 ];
 
 const ACTION_MEMBERS: &[Member] = &[
-    method("setTitle", M, "manifest action is parsed; there is no toolbar UI"),
+    method(
+        "setTitle",
+        M,
+        "manifest action is parsed; there is no toolbar UI",
+    ),
     method("getTitle", M, ""),
     method("setIcon", M, ""),
     method("setPopup", M, ""),
@@ -265,7 +345,11 @@ const ACTION_MEMBERS: &[Member] = &[
 ];
 
 const DNR_MEMBERS: &[Member] = &[
-    method("updateDynamicRules", M, "rule engine not written; needs network hook"),
+    method(
+        "updateDynamicRules",
+        M,
+        "rule engine not written; needs network hook",
+    ),
     method("updateSessionRules", M, ""),
     method("getDynamicRules", M, ""),
     method("getEnabledRulesets", M, ""),
@@ -274,7 +358,11 @@ const DNR_MEMBERS: &[Member] = &[
 ];
 
 const WEBREQUEST_MEMBERS: &[Member] = &[
-    event("onBeforeRequest", M, "needs network hook; blocking handlers need a synchronous round trip"),
+    event(
+        "onBeforeRequest",
+        M,
+        "needs network hook; blocking handlers need a synchronous round trip",
+    ),
     event("onBeforeSendHeaders", M, ""),
     event("onHeadersReceived", M, ""),
     event("onCompleted", M, ""),
@@ -284,29 +372,165 @@ const WEBREQUEST_MEMBERS: &[Member] = &[
 /// Every namespace Gust knows about. The list is ordered: implemented work first, then the
 /// namespaces a typical extension asks for, then the long tail.
 pub const NAMESPACES: &[Namespace] = &[
-    ns("runtime", None, BOTH, ANY, I, RUNTIME_MEMBERS, "messaging, ids and URLs only"),
-    ns("storage.local", Some("storage"), BOTH, ANY, I, STORAGE_AREA_MEMBERS, "10 MiB quota unless unlimitedStorage"),
-    ns("storage.sync", Some("storage"), BOTH, ANY, I, STORAGE_AREA_MEMBERS, "sync quotas, but data never leaves the device"),
-    ns("storage.session", Some("storage"), BOTH, CHROME, I, SESSION_MEMBERS, "memory only; cleared at session end"),
-    ns("storage.managed", Some("storage"), BOTH, ANY, I, MANAGED_MEMBERS, "read-only and empty"),
+    ns(
+        "runtime",
+        None,
+        BOTH,
+        ANY,
+        I,
+        RUNTIME_MEMBERS,
+        "messaging, ids and URLs only",
+    ),
+    ns(
+        "storage.local",
+        Some("storage"),
+        BOTH,
+        ANY,
+        I,
+        STORAGE_AREA_MEMBERS,
+        "10 MiB quota unless unlimitedStorage",
+    ),
+    ns(
+        "storage.sync",
+        Some("storage"),
+        BOTH,
+        ANY,
+        I,
+        STORAGE_AREA_MEMBERS,
+        "sync quotas, but data never leaves the device",
+    ),
+    ns(
+        "storage.session",
+        Some("storage"),
+        BOTH,
+        CHROME,
+        I,
+        SESSION_MEMBERS,
+        "memory only; cleared at session end",
+    ),
+    ns(
+        "storage.managed",
+        Some("storage"),
+        BOTH,
+        ANY,
+        I,
+        MANAGED_MEMBERS,
+        "read-only and empty",
+    ),
     ns("i18n", None, BOTH, ANY, I, I18N_MEMBERS, ""),
     ns("permissions", None, BOTH, ANY, I, PERMISSIONS_MEMBERS, ""),
-    ns("scripting", Some("scripting"), MV3, ANY, I, SCRIPTING_MEMBERS, "registry done; programmatic injection missing"),
-    ns("extension", None, BOTH, ANY, I, EXTENSION_MEMBERS, "mostly deprecated"),
-    ns("tabs", Some("tabs"), BOTH, ANY, I, TABS_MEMBERS, "messaging only; no tab model"),
-    ns("action", None, MV3, ANY, M, ACTION_MEMBERS, "manifest parsed, no UI"),
-    ns("browserAction", None, MV2, ANY, M, ACTION_MEMBERS, "manifest parsed, no UI"),
+    ns(
+        "scripting",
+        Some("scripting"),
+        MV3,
+        ANY,
+        I,
+        SCRIPTING_MEMBERS,
+        "registry done; programmatic injection missing",
+    ),
+    ns(
+        "extension",
+        None,
+        BOTH,
+        ANY,
+        I,
+        EXTENSION_MEMBERS,
+        "mostly deprecated",
+    ),
+    ns(
+        "tabs",
+        Some("tabs"),
+        BOTH,
+        ANY,
+        I,
+        TABS_MEMBERS,
+        "messaging only; no tab model",
+    ),
+    ns(
+        "action",
+        None,
+        MV3,
+        ANY,
+        M,
+        ACTION_MEMBERS,
+        "manifest parsed, no UI",
+    ),
+    ns(
+        "browserAction",
+        None,
+        MV2,
+        ANY,
+        M,
+        ACTION_MEMBERS,
+        "manifest parsed, no UI",
+    ),
     ns("pageAction", None, MV2, ANY, M, &[], ""),
-    ns("declarativeNetRequest", Some("declarativeNetRequest"), BOTH, ANY, M, DNR_MEMBERS, "blocks content blockers"),
-    ns("webRequest", Some("webRequest"), BOTH, ANY, M, WEBREQUEST_MEMBERS, "blocks content blockers"),
-    ns("alarms", Some("alarms"), BOTH, ANY, M, &[], "pure scheduling logic; not written yet"),
-    ns("commands", None, BOTH, ANY, M, &[], "shortcuts are parsed and validated only"),
-    ns("contextMenus", Some("contextMenus"), BOTH, CHROME, M, &[], ""),
+    ns(
+        "declarativeNetRequest",
+        Some("declarativeNetRequest"),
+        BOTH,
+        ANY,
+        M,
+        DNR_MEMBERS,
+        "blocks content blockers",
+    ),
+    ns(
+        "webRequest",
+        Some("webRequest"),
+        BOTH,
+        ANY,
+        M,
+        WEBREQUEST_MEMBERS,
+        "blocks content blockers",
+    ),
+    ns(
+        "alarms",
+        Some("alarms"),
+        BOTH,
+        ANY,
+        M,
+        &[],
+        "pure scheduling logic; not written yet",
+    ),
+    ns(
+        "commands",
+        None,
+        BOTH,
+        ANY,
+        M,
+        &[],
+        "shortcuts are parsed and validated only",
+    ),
+    ns(
+        "contextMenus",
+        Some("contextMenus"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
     ns("menus", Some("menus"), BOTH, FIREFOX, M, &[], ""),
     ns("windows", None, BOTH, ANY, M, &[], ""),
-    ns("webNavigation", Some("webNavigation"), BOTH, ANY, M, &[], ""),
+    ns(
+        "webNavigation",
+        Some("webNavigation"),
+        BOTH,
+        ANY,
+        M,
+        &[],
+        "",
+    ),
     ns("cookies", Some("cookies"), BOTH, ANY, M, &[], ""),
-    ns("notifications", Some("notifications"), BOTH, ANY, M, &[], ""),
+    ns(
+        "notifications",
+        Some("notifications"),
+        BOTH,
+        ANY,
+        M,
+        &[],
+        "",
+    ),
     ns("history", Some("history"), BOTH, ANY, M, &[], ""),
     ns("bookmarks", Some("bookmarks"), BOTH, ANY, M, &[], ""),
     ns("downloads", Some("downloads"), BOTH, ANY, M, &[], ""),
@@ -317,7 +541,15 @@ pub const NAMESPACES: &[Namespace] = &[
     ns("sidePanel", Some("sidePanel"), MV3, CHROME, M, &[], ""),
     ns("sidebarAction", None, BOTH, FIREFOX, M, &[], ""),
     ns("omnibox", None, BOTH, ANY, M, &[], ""),
-    ns("devtools", None, BOTH, ANY, M, &[], "devtools.panels, inspectedWindow and network"),
+    ns(
+        "devtools",
+        None,
+        BOTH,
+        ANY,
+        M,
+        &[],
+        "devtools.panels, inspectedWindow and network",
+    ),
     ns("proxy", Some("proxy"), BOTH, ANY, M, &[], ""),
     ns("topSites", Some("topSites"), BOTH, ANY, M, &[], ""),
     ns("search", Some("search"), BOTH, ANY, M, &[], ""),
@@ -327,29 +559,117 @@ pub const NAMESPACES: &[Namespace] = &[
     ns("ttsEngine", Some("ttsEngine"), BOTH, CHROME, M, &[], ""),
     ns("theme", Some("theme"), BOTH, ANY, M, &[], ""),
     ns("privacy", Some("privacy"), BOTH, ANY, M, &[], ""),
-    ns("contentSettings", Some("contentSettings"), BOTH, CHROME, M, &[], ""),
-    ns("declarativeContent", Some("declarativeContent"), BOTH, CHROME, M, &[], ""),
+    ns(
+        "contentSettings",
+        Some("contentSettings"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
+    ns(
+        "declarativeContent",
+        Some("declarativeContent"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
     ns("pageCapture", Some("pageCapture"), BOTH, CHROME, M, &[], ""),
     ns("tabCapture", Some("tabCapture"), BOTH, CHROME, M, &[], ""),
-    ns("desktopCapture", Some("desktopCapture"), BOTH, CHROME, M, &[], ""),
+    ns(
+        "desktopCapture",
+        Some("desktopCapture"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
     ns("debugger", Some("debugger"), BOTH, CHROME, M, &[], ""),
     ns("printing", Some("printing"), BOTH, CHROME, M, &[], ""),
     ns("readingList", Some("readingList"), BOTH, CHROME, M, &[], ""),
-    ns("fontSettings", Some("fontSettings"), BOTH, CHROME, M, &[], ""),
+    ns(
+        "fontSettings",
+        Some("fontSettings"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
     ns("gcm", Some("gcm"), BOTH, CHROME, M, &[], ""),
     ns("power", Some("power"), BOTH, CHROME, M, &[], ""),
     ns("tabGroups", Some("tabGroups"), MV3, CHROME, M, &[], ""),
     ns("system.cpu", Some("system.cpu"), BOTH, CHROME, M, &[], ""),
-    ns("system.memory", Some("system.memory"), BOTH, CHROME, M, &[], ""),
-    ns("system.display", Some("system.display"), BOTH, CHROME, M, &[], ""),
-    ns("system.storage", Some("system.storage"), BOTH, CHROME, M, &[], ""),
+    ns(
+        "system.memory",
+        Some("system.memory"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
+    ns(
+        "system.display",
+        Some("system.display"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
+    ns(
+        "system.storage",
+        Some("system.storage"),
+        BOTH,
+        CHROME,
+        M,
+        &[],
+        "",
+    ),
     ns("userScripts", Some("userScripts"), BOTH, ANY, M, &[], ""),
     ns("dns", Some("dns"), BOTH, FIREFOX, M, &[], ""),
     ns("find", Some("find"), BOTH, FIREFOX, M, &[], ""),
-    ns("contextualIdentities", Some("contextualIdentities"), BOTH, FIREFOX, M, &[], ""),
-    ns("browserSettings", Some("browserSettings"), BOTH, FIREFOX, M, &[], ""),
-    ns("extensionTypes", None, BOTH, ANY, S, &[], "type definitions only; nothing to call"),
-    ns("events", None, BOTH, ANY, S, &[], "Event/Rule helper classes; the shim supplies addListener et al."),
+    ns(
+        "contextualIdentities",
+        Some("contextualIdentities"),
+        BOTH,
+        FIREFOX,
+        M,
+        &[],
+        "",
+    ),
+    ns(
+        "browserSettings",
+        Some("browserSettings"),
+        BOTH,
+        FIREFOX,
+        M,
+        &[],
+        "",
+    ),
+    ns(
+        "extensionTypes",
+        None,
+        BOTH,
+        ANY,
+        S,
+        &[],
+        "type definitions only; nothing to call",
+    ),
+    ns(
+        "events",
+        None,
+        BOTH,
+        ANY,
+        S,
+        &[],
+        "Event/Rule helper classes; the shim supplies addListener et al.",
+    ),
 ];
 
 pub fn find_namespace(name: &str) -> Option<&'static Namespace> {
@@ -358,13 +678,20 @@ pub fn find_namespace(name: &str) -> Option<&'static Namespace> {
 
 /// Permission name to the namespaces it unlocks, for the analysis below.
 fn namespaces_for_permission(permission: &str) -> Vec<&'static Namespace> {
-    let direct: Vec<&Namespace> = NAMESPACES.iter().filter(|n| n.permission == Some(permission)).collect();
+    let direct: Vec<&Namespace> = NAMESPACES
+        .iter()
+        .filter(|n| n.permission == Some(permission))
+        .collect();
     if !direct.is_empty() {
         return direct;
     }
     let alias = match permission {
-        "webRequestBlocking" | "webRequestAuthProvider" | "webRequestFilterResponse" => "webRequest",
-        "declarativeNetRequestWithHostAccess" | "declarativeNetRequestFeedback" => "declarativeNetRequest",
+        "webRequestBlocking" | "webRequestAuthProvider" | "webRequestFilterResponse" => {
+            "webRequest"
+        }
+        "declarativeNetRequestWithHostAccess" | "declarativeNetRequestFeedback" => {
+            "declarativeNetRequest"
+        }
         "downloads.open" => "downloads",
         "unlimitedStorage" | "activeTab" | "background" => return vec![],
         _ => return vec![],
@@ -428,7 +755,10 @@ impl CompatReport {
             self.count(Rollup::Stub),
             self.count(Rollup::Missing)
         );
-        let _ = writeln!(out, "| Namespace | Status | Members (impl/stub/missing) | Permission | Notes |");
+        let _ = writeln!(
+            out,
+            "| Namespace | Status | Members (impl/stub/missing) | Permission | Notes |"
+        );
         let _ = writeln!(out, "|---|---|---|---|---|");
         for r in &self.rows {
             let members = if r.implemented + r.stub + r.missing == 0 {
@@ -469,14 +799,24 @@ impl CompatReport {
     /// Per-member listing for one namespace, used by docs and by `gust ext compat`.
     pub fn members_markdown(namespace: &str) -> Option<String> {
         let n = find_namespace(namespace)?;
-        let mut out = format!("### `{}`\n\n| Member | Kind | Status | Notes |\n|---|---|---|---|\n", n.name);
+        let mut out = format!(
+            "### `{}`\n\n| Member | Kind | Status | Notes |\n|---|---|---|---|\n",
+            n.name
+        );
         for m in n.members {
             let kind = match m.kind {
                 MemberKind::Method => "method",
                 MemberKind::Event => "event",
                 MemberKind::Property => "property",
             };
-            let _ = writeln!(out, "| `{}` | {} | {} | {} |", m.name, kind, m.status.label(), if m.note.is_empty() { "-" } else { m.note });
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} |",
+                m.name,
+                kind,
+                m.status.label(),
+                if m.note.is_empty() { "-" } else { m.note }
+            );
         }
         Some(out)
     }
@@ -506,11 +846,26 @@ pub struct ExtensionCompat {
 
 /// Permissions whose absence makes the extension pointless rather than merely degraded.
 const CORE_PERMISSIONS: &[(&str, &str)] = &[
-    ("webRequestBlocking", "blocking webRequest handlers (needed by request blockers such as uBlock Origin on MV2)"),
-    ("declarativeNetRequest", "declarativeNetRequest rules (needed by MV3 content blockers)"),
-    ("declarativeNetRequestWithHostAccess", "declarativeNetRequest rules"),
-    ("proxy", "proxy configuration (needed by VPN and proxy extensions)"),
-    ("nativeMessaging", "native messaging (password managers, desktop integrations)"),
+    (
+        "webRequestBlocking",
+        "blocking webRequest handlers (needed by request blockers such as uBlock Origin on MV2)",
+    ),
+    (
+        "declarativeNetRequest",
+        "declarativeNetRequest rules (needed by MV3 content blockers)",
+    ),
+    (
+        "declarativeNetRequestWithHostAccess",
+        "declarativeNetRequest rules",
+    ),
+    (
+        "proxy",
+        "proxy configuration (needed by VPN and proxy extensions)",
+    ),
+    (
+        "nativeMessaging",
+        "native messaging (password managers, desktop integrations)",
+    ),
     ("debugger", "the debugger protocol"),
 ];
 
@@ -524,7 +879,9 @@ pub fn analyze_manifest(manifest: &Manifest) -> ExtensionCompat {
             if !optional {
                 blockers.push(format!("requires {what}, which Gust does not implement"));
             } else {
-                degraded.push(format!("optional permission \"{permission}\" ({what}) is not implemented"));
+                degraded.push(format!(
+                    "optional permission \"{permission}\" ({what}) is not implemented"
+                ));
             }
             return;
         }
@@ -534,16 +891,36 @@ pub fn analyze_manifest(manifest: &Manifest) -> ExtensionCompat {
         for n in namespaces_for_permission(permission) {
             match n.rollup() {
                 Rollup::Missing => {
-                    let msg = format!("chrome.{} is not implemented (permission \"{permission}\")", n.name);
-                    if optional { notes.push(format!("optional: {msg}")) } else { degraded.push(msg) }
+                    let msg = format!(
+                        "chrome.{} is not implemented (permission \"{permission}\")",
+                        n.name
+                    );
+                    if optional {
+                        notes.push(format!("optional: {msg}"))
+                    } else {
+                        degraded.push(msg)
+                    }
                 }
                 Rollup::Partial => {
-                    let missing: Vec<&str> = n.members.iter().filter(|m| m.status == M).map(|m| m.name).collect();
+                    let missing: Vec<&str> = n
+                        .members
+                        .iter()
+                        .filter(|m| m.status == M)
+                        .map(|m| m.name)
+                        .collect();
                     if missing.is_empty() {
                         continue; // stubs only: calls succeed with canned answers
                     }
-                    let msg = format!("chrome.{} is partial; missing: {}", n.name, missing.join(", "));
-                    if optional { notes.push(format!("optional: {msg}")) } else { degraded.push(msg) }
+                    let msg = format!(
+                        "chrome.{} is partial; missing: {}",
+                        n.name,
+                        missing.join(", ")
+                    );
+                    if optional {
+                        notes.push(format!("optional: {msg}"))
+                    } else {
+                        degraded.push(msg)
+                    }
                 }
                 _ => {}
             }
@@ -564,16 +941,27 @@ pub fn analyze_manifest(manifest: &Manifest) -> ExtensionCompat {
             notes.push("persistent background page: the host must keep it alive".into());
         }
     }
-    if manifest.content_scripts.iter().any(|c| c.world == super::manifest::World::Main) {
-        notes.push("a content script runs in the MAIN world; needs the main-world injection hook".into());
+    if manifest
+        .content_scripts
+        .iter()
+        .any(|c| c.world == super::manifest::World::Main)
+    {
+        notes.push(
+            "a content script runs in the MAIN world; needs the main-world injection hook".into(),
+        );
     }
     if let Some(action) = &manifest.action {
         if action.default_popup.is_some() {
             notes.push("toolbar popup needs the extension UI hook".into());
         }
     }
-    if !manifest.declarative_net_request_rulesets.is_empty() && !blockers.iter().any(|b| b.contains("declarativeNetRequest")) {
-        degraded.push("declarative_net_request rulesets are declared but the rule engine does not exist".into());
+    if !manifest.declarative_net_request_rulesets.is_empty()
+        && !blockers.iter().any(|b| b.contains("declarativeNetRequest"))
+    {
+        degraded.push(
+            "declarative_net_request rulesets are declared but the rule engine does not exist"
+                .into(),
+        );
     }
     for key in &manifest.unsupported_keys {
         degraded.push(format!("manifest key \"{key}\" is ignored"));
@@ -586,7 +974,12 @@ pub fn analyze_manifest(manifest: &Manifest) -> ExtensionCompat {
     } else {
         Verdict::LikelyWorks
     };
-    ExtensionCompat { verdict, blockers, degraded, notes }
+    ExtensionCompat {
+        verdict,
+        blockers,
+        degraded,
+        notes,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +992,11 @@ pub const EXTENSION_SCHEME: &str = "chrome-extension";
 
 /// `runtime.getURL(path)`.
 pub fn extension_url(ext_id: &str, path: &str) -> Result<String, String> {
-    if ext_id.is_empty() || !ext_id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '{' | '}')) {
+    if ext_id.is_empty()
+        || !ext_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '{' | '}'))
+    {
         return Err(format!("invalid extension id \"{ext_id}\""));
     }
     if path.is_empty() || path == "/" {
@@ -618,7 +1015,11 @@ pub fn resolve_extension_url(url: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("not a {EXTENSION_SCHEME}:// URL"))?;
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     let (id, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '{' | '}')) {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '{' | '}'))
+    {
         return Err("invalid extension id in URL".into());
     }
     if path.is_empty() {
@@ -683,10 +1084,18 @@ pub struct Param {
 }
 
 const fn req(name: &'static str, ty: ArgType) -> Param {
-    Param { name, ty, optional: false }
+    Param {
+        name,
+        ty,
+        optional: false,
+    }
 }
 const fn opt(name: &'static str, ty: ArgType) -> Param {
-    Param { name, ty, optional: true }
+    Param {
+        name,
+        ty,
+        optional: true,
+    }
 }
 
 /// Signature of a method, callback excluded.
@@ -697,26 +1106,104 @@ pub struct MethodSig {
 }
 
 pub const METHOD_SIGS: &[MethodSig] = &[
-    MethodSig { path: "runtime.sendMessage", params: &[opt("extensionId", ArgType::String), req("message", ArgType::Any), opt("options", ArgType::Object)] },
-    MethodSig { path: "runtime.connect", params: &[opt("extensionId", ArgType::String), opt("connectInfo", ArgType::Object)] },
-    MethodSig { path: "runtime.getURL", params: &[req("path", ArgType::String)] },
-    MethodSig { path: "runtime.getManifest", params: &[] },
-    MethodSig { path: "tabs.sendMessage", params: &[req("tabId", ArgType::Number), req("message", ArgType::Any), opt("options", ArgType::Object)] },
-    MethodSig { path: "tabs.connect", params: &[req("tabId", ArgType::Number), opt("connectInfo", ArgType::Object)] },
-    MethodSig { path: "storage.get", params: &[opt("keys", ArgType::Any)] },
-    MethodSig { path: "storage.set", params: &[req("items", ArgType::Object)] },
-    MethodSig { path: "storage.remove", params: &[req("keys", ArgType::Any)] },
-    MethodSig { path: "storage.clear", params: &[] },
-    MethodSig { path: "storage.getBytesInUse", params: &[opt("keys", ArgType::Any)] },
-    MethodSig { path: "i18n.getMessage", params: &[req("messageName", ArgType::String), opt("substitutions", ArgType::Any), opt("options", ArgType::Object)] },
-    MethodSig { path: "permissions.contains", params: &[req("permissions", ArgType::Object)] },
-    MethodSig { path: "permissions.getAll", params: &[] },
-    MethodSig { path: "permissions.request", params: &[req("permissions", ArgType::Object)] },
-    MethodSig { path: "permissions.remove", params: &[req("permissions", ArgType::Object)] },
-    MethodSig { path: "scripting.registerContentScripts", params: &[req("scripts", ArgType::Array)] },
-    MethodSig { path: "scripting.unregisterContentScripts", params: &[opt("filter", ArgType::Object)] },
-    MethodSig { path: "scripting.getRegisteredContentScripts", params: &[opt("filter", ArgType::Object)] },
-    MethodSig { path: "scripting.updateContentScripts", params: &[req("scripts", ArgType::Array)] },
+    MethodSig {
+        path: "runtime.sendMessage",
+        params: &[
+            opt("extensionId", ArgType::String),
+            req("message", ArgType::Any),
+            opt("options", ArgType::Object),
+        ],
+    },
+    MethodSig {
+        path: "runtime.connect",
+        params: &[
+            opt("extensionId", ArgType::String),
+            opt("connectInfo", ArgType::Object),
+        ],
+    },
+    MethodSig {
+        path: "runtime.getURL",
+        params: &[req("path", ArgType::String)],
+    },
+    MethodSig {
+        path: "runtime.getManifest",
+        params: &[],
+    },
+    MethodSig {
+        path: "tabs.sendMessage",
+        params: &[
+            req("tabId", ArgType::Number),
+            req("message", ArgType::Any),
+            opt("options", ArgType::Object),
+        ],
+    },
+    MethodSig {
+        path: "tabs.connect",
+        params: &[
+            req("tabId", ArgType::Number),
+            opt("connectInfo", ArgType::Object),
+        ],
+    },
+    MethodSig {
+        path: "storage.get",
+        params: &[opt("keys", ArgType::Any)],
+    },
+    MethodSig {
+        path: "storage.set",
+        params: &[req("items", ArgType::Object)],
+    },
+    MethodSig {
+        path: "storage.remove",
+        params: &[req("keys", ArgType::Any)],
+    },
+    MethodSig {
+        path: "storage.clear",
+        params: &[],
+    },
+    MethodSig {
+        path: "storage.getBytesInUse",
+        params: &[opt("keys", ArgType::Any)],
+    },
+    MethodSig {
+        path: "i18n.getMessage",
+        params: &[
+            req("messageName", ArgType::String),
+            opt("substitutions", ArgType::Any),
+            opt("options", ArgType::Object),
+        ],
+    },
+    MethodSig {
+        path: "permissions.contains",
+        params: &[req("permissions", ArgType::Object)],
+    },
+    MethodSig {
+        path: "permissions.getAll",
+        params: &[],
+    },
+    MethodSig {
+        path: "permissions.request",
+        params: &[req("permissions", ArgType::Object)],
+    },
+    MethodSig {
+        path: "permissions.remove",
+        params: &[req("permissions", ArgType::Object)],
+    },
+    MethodSig {
+        path: "scripting.registerContentScripts",
+        params: &[req("scripts", ArgType::Array)],
+    },
+    MethodSig {
+        path: "scripting.unregisterContentScripts",
+        params: &[opt("filter", ArgType::Object)],
+    },
+    MethodSig {
+        path: "scripting.getRegisteredContentScripts",
+        params: &[opt("filter", ArgType::Object)],
+    },
+    MethodSig {
+        path: "scripting.updateContentScripts",
+        params: &[req("scripts", ArgType::Array)],
+    },
 ];
 
 pub fn method_sig(path: &str) -> Option<&'static MethodSig> {
@@ -736,16 +1223,29 @@ pub enum ShimError {
     /// `browser.*` methods do not take callbacks.
     CallbackNotSupported,
     MissingArgument(&'static str),
-    TypeMismatch { param: &'static str, expected: ArgType, found: ArgKind },
+    TypeMismatch {
+        param: &'static str,
+        expected: ArgType,
+        found: ArgKind,
+    },
     TooManyArguments,
 }
 
 impl std::fmt::Display for ShimError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ShimError::CallbackNotSupported => f.write_str("browser.* methods return promises and do not accept a callback"),
-            ShimError::MissingArgument(p) => write!(f, "No matching signature: missing required argument \"{p}\""),
-            ShimError::TypeMismatch { param, expected, found } => {
+            ShimError::CallbackNotSupported => {
+                f.write_str("browser.* methods return promises and do not accept a callback")
+            }
+            ShimError::MissingArgument(p) => write!(
+                f,
+                "No matching signature: missing required argument \"{p}\""
+            ),
+            ShimError::TypeMismatch {
+                param,
+                expected,
+                found,
+            } => {
                 write!(f, "Error in invocation: argument \"{param}\" expected {expected:?}, got {found:?}")
             }
             ShimError::TooManyArguments => f.write_str("No matching signature: too many arguments"),
@@ -761,7 +1261,10 @@ impl std::error::Error for ShimError {}
 /// * `chrome.*` (either manifest version): a trailing function is the callback, otherwise a
 ///   Promise. Chrome MV2 would return `undefined` without a callback; Gust returns a Promise
 ///   there too, which is a harmless superset.
-pub fn decide_style(object: ApiObject, args: &[ArgKind]) -> Result<(CallStyle, Option<usize>), ShimError> {
+pub fn decide_style(
+    object: ApiObject,
+    args: &[ArgKind],
+) -> Result<(CallStyle, Option<usize>), ShimError> {
     let last_is_fn = args.last() == Some(&ArgKind::Function);
     match (object, last_is_fn) {
         (ApiObject::Browser, true) => Err(ShimError::CallbackNotSupported),
@@ -812,14 +1315,20 @@ pub fn resolve_args(params: &[Param], args: &[ArgKind]) -> Result<Vec<Option<usi
             } else {
                 bound.push(None);
             }
-        } else if kind_matches(param.ty, kind) || (param.ty == ArgType::Any && kind != ArgKind::Function) {
+        } else if kind_matches(param.ty, kind)
+            || (param.ty == ArgType::Any && kind != ArgKind::Function)
+        {
             bound.push(Some(next));
             next += 1;
         } else if kind == ArgKind::Undefined && param.ty == ArgType::Any {
             bound.push(Some(next));
             next += 1;
         } else {
-            return Err(ShimError::TypeMismatch { param: param.name, expected: param.ty, found: kind });
+            return Err(ShimError::TypeMismatch {
+                param: param.name,
+                expected: param.ty,
+                found: kind,
+            });
         }
     }
     if next < args.len() {
@@ -849,14 +1358,19 @@ pub enum ListenerAction {
     AwaitPromise,
 }
 
-pub fn classify_listener_return(ret: ListenerReturn, sent_response_synchronously: bool) -> ListenerAction {
+pub fn classify_listener_return(
+    ret: ListenerReturn,
+    sent_response_synchronously: bool,
+) -> ListenerAction {
     if sent_response_synchronously {
         return ListenerAction::DeclineNow; // already answered; nothing left to wait for
     }
     match ret {
         ListenerReturn::True => ListenerAction::AwaitSendResponse,
         ListenerReturn::Promise => ListenerAction::AwaitPromise,
-        ListenerReturn::Undefined | ListenerReturn::False | ListenerReturn::Other => ListenerAction::DeclineNow,
+        ListenerReturn::Undefined | ListenerReturn::False | ListenerReturn::Other => {
+            ListenerAction::DeclineNow
+        }
     }
 }
 
@@ -904,11 +1418,20 @@ mod tests {
         for n in NAMESPACES {
             assert!(seen.insert(n.name), "duplicate namespace {}", n.name);
             if let Some(p) = n.permission {
-                assert!(lookup(p).is_some(), "{}: permission {p} is not in the permission table", n.name);
+                assert!(
+                    lookup(p).is_some(),
+                    "{}: permission {p} is not in the permission table",
+                    n.name
+                );
             }
             let mut members = BTreeSet::new();
             for m in n.members {
-                assert!(members.insert(m.name), "duplicate member {}.{}", n.name, m.name);
+                assert!(
+                    members.insert(m.name),
+                    "duplicate member {}.{}",
+                    n.name,
+                    m.name
+                );
             }
         }
         assert!(NAMESPACES.len() > 50);
@@ -916,12 +1439,24 @@ mod tests {
 
     #[test]
     fn rollups() {
-        assert_eq!(find_namespace("storage.local").unwrap().rollup(), Rollup::Implemented);
+        assert_eq!(
+            find_namespace("storage.local").unwrap().rollup(),
+            Rollup::Implemented
+        );
         assert_eq!(find_namespace("runtime").unwrap().rollup(), Rollup::Partial);
-        assert_eq!(find_namespace("scripting").unwrap().rollup(), Rollup::Partial);
-        assert_eq!(find_namespace("webRequest").unwrap().rollup(), Rollup::Missing);
+        assert_eq!(
+            find_namespace("scripting").unwrap().rollup(),
+            Rollup::Partial
+        );
+        assert_eq!(
+            find_namespace("webRequest").unwrap().rollup(),
+            Rollup::Missing
+        );
         assert_eq!(find_namespace("cookies").unwrap().rollup(), Rollup::Missing);
-        assert_eq!(find_namespace("extensionTypes").unwrap().rollup(), Rollup::Stub);
+        assert_eq!(
+            find_namespace("extensionTypes").unwrap().rollup(),
+            Rollup::Stub
+        );
         assert!(find_namespace("nope").is_none());
     }
 
@@ -929,7 +1464,15 @@ mod tests {
     fn report_counts_add_up() {
         let report = generate_report();
         assert_eq!(report.rows.len(), NAMESPACES.len());
-        let total: usize = [Rollup::Implemented, Rollup::Partial, Rollup::Stub, Rollup::Missing].iter().map(|r| report.count(*r)).sum();
+        let total: usize = [
+            Rollup::Implemented,
+            Rollup::Partial,
+            Rollup::Stub,
+            Rollup::Missing,
+        ]
+        .iter()
+        .map(|r| report.count(*r))
+        .sum();
         assert_eq!(total, report.rows.len());
         assert!(report.count(Rollup::Implemented) >= 3);
         assert!(report.count(Rollup::Missing) >= 30);
@@ -968,7 +1511,10 @@ mod tests {
         assert!(c.notes.iter().any(|n| n.contains("service worker")));
         let c = analyze(r#""permissions":["storage","alarms"]"#, 3);
         assert_eq!(c.verdict, Verdict::Partial);
-        let c = analyze(r#""permissions":["storage","unlimitedStorage","activeTab"],"content_scripts":[{"matches":["<all_urls>"],"js":["c.js"]}]"#, 3);
+        let c = analyze(
+            r#""permissions":["storage","unlimitedStorage","activeTab"],"content_scripts":[{"matches":["<all_urls>"],"js":["c.js"]}]"#,
+            3,
+        );
         assert_eq!(c.verdict, Verdict::LikelyWorks);
         assert!(c.blockers.is_empty() && c.degraded.is_empty());
     }
@@ -982,7 +1528,10 @@ mod tests {
             2,
         );
         assert_eq!(ubo.verdict, Verdict::WillNotWork);
-        assert!(ubo.blockers.iter().any(|b| b.contains("blocking webRequest")));
+        assert!(ubo
+            .blockers
+            .iter()
+            .any(|b| b.contains("blocking webRequest")));
         assert!(ubo.degraded.iter().any(|d| d.contains("webNavigation")));
         assert!(ubo.degraded.iter().any(|d| d.contains("contextMenus")));
         // uBlock Origin Lite (MV3): declarativeNetRequest.
@@ -992,15 +1541,24 @@ mod tests {
             3,
         );
         assert_eq!(lite.verdict, Verdict::WillNotWork);
-        assert!(lite.blockers.iter().any(|b| b.contains("declarativeNetRequest")));
+        assert!(lite
+            .blockers
+            .iter()
+            .any(|b| b.contains("declarativeNetRequest")));
     }
 
     #[test]
     fn optional_core_permission_only_degrades() {
-        let c = analyze(r#""permissions":["storage"],"optional_permissions":["nativeMessaging","history"]"#, 3);
+        let c = analyze(
+            r#""permissions":["storage"],"optional_permissions":["nativeMessaging","history"]"#,
+            3,
+        );
         assert_eq!(c.verdict, Verdict::Partial);
         assert!(c.degraded.iter().any(|d| d.contains("nativeMessaging")));
-        assert!(c.notes.iter().any(|n| n.starts_with("optional:") && n.contains("history")));
+        assert!(c
+            .notes
+            .iter()
+            .any(|n| n.starts_with("optional:") && n.contains("history")));
     }
 
     #[test]
@@ -1016,11 +1574,27 @@ mod tests {
 
     #[test]
     fn permission_to_namespace_mapping() {
-        let names = |p: &str| namespaces_for_permission(p).iter().map(|n| n.name).collect::<Vec<_>>();
+        let names = |p: &str| {
+            namespaces_for_permission(p)
+                .iter()
+                .map(|n| n.name)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names("tabs"), ["tabs"]);
-        assert_eq!(names("storage"), ["storage.local", "storage.sync", "storage.session", "storage.managed"]);
+        assert_eq!(
+            names("storage"),
+            [
+                "storage.local",
+                "storage.sync",
+                "storage.session",
+                "storage.managed"
+            ]
+        );
         assert_eq!(names("webRequestBlocking"), ["webRequest"]);
-        assert_eq!(names("declarativeNetRequestFeedback"), ["declarativeNetRequest"]);
+        assert_eq!(
+            names("declarativeNetRequestFeedback"),
+            ["declarativeNetRequest"]
+        );
         assert!(names("activeTab").is_empty());
         assert!(names("nonsense").is_empty());
     }
@@ -1029,8 +1603,14 @@ mod tests {
 
     #[test]
     fn extension_urls() {
-        assert_eq!(extension_url("abc", "icons/a.png").unwrap(), "chrome-extension://abc/icons/a.png");
-        assert_eq!(extension_url("abc", "/icons/a.png").unwrap(), "chrome-extension://abc/icons/a.png");
+        assert_eq!(
+            extension_url("abc", "icons/a.png").unwrap(),
+            "chrome-extension://abc/icons/a.png"
+        );
+        assert_eq!(
+            extension_url("abc", "/icons/a.png").unwrap(),
+            "chrome-extension://abc/icons/a.png"
+        );
         assert_eq!(extension_url("abc", "").unwrap(), "chrome-extension://abc/");
         assert!(extension_url("abc", "../x").is_err());
         assert!(extension_url("", "x").is_err());
@@ -1039,13 +1619,29 @@ mod tests {
 
     #[test]
     fn resolving_extension_urls_is_traversal_safe() {
-        assert_eq!(resolve_extension_url("chrome-extension://abc/popup/p.html?x=1#y").unwrap(), ("abc".into(), "popup/p.html".into()));
-        assert_eq!(resolve_extension_url("chrome-extension://abc").unwrap(), ("abc".into(), String::new()));
-        assert_eq!(resolve_extension_url("chrome-extension://abc/").unwrap(), ("abc".into(), String::new()));
+        assert_eq!(
+            resolve_extension_url("chrome-extension://abc/popup/p.html?x=1#y").unwrap(),
+            ("abc".into(), "popup/p.html".into())
+        );
+        assert_eq!(
+            resolve_extension_url("chrome-extension://abc").unwrap(),
+            ("abc".into(), String::new())
+        );
+        assert_eq!(
+            resolve_extension_url("chrome-extension://abc/").unwrap(),
+            ("abc".into(), String::new())
+        );
         for bad in [
-            "chrome-extension://abc/../etc/passwd", "chrome-extension://abc/a/../../b", "chrome-extension://abc/%2e%2e/x",
-            "chrome-extension://abc//etc/passwd", "chrome-extension://abc/a\\b", "chrome-extension:///x", "https://abc/x",
-            "chrome-extension://a%2Fb/x", "chrome-extension://abc/a%2fb", "chrome-extension://abc/C:/x",
+            "chrome-extension://abc/../etc/passwd",
+            "chrome-extension://abc/a/../../b",
+            "chrome-extension://abc/%2e%2e/x",
+            "chrome-extension://abc//etc/passwd",
+            "chrome-extension://abc/a\\b",
+            "chrome-extension:///x",
+            "https://abc/x",
+            "chrome-extension://a%2Fb/x",
+            "chrome-extension://abc/a%2fb",
+            "chrome-extension://abc/C:/x",
         ] {
             assert!(resolve_extension_url(bad).is_err(), "{bad}");
         }
@@ -1053,19 +1649,40 @@ mod tests {
 
     // ---- shim ---------------------------------------------------------------------------------------
 
-    use ArgKind::{Array, Bool, Function, Null, Number, Object, Undefined};
     use ArgKind::String as Str;
+    use ArgKind::{Array, Bool, Function, Null, Number, Object, Undefined};
 
     #[test]
     fn call_style_selection() {
-        assert_eq!(decide_style(ApiObject::Chrome, &[Str, Function]).unwrap(), (CallStyle::Callback, Some(1)));
-        assert_eq!(decide_style(ApiObject::Chrome, &[Str]).unwrap(), (CallStyle::Promise, None));
-        assert_eq!(decide_style(ApiObject::Chrome, &[]).unwrap(), (CallStyle::Promise, None));
-        assert_eq!(decide_style(ApiObject::Chrome, &[Function]).unwrap(), (CallStyle::Callback, Some(0)));
-        assert_eq!(decide_style(ApiObject::Browser, &[Str]).unwrap(), (CallStyle::Promise, None));
-        assert_eq!(decide_style(ApiObject::Browser, &[Str, Function]), Err(ShimError::CallbackNotSupported));
+        assert_eq!(
+            decide_style(ApiObject::Chrome, &[Str, Function]).unwrap(),
+            (CallStyle::Callback, Some(1))
+        );
+        assert_eq!(
+            decide_style(ApiObject::Chrome, &[Str]).unwrap(),
+            (CallStyle::Promise, None)
+        );
+        assert_eq!(
+            decide_style(ApiObject::Chrome, &[]).unwrap(),
+            (CallStyle::Promise, None)
+        );
+        assert_eq!(
+            decide_style(ApiObject::Chrome, &[Function]).unwrap(),
+            (CallStyle::Callback, Some(0))
+        );
+        assert_eq!(
+            decide_style(ApiObject::Browser, &[Str]).unwrap(),
+            (CallStyle::Promise, None)
+        );
+        assert_eq!(
+            decide_style(ApiObject::Browser, &[Str, Function]),
+            Err(ShimError::CallbackNotSupported)
+        );
         // A function that is not last is not a callback; schema resolution will reject it.
-        assert_eq!(decide_style(ApiObject::Chrome, &[Function, Str]).unwrap(), (CallStyle::Promise, None));
+        assert_eq!(
+            decide_style(ApiObject::Chrome, &[Function, Str]).unwrap(),
+            (CallStyle::Promise, None)
+        );
     }
 
     fn bind(path: &str, args: &[ArgKind]) -> Result<Vec<Option<usize>>, ShimError> {
@@ -1074,16 +1691,46 @@ mod tests {
 
     #[test]
     fn send_message_optional_argument_shifting() {
-        assert_eq!(bind("runtime.sendMessage", &[Str]).unwrap(), [None, Some(0), None]);
-        assert_eq!(bind("runtime.sendMessage", &[Object]).unwrap(), [None, Some(0), None]);
-        assert_eq!(bind("runtime.sendMessage", &[Str, Object]).unwrap(), [Some(0), Some(1), None]);
-        assert_eq!(bind("runtime.sendMessage", &[Str, Object, Object]).unwrap(), [Some(0), Some(1), Some(2)]);
-        assert_eq!(bind("runtime.sendMessage", &[Object, Object]).unwrap(), [None, Some(0), Some(1)]);
-        assert_eq!(bind("runtime.sendMessage", &[Undefined, Object]).unwrap(), [None, Some(1), None]);
-        assert_eq!(bind("runtime.sendMessage", &[Null, Str]).unwrap(), [None, Some(1), None]);
-        assert_eq!(bind("runtime.sendMessage", &[Number]).unwrap(), [None, Some(0), None]);
-        assert!(matches!(bind("runtime.sendMessage", &[]), Err(ShimError::MissingArgument("message"))));
-        assert_eq!(bind("runtime.sendMessage", &[Str, Object, Object, Object]), Err(ShimError::TooManyArguments));
+        assert_eq!(
+            bind("runtime.sendMessage", &[Str]).unwrap(),
+            [None, Some(0), None]
+        );
+        assert_eq!(
+            bind("runtime.sendMessage", &[Object]).unwrap(),
+            [None, Some(0), None]
+        );
+        assert_eq!(
+            bind("runtime.sendMessage", &[Str, Object]).unwrap(),
+            [Some(0), Some(1), None]
+        );
+        assert_eq!(
+            bind("runtime.sendMessage", &[Str, Object, Object]).unwrap(),
+            [Some(0), Some(1), Some(2)]
+        );
+        assert_eq!(
+            bind("runtime.sendMessage", &[Object, Object]).unwrap(),
+            [None, Some(0), Some(1)]
+        );
+        assert_eq!(
+            bind("runtime.sendMessage", &[Undefined, Object]).unwrap(),
+            [None, Some(1), None]
+        );
+        assert_eq!(
+            bind("runtime.sendMessage", &[Null, Str]).unwrap(),
+            [None, Some(1), None]
+        );
+        assert_eq!(
+            bind("runtime.sendMessage", &[Number]).unwrap(),
+            [None, Some(0), None]
+        );
+        assert!(matches!(
+            bind("runtime.sendMessage", &[]),
+            Err(ShimError::MissingArgument("message"))
+        ));
+        assert_eq!(
+            bind("runtime.sendMessage", &[Str, Object, Object, Object]),
+            Err(ShimError::TooManyArguments)
+        );
     }
 
     #[test]
@@ -1094,22 +1741,55 @@ mod tests {
         assert_eq!(bind("storage.local.get", &[Object]).unwrap(), [Some(0)]);
         assert_eq!(bind("storage.local.get", &[Null]).unwrap(), [None]);
         assert_eq!(bind("storage.local.set", &[Object]).unwrap(), [Some(0)]);
-        assert!(matches!(bind("storage.local.set", &[Str]), Err(ShimError::TypeMismatch { param: "items", .. })));
-        assert!(matches!(bind("storage.local.set", &[]), Err(ShimError::MissingArgument("items"))));
-        assert_eq!(bind("storage.local.clear", &[]).unwrap(), Vec::<Option<usize>>::new());
-        assert_eq!(bind("storage.local.clear", &[Object]), Err(ShimError::TooManyArguments));
+        assert!(matches!(
+            bind("storage.local.set", &[Str]),
+            Err(ShimError::TypeMismatch { param: "items", .. })
+        ));
+        assert!(matches!(
+            bind("storage.local.set", &[]),
+            Err(ShimError::MissingArgument("items"))
+        ));
+        assert_eq!(
+            bind("storage.local.clear", &[]).unwrap(),
+            Vec::<Option<usize>>::new()
+        );
+        assert_eq!(
+            bind("storage.local.clear", &[Object]),
+            Err(ShimError::TooManyArguments)
+        );
     }
 
     #[test]
     fn required_type_checks() {
-        assert!(matches!(bind("tabs.sendMessage", &[Str, Object]), Err(ShimError::TypeMismatch { param: "tabId", .. })));
-        assert_eq!(bind("tabs.sendMessage", &[Number, Object]).unwrap(), [Some(0), Some(1), None]);
-        assert_eq!(bind("tabs.sendMessage", &[Number, Str, Object]).unwrap(), [Some(0), Some(1), Some(2)]);
-        assert!(matches!(bind("runtime.getURL", &[Number]), Err(ShimError::TypeMismatch { .. })));
+        assert!(matches!(
+            bind("tabs.sendMessage", &[Str, Object]),
+            Err(ShimError::TypeMismatch { param: "tabId", .. })
+        ));
+        assert_eq!(
+            bind("tabs.sendMessage", &[Number, Object]).unwrap(),
+            [Some(0), Some(1), None]
+        );
+        assert_eq!(
+            bind("tabs.sendMessage", &[Number, Str, Object]).unwrap(),
+            [Some(0), Some(1), Some(2)]
+        );
+        assert!(matches!(
+            bind("runtime.getURL", &[Number]),
+            Err(ShimError::TypeMismatch { .. })
+        ));
         // message: any accepts undefined when it is the only candidate.
-        assert_eq!(bind("runtime.sendMessage", &[Str, Undefined]).unwrap(), [Some(0), Some(1), None]);
-        assert_eq!(bind("i18n.getMessage", &[Str, Array]).unwrap(), [Some(0), Some(1), None]);
-        assert_eq!(bind("i18n.getMessage", &[Str, Str]).unwrap(), [Some(0), Some(1), None]);
+        assert_eq!(
+            bind("runtime.sendMessage", &[Str, Undefined]).unwrap(),
+            [Some(0), Some(1), None]
+        );
+        assert_eq!(
+            bind("i18n.getMessage", &[Str, Array]).unwrap(),
+            [Some(0), Some(1), None]
+        );
+        assert_eq!(
+            bind("i18n.getMessage", &[Str, Str]).unwrap(),
+            [Some(0), Some(1), None]
+        );
     }
 
     #[test]
@@ -1133,7 +1813,8 @@ mod tests {
                     ArgType::Bool => Bool,
                 })
                 .collect();
-            let bound = resolve_args(sig.params, &args).unwrap_or_else(|e| panic!("{}: {e}", sig.path));
+            let bound =
+                resolve_args(sig.params, &args).unwrap_or_else(|e| panic!("{}: {e}", sig.path));
             assert_eq!(bound.iter().flatten().count(), required, "{}", sig.path);
         }
     }
@@ -1153,12 +1834,21 @@ mod tests {
     #[test]
     fn reply_translation() {
         let value = ReplyOutcome::Response(Json::str("ok"));
-        assert_eq!(message_reply_to_js(ApiObject::Chrome, &value), JsResult::Value(Json::str("ok")));
-        assert_eq!(message_reply_to_js(ApiObject::Browser, &value), JsResult::Value(Json::str("ok")));
+        assert_eq!(
+            message_reply_to_js(ApiObject::Chrome, &value),
+            JsResult::Value(Json::str("ok"))
+        );
+        assert_eq!(
+            message_reply_to_js(ApiObject::Browser, &value),
+            JsResult::Value(Json::str("ok"))
+        );
         assert_eq!(
             message_reply_to_js(ApiObject::Chrome, &ReplyOutcome::NoResponse),
             JsResult::Error("The message port closed before a response was received.".into())
         );
-        assert_eq!(message_reply_to_js(ApiObject::Browser, &ReplyOutcome::NoResponse), JsResult::Undefined);
+        assert_eq!(
+            message_reply_to_js(ApiObject::Browser, &ReplyOutcome::NoResponse),
+            JsResult::Undefined
+        );
     }
 }

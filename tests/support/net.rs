@@ -2,9 +2,8 @@
 mod hardening;
 
 use super::{
-    NetError,
     fetch, fetch_inner, fetch_script, fetch_script_with_fixture_root, fetch_stylesheet,
-    fetch_subresource, fetch_with_fixture_root, BrowserSession, Request, Response,
+    fetch_subresource, fetch_with_fixture_root, BrowserSession, NetError, Request, Response,
 };
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -236,12 +235,16 @@ fn scripts_require_valid_same_origin_https_before_connecting() {
         "javascript:print(0)",
         "//127.0.0.1:9977/script.js",
     ] {
-        let error = fetch_script(document, src).expect_err("off-origin or invalid script URL").to_string();
+        let error = fetch_script(document, src)
+            .expect_err("off-origin or invalid script URL")
+            .to_string();
         assert!(error.contains("script URL must share"), "{src}: {error}");
     }
 
     for document in ["", "http://localhost/", "https://user@localhost/"] {
-        let error = fetch_script(document, "/script.js").expect_err("invalid document URL").to_string();
+        let error = fetch_script(document, "/script.js")
+            .expect_err("invalid document URL")
+            .to_string();
         assert!(error.contains("HTTPS document URL"), "{document}: {error}");
     }
 }
@@ -279,7 +282,9 @@ fn scripts_follow_same_origin_redirects_and_require_success_mime_utf8_and_size()
         ("oversized.js", "256 KiB"),
         ("large-compressed.js", "256 KiB"),
     ] {
-        let error = script(src).expect_err("script must be rejected").to_string();
+        let error = script(src)
+            .expect_err("script must be rejected")
+            .to_string();
         assert!(
             error.contains(detail),
             "{src}: expected {detail:?}, got {error:?}"
@@ -333,7 +338,9 @@ fn stylesheets_follow_same_origin_redirects_and_require_success_mime_utf8_and_si
         ),
         ("//127.0.0.1/main.css", "stylesheet URL must share"),
     ] {
-        let error = stylesheet(href).expect_err("stylesheet must be rejected").to_string();
+        let error = stylesheet(href)
+            .expect_err("stylesheet must be rejected")
+            .to_string();
         assert!(
             error.contains(detail),
             "{href}: expected {detail:?}, got {error:?}"

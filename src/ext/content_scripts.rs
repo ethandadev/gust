@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 
 use super::json::Json;
-use super::manifest::{normalize_ext_path, parse_content_script, ContentScript, Flavor, RunAt, World};
+use super::manifest::{
+    normalize_ext_path, parse_content_script, ContentScript, Flavor, RunAt, World,
+};
 use super::match_patterns::{parse_url, GlobSet, UrlParts};
 
 pub const MAX_DYNAMIC_SCRIPTS: usize = 1024;
@@ -34,7 +36,12 @@ pub struct FrameInfo {
 
 impl FrameInfo {
     pub fn top(url: &str) -> FrameInfo {
-        FrameInfo { url: url.to_string(), is_top_frame: true, initiator_url: None, is_private: false }
+        FrameInfo {
+            url: url.to_string(),
+            is_top_frame: true,
+            initiator_url: None,
+            is_private: false,
+        }
     }
     pub fn child(url: &str, parent_url: &str) -> FrameInfo {
         FrameInfo {
@@ -59,7 +66,11 @@ pub struct PlanContext<'a> {
 impl PlanContext<'static> {
     /// Everything allowed except private windows and file URLs; handy for tests.
     pub fn permissive() -> PlanContext<'static> {
-        PlanContext { host_access: &|_| true, file_access: false, allowed_in_private: false }
+        PlanContext {
+            host_access: &|_| true,
+            file_access: false,
+            allowed_in_private: false,
+        }
     }
 }
 
@@ -99,7 +110,9 @@ pub struct InjectionPlan {
 
 impl InjectionPlan {
     pub fn is_empty(&self) -> bool {
-        self.document_start.is_empty() && self.document_end.is_empty() && self.document_idle.is_empty()
+        self.document_start.is_empty()
+            && self.document_end.is_empty()
+            && self.document_idle.is_empty()
     }
 
     pub fn phase(&self, run_at: RunAt) -> &[Injection] {
@@ -116,12 +129,22 @@ impl InjectionPlan {
         let mut steps = Vec::new();
         for inj in phase {
             for file in &inj.css {
-                steps.push(Step { kind: StepKind::InsertCss, world: inj.world, file: file.clone(), script_index: inj.script_index });
+                steps.push(Step {
+                    kind: StepKind::InsertCss,
+                    world: inj.world,
+                    file: file.clone(),
+                    script_index: inj.script_index,
+                });
             }
         }
         for inj in phase {
             for file in &inj.js {
-                steps.push(Step { kind: StepKind::ExecuteJs, world: inj.world, file: file.clone(), script_index: inj.script_index });
+                steps.push(Step {
+                    kind: StepKind::ExecuteJs,
+                    world: inj.world,
+                    file: file.clone(),
+                    script_index: inj.script_index,
+                });
             }
         }
         steps
@@ -130,7 +153,11 @@ impl InjectionPlan {
     /// Every file the plan touches, deduplicated, for prefetching.
     pub fn files(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for run_at in [RunAt::DocumentStart, RunAt::DocumentEnd, RunAt::DocumentIdle] {
+        for run_at in [
+            RunAt::DocumentStart,
+            RunAt::DocumentEnd,
+            RunAt::DocumentIdle,
+        ] {
             for inj in self.phase(run_at) {
                 for f in inj.css.iter().chain(inj.js.iter()) {
                     if !out.contains(f) {
@@ -144,12 +171,18 @@ impl InjectionPlan {
 }
 
 /// Which URL a script is matched against for this frame, if any.
-fn effective_match_url(script: &ContentScript, frame: &UrlParts, initiator: Option<&UrlParts>) -> Option<UrlParts> {
+fn effective_match_url(
+    script: &ContentScript,
+    frame: &UrlParts,
+    initiator: Option<&UrlParts>,
+) -> Option<UrlParts> {
     if frame.is_hierarchical() {
         return Some(frame.clone());
     }
-    let is_about_blank_like = frame.scheme == "about" && (frame.path_and_query == "blank" || frame.path_and_query == "srcdoc");
-    let allowed = script.match_origin_as_fallback || (script.match_about_blank && is_about_blank_like);
+    let is_about_blank_like = frame.scheme == "about"
+        && (frame.path_and_query == "blank" || frame.path_and_query == "srcdoc");
+    let allowed =
+        script.match_origin_as_fallback || (script.match_about_blank && is_about_blank_like);
     if !allowed {
         return None;
     }
@@ -163,10 +196,12 @@ pub fn script_matches(script: &ContentScript, url: &UrlParts) -> bool {
     if script.exclude_matches.iter().any(|p| p.matches(url)) {
         return false;
     }
-    if !script.include_globs.is_empty() && !GlobSet::new(&script.include_globs).any_match(&url.spec) {
+    if !script.include_globs.is_empty() && !GlobSet::new(&script.include_globs).any_match(&url.spec)
+    {
         return false;
     }
-    if !script.exclude_globs.is_empty() && GlobSet::new(&script.exclude_globs).any_match(&url.spec) {
+    if !script.exclude_globs.is_empty() && GlobSet::new(&script.exclude_globs).any_match(&url.spec)
+    {
         return false;
     }
     true
@@ -181,14 +216,18 @@ where
     if frame.is_private && !ctx.allowed_in_private {
         return result;
     }
-    let Some(frame_url) = parse_url(&frame.url) else { return result };
+    let Some(frame_url) = parse_url(&frame.url) else {
+        return result;
+    };
     let initiator = frame.initiator_url.as_deref().and_then(parse_url);
 
     for (index, script) in scripts.into_iter().enumerate() {
         if !frame.is_top_frame && !script.all_frames {
             continue;
         }
-        let Some(url) = effective_match_url(script, &frame_url, initiator.as_ref()) else { continue };
+        let Some(url) = effective_match_url(script, &frame_url, initiator.as_ref()) else {
+            continue;
+        };
         if url.scheme == "file" && !ctx.file_access {
             continue;
         }
@@ -246,7 +285,11 @@ fn valid_script_id(id: &str) -> bool {
 }
 
 /// Translate a `RegisteredContentScript` object to the manifest representation and parse it.
-fn script_from_api(value: &Json, flavor: Flavor, existing: Option<&ContentScript>) -> Result<ContentScript, ScriptingError> {
+fn script_from_api(
+    value: &Json,
+    flavor: Flavor,
+    existing: Option<&ContentScript>,
+) -> Result<ContentScript, ScriptingError> {
     let Some(obj) = value.as_object() else {
         return serr("Invalid script: expected an object");
     };
@@ -255,9 +298,13 @@ fn script_from_api(value: &Json, flavor: Flavor, existing: Option<&ContentScript
         Some(id) => return serr(format!("Invalid id '{id}': ids must be non-empty, at most {MAX_SCRIPT_ID_CHARS} characters, and not start with '_'")),
         None => return serr("Invalid script: missing string 'id'"),
     };
-    let mut manifest_form: BTreeMap<String, Json> = existing.map(script_to_manifest_object).unwrap_or_default();
+    let mut manifest_form: BTreeMap<String, Json> =
+        existing.map(script_to_manifest_object).unwrap_or_default();
     for key in obj.keys() {
-        if key != "id" && key != "persistAcrossSessions" && !API_KEYS.iter().any(|(api, _)| api == key) {
+        if key != "id"
+            && key != "persistAcrossSessions"
+            && !API_KEYS.iter().any(|(api, _)| api == key)
+        {
             return serr(format!("Unexpected property '{key}' in script '{id}'"));
         }
     }
@@ -283,7 +330,10 @@ fn script_to_manifest_object(script: &ContentScript) -> BTreeMap<String, Json> {
     m.insert("js".into(), strings(&script.js));
     m.insert("css".into(), strings(&script.css));
     m.insert("all_frames".into(), Json::Bool(script.all_frames));
-    m.insert("match_origin_as_fallback".into(), Json::Bool(script.match_origin_as_fallback));
+    m.insert(
+        "match_origin_as_fallback".into(),
+        Json::Bool(script.match_origin_as_fallback),
+    );
     m.insert("run_at".into(), Json::str(script.run_at.as_str()));
     m.insert(
         "world".into(),
@@ -316,7 +366,9 @@ impl ScriptRegistry {
     }
 
     fn position(&self, id: &str) -> Option<usize> {
-        self.scripts.iter().position(|s| s.id.as_deref() == Some(id))
+        self.scripts
+            .iter()
+            .position(|s| s.id.as_deref() == Some(id))
     }
 
     /// `scripting.registerContentScripts(scripts)`.
@@ -325,19 +377,28 @@ impl ScriptRegistry {
             return serr("Invalid argument: expected an array of scripts");
         };
         if self.scripts.len() + list.len() > MAX_DYNAMIC_SCRIPTS {
-            return serr(format!("Too many registered scripts (limit {MAX_DYNAMIC_SCRIPTS})"));
+            return serr(format!(
+                "Too many registered scripts (limit {MAX_DYNAMIC_SCRIPTS})"
+            ));
         }
         let mut staged: Vec<(ContentScript, bool)> = Vec::new();
         for item in list {
             let script = script_from_api(item, flavor, None)?;
             let id = script.id.clone().unwrap_or_default();
             if script.js.is_empty() && script.css.is_empty() {
-                return serr(format!("Script '{id}' must specify at least one of 'js' or 'css'"));
+                return serr(format!(
+                    "Script '{id}' must specify at least one of 'js' or 'css'"
+                ));
             }
-            if self.position(&id).is_some() || staged.iter().any(|(s, _)| s.id.as_deref() == Some(&id)) {
+            if self.position(&id).is_some()
+                || staged.iter().any(|(s, _)| s.id.as_deref() == Some(&id))
+            {
                 return serr(format!("Duplicate script ID '{id}'"));
             }
-            let persist = item.get("persistAcrossSessions").and_then(Json::as_bool).unwrap_or(true);
+            let persist = item
+                .get("persistAcrossSessions")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
             staged.push((script, persist));
         }
         for (script, persist) in staged {
@@ -356,7 +417,9 @@ impl ScriptRegistry {
         for item in list {
             let id = item.get("id").and_then(Json::as_str).unwrap_or("");
             let Some(index) = self.position(id) else {
-                return serr(format!("Content script with ID '{id}' does not exist or is not fully registered"));
+                return serr(format!(
+                    "Content script with ID '{id}' does not exist or is not fully registered"
+                ));
             };
             let script = script_from_api(item, flavor, Some(&self.scripts[index]))?;
             let persist = item.get("persistAcrossSessions").and_then(Json::as_bool);
@@ -405,7 +468,12 @@ impl ScriptRegistry {
 
     /// Scripts to restore on the next browser session.
     pub fn persistent_scripts(&self) -> Vec<&ContentScript> {
-        self.scripts.iter().zip(&self.persistent).filter(|(_, p)| **p).map(|(s, _)| s).collect()
+        self.scripts
+            .iter()
+            .zip(&self.persistent)
+            .filter(|(_, p)| **p)
+            .map(|(s, _)| s)
+            .collect()
     }
 
     /// Drop everything that was not registered with `persistAcrossSessions`.
@@ -429,7 +497,9 @@ mod tests {
     use crate::ext::manifest::Manifest;
 
     fn scripts(json_scripts: &str) -> Vec<ContentScript> {
-        let text = format!(r#"{{"manifest_version":3,"name":"t","version":"1","content_scripts":{json_scripts}}}"#);
+        let text = format!(
+            r#"{{"manifest_version":3,"name":"t","version":"1","content_scripts":{json_scripts}}}"#
+        );
         Manifest::parse_str(&text).unwrap().content_scripts
     }
 
@@ -438,7 +508,10 @@ mod tests {
     }
 
     fn files(plan: &InjectionPlan, run_at: RunAt) -> Vec<String> {
-        plan.phase(run_at).iter().flat_map(|i| i.js.iter().chain(i.css.iter()).cloned()).collect()
+        plan.phase(run_at)
+            .iter()
+            .flat_map(|i| i.js.iter().chain(i.css.iter()).cloned())
+            .collect()
     }
 
     #[test]
@@ -465,7 +538,10 @@ mod tests {
             r#"[{"matches":["<all_urls>"],"js":["a.js","b.js"]},{"matches":["<all_urls>"],"js":["c.js"]},{"matches":["https://x.com/*"],"js":["d.js"]}]"#,
         );
         let plan = run(&s, &FrameInfo::top("https://x.com/"));
-        assert_eq!(files(&plan, RunAt::DocumentIdle), ["a.js", "b.js", "c.js", "d.js"]);
+        assert_eq!(
+            files(&plan, RunAt::DocumentIdle),
+            ["a.js", "b.js", "c.js", "d.js"]
+        );
         assert_eq!(plan.files(), ["a.js", "b.js", "c.js", "d.js"]);
     }
 
@@ -476,7 +552,8 @@ mod tests {
         );
         let plan = run(&s, &FrameInfo::top("https://x.com/"));
         let steps = plan.steps(RunAt::DocumentIdle);
-        let order: Vec<(StepKind, &str)> = steps.iter().map(|s| (s.kind, s.file.as_str())).collect();
+        let order: Vec<(StepKind, &str)> =
+            steps.iter().map(|s| (s.kind, s.file.as_str())).collect();
         assert_eq!(
             order,
             [
@@ -517,10 +594,15 @@ mod tests {
 
     #[test]
     fn all_frames_flag() {
-        let s = scripts(r#"[{"matches":["<all_urls>"],"js":["top.js"]},{"matches":["<all_urls>"],"js":["all.js"],"all_frames":true}]"#);
+        let s = scripts(
+            r#"[{"matches":["<all_urls>"],"js":["top.js"]},{"matches":["<all_urls>"],"js":["all.js"],"all_frames":true}]"#,
+        );
         let child = FrameInfo::child("https://ads.com/f", "https://a.com/");
         assert_eq!(run(&s, &child).files(), ["all.js"]);
-        assert_eq!(run(&s, &FrameInfo::top("https://a.com/")).files(), ["top.js", "all.js"]);
+        assert_eq!(
+            run(&s, &FrameInfo::top("https://a.com/")).files(),
+            ["top.js", "all.js"]
+        );
     }
 
     #[test]
@@ -529,32 +611,67 @@ mod tests {
         // An a.com page embedding a foreign frame: the foreign frame does not match.
         assert!(run(&s, &FrameInfo::child("https://evil.com/", "https://a.com/")).is_empty());
         // A foreign page embedding an a.com frame: the frame matches.
-        assert_eq!(run(&s, &FrameInfo::child("https://a.com/frame", "https://evil.com/")).files(), ["x.js"]);
+        assert_eq!(
+            run(
+                &s,
+                &FrameInfo::child("https://a.com/frame", "https://evil.com/")
+            )
+            .files(),
+            ["x.js"]
+        );
     }
 
     #[test]
     fn about_blank_frames() {
         let plain = scripts(r#"[{"matches":["https://a.com/*"],"js":["x.js"],"all_frames":true}]"#);
-        let blank = scripts(r#"[{"matches":["https://a.com/*"],"js":["x.js"],"all_frames":true,"match_about_blank":true}]"#);
+        let blank = scripts(
+            r#"[{"matches":["https://a.com/*"],"js":["x.js"],"all_frames":true,"match_about_blank":true}]"#,
+        );
         let frame = FrameInfo::child("about:blank", "https://a.com/page");
         assert!(run(&plain, &frame).is_empty());
         assert_eq!(run(&blank, &frame).files(), ["x.js"]);
         // The initiator, not the frame, decides.
         assert!(run(&blank, &FrameInfo::child("about:blank", "https://b.com/")).is_empty());
-        assert_eq!(run(&blank, &FrameInfo::child("about:srcdoc", "https://a.com/")).files(), ["x.js"]);
+        assert_eq!(
+            run(&blank, &FrameInfo::child("about:srcdoc", "https://a.com/")).files(),
+            ["x.js"]
+        );
         // match_about_blank does not extend to data: URLs.
-        assert!(run(&blank, &FrameInfo::child("data:text/html,hi", "https://a.com/")).is_empty());
+        assert!(run(
+            &blank,
+            &FrameInfo::child("data:text/html,hi", "https://a.com/")
+        )
+        .is_empty());
         // No initiator, no match.
-        let orphan = FrameInfo { url: "about:blank".into(), is_top_frame: true, initiator_url: None, is_private: false };
+        let orphan = FrameInfo {
+            url: "about:blank".into(),
+            is_top_frame: true,
+            initiator_url: None,
+            is_private: false,
+        };
         assert!(run(&blank, &orphan).is_empty());
     }
 
     #[test]
     fn match_origin_as_fallback_covers_opaque_urls() {
-        let s = scripts(r#"[{"matches":["https://a.com/*"],"js":["x.js"],"all_frames":true,"match_origin_as_fallback":true}]"#);
-        for url in ["about:blank", "data:text/html,hi", "blob:https://a.com/uuid", "about:srcdoc"] {
-            assert_eq!(run(&s, &FrameInfo::child(url, "https://a.com/p")).files(), ["x.js"], "{url}");
-            assert!(run(&s, &FrameInfo::child(url, "https://b.com/p")).is_empty(), "{url}");
+        let s = scripts(
+            r#"[{"matches":["https://a.com/*"],"js":["x.js"],"all_frames":true,"match_origin_as_fallback":true}]"#,
+        );
+        for url in [
+            "about:blank",
+            "data:text/html,hi",
+            "blob:https://a.com/uuid",
+            "about:srcdoc",
+        ] {
+            assert_eq!(
+                run(&s, &FrameInfo::child(url, "https://a.com/p")).files(),
+                ["x.js"],
+                "{url}"
+            );
+            assert!(
+                run(&s, &FrameInfo::child(url, "https://b.com/p")).is_empty(),
+                "{url}"
+            );
         }
         // Initiator that is itself opaque never matches.
         assert!(run(&s, &FrameInfo::child("about:blank", "about:blank")).is_empty());
@@ -565,7 +682,12 @@ mod tests {
     #[test]
     fn javascript_and_other_schemes_never_match() {
         let s = scripts(r#"[{"matches":["<all_urls>"],"js":["x.js"],"all_frames":true}]"#);
-        for url in ["javascript:alert(1)", "chrome://settings", "view-source:https://a.com/", "about:config"] {
+        for url in [
+            "javascript:alert(1)",
+            "chrome://settings",
+            "view-source:https://a.com/",
+            "about:config",
+        ] {
             assert!(run(&s, &FrameInfo::top(url)).is_empty(), "{url}");
         }
     }
@@ -575,7 +697,11 @@ mod tests {
         let s = scripts(r#"[{"matches":["file:///*"],"js":["x.js"]}]"#);
         let frame = FrameInfo::top("file:///Users/me/a.html");
         assert!(run(&s, &frame).is_empty());
-        let ctx = PlanContext { host_access: &|_| true, file_access: true, allowed_in_private: false };
+        let ctx = PlanContext {
+            host_access: &|_| true,
+            file_access: true,
+            allowed_in_private: false,
+        };
         assert_eq!(plan(&s, &frame, &ctx).files(), ["x.js"]);
     }
 
@@ -585,19 +711,35 @@ mod tests {
         let mut frame = FrameInfo::top("https://a.com/");
         frame.is_private = true;
         assert!(run(&s, &frame).is_empty());
-        let ctx = PlanContext { host_access: &|_| true, file_access: false, allowed_in_private: true };
+        let ctx = PlanContext {
+            host_access: &|_| true,
+            file_access: false,
+            allowed_in_private: true,
+        };
         assert_eq!(plan(&s, &frame, &ctx).files(), ["x.js"]);
     }
 
     #[test]
     fn host_access_gate_applies_to_the_matched_url() {
-        let s = scripts(r#"[{"matches":["<all_urls>"],"js":["x.js"],"all_frames":true,"match_about_blank":true}]"#);
+        let s = scripts(
+            r#"[{"matches":["<all_urls>"],"js":["x.js"],"all_frames":true,"match_about_blank":true}]"#,
+        );
         let only_a = |u: &UrlParts| u.host == "a.com";
-        let ctx = PlanContext { host_access: &only_a, file_access: false, allowed_in_private: false };
-        assert_eq!(plan(&s, &FrameInfo::top("https://a.com/"), &ctx).files(), ["x.js"]);
+        let ctx = PlanContext {
+            host_access: &only_a,
+            file_access: false,
+            allowed_in_private: false,
+        };
+        assert_eq!(
+            plan(&s, &FrameInfo::top("https://a.com/"), &ctx).files(),
+            ["x.js"]
+        );
         assert!(plan(&s, &FrameInfo::top("https://b.com/"), &ctx).is_empty());
         // about:blank is gated on the initiator's host.
-        assert_eq!(plan(&s, &FrameInfo::child("about:blank", "https://a.com/"), &ctx).files(), ["x.js"]);
+        assert_eq!(
+            plan(&s, &FrameInfo::child("about:blank", "https://a.com/"), &ctx).files(),
+            ["x.js"]
+        );
         assert!(plan(&s, &FrameInfo::child("about:blank", "https://b.com/"), &ctx).is_empty());
     }
 
@@ -605,8 +747,13 @@ mod tests {
     fn empty_script_list_and_plan_helpers() {
         let none: Vec<ContentScript> = vec![];
         assert!(run(&none, &FrameInfo::top("https://a.com/")).is_empty());
-        let s = scripts(r#"[{"matches":["<all_urls>"],"css":["a.css"],"js":["a.js"]},{"matches":["<all_urls>"],"css":["a.css"]}]"#);
-        assert_eq!(run(&s, &FrameInfo::top("https://a.com/")).files(), ["a.css", "a.js"]);
+        let s = scripts(
+            r#"[{"matches":["<all_urls>"],"css":["a.css"],"js":["a.js"]},{"matches":["<all_urls>"],"css":["a.css"]}]"#,
+        );
+        assert_eq!(
+            run(&s, &FrameInfo::top("https://a.com/")).files(),
+            ["a.css", "a.js"]
+        );
     }
 
     // ---- Registry -----------------------------------------------------------------
@@ -647,10 +794,16 @@ mod tests {
     fn register_is_atomic_and_validated() {
         let mut reg = ScriptRegistry::new();
         let ok = r#"{"id":"a","matches":["<all_urls>"],"js":["a.js"]}"#;
-        reg.register(&reg_json(&format!("[{ok}]")), Flavor::Chrome).unwrap();
+        reg.register(&reg_json(&format!("[{ok}]")), Flavor::Chrome)
+            .unwrap();
         // Duplicate against existing: nothing from the batch is added.
         let err = reg
-            .register(&reg_json(&format!(r#"[{{"id":"new","matches":["<all_urls>"],"js":["n.js"]}},{ok}]"#)), Flavor::Chrome)
+            .register(
+                &reg_json(&format!(
+                    r#"[{{"id":"new","matches":["<all_urls>"],"js":["n.js"]}},{ok}]"#
+                )),
+                Flavor::Chrome,
+            )
             .unwrap_err();
         assert!(err.0.contains("Duplicate script ID 'a'"));
         assert_eq!(reg.len(), 1);
@@ -660,15 +813,36 @@ mod tests {
         assert_eq!(reg.len(), 1);
 
         for (bad, needle) in [
-            (r#"[{"matches":["<all_urls>"],"js":["a.js"]}]"#, "missing string 'id'"),
-            (r#"[{"id":"_x","matches":["<all_urls>"],"js":["a.js"]}]"#, "Invalid id"),
-            (r#"[{"id":"","matches":["<all_urls>"],"js":["a.js"]}]"#, "Invalid id"),
+            (
+                r#"[{"matches":["<all_urls>"],"js":["a.js"]}]"#,
+                "missing string 'id'",
+            ),
+            (
+                r#"[{"id":"_x","matches":["<all_urls>"],"js":["a.js"]}]"#,
+                "Invalid id",
+            ),
+            (
+                r#"[{"id":"","matches":["<all_urls>"],"js":["a.js"]}]"#,
+                "Invalid id",
+            ),
             (r#"[{"id":"y","js":["a.js"]}]"#, "matches"),
             (r#"[{"id":"y","matches":["<all_urls>"]}]"#, "at least one"),
-            (r#"[{"id":"y","matches":["bad"],"js":["a.js"]}]"#, "matches[0]"),
-            (r#"[{"id":"y","matches":["<all_urls>"],"js":["../a.js"]}]"#, "js[0]"),
-            (r#"[{"id":"y","matches":["<all_urls>"],"js":["a.js"],"include_globs":["*"]}]"#, "Unexpected property"),
-            (r#"[{"id":"y","matches":["<all_urls>"],"js":["a.js"],"runAt":"later"}]"#, "run_at"),
+            (
+                r#"[{"id":"y","matches":["bad"],"js":["a.js"]}]"#,
+                "matches[0]",
+            ),
+            (
+                r#"[{"id":"y","matches":["<all_urls>"],"js":["../a.js"]}]"#,
+                "js[0]",
+            ),
+            (
+                r#"[{"id":"y","matches":["<all_urls>"],"js":["a.js"],"include_globs":["*"]}]"#,
+                "Unexpected property",
+            ),
+            (
+                r#"[{"id":"y","matches":["<all_urls>"],"js":["a.js"],"runAt":"later"}]"#,
+                "run_at",
+            ),
             (r#"{"id":"y"}"#, "array"),
             (r#"[1]"#, "expected an object"),
         ] {
@@ -684,7 +858,9 @@ mod tests {
         let items: Vec<String> = (0..MAX_DYNAMIC_SCRIPTS + 1)
             .map(|i| format!(r#"{{"id":"s{i}","matches":["<all_urls>"],"js":["a.js"]}}"#))
             .collect();
-        let e = reg.register(&reg_json(&format!("[{}]", items.join(","))), Flavor::Chrome).unwrap_err();
+        let e = reg
+            .register(&reg_json(&format!("[{}]", items.join(","))), Flavor::Chrome)
+            .unwrap_err();
         assert!(e.0.contains("Too many"));
         assert_eq!(reg.len(), 0);
     }
@@ -697,25 +873,42 @@ mod tests {
             Flavor::Chrome,
         )
         .unwrap();
-        reg.update(&reg_json(r#"[{"id":"a","matches":["https://b.com/*"],"css":["s.css"]}]"#), Flavor::Chrome).unwrap();
+        reg.update(
+            &reg_json(r#"[{"id":"a","matches":["https://b.com/*"],"css":["s.css"]}]"#),
+            Flavor::Chrome,
+        )
+        .unwrap();
         let s = &reg.scripts()[0];
         assert_eq!(s.matches[0].as_str(), "https://b.com/*");
         assert_eq!(s.js, vec!["a.js"]);
         assert_eq!(s.css, vec!["s.css"]);
         assert_eq!(s.run_at, RunAt::DocumentEnd);
         assert!(s.all_frames);
-        let e = reg.update(&reg_json(r#"[{"id":"zzz"}]"#), Flavor::Chrome).unwrap_err();
+        let e = reg
+            .update(&reg_json(r#"[{"id":"zzz"}]"#), Flavor::Chrome)
+            .unwrap_err();
         assert!(e.0.contains("does not exist"));
         // A failing update leaves the script untouched.
-        assert!(reg.update(&reg_json(r#"[{"id":"a","js":["../x.js"]}]"#), Flavor::Chrome).is_err());
+        assert!(reg
+            .update(
+                &reg_json(r#"[{"id":"a","js":["../x.js"]}]"#),
+                Flavor::Chrome
+            )
+            .is_err());
         assert_eq!(reg.scripts()[0].js, vec!["a.js"]);
     }
 
     #[test]
     fn unregister_unknown_id_changes_nothing() {
         let mut reg = ScriptRegistry::new();
-        reg.register(&reg_json(r#"[{"id":"a","matches":["<all_urls>"],"js":["a.js"]}]"#), Flavor::Chrome).unwrap();
-        let e = reg.unregister(Some(&["a".to_string(), "nope".to_string()])).unwrap_err();
+        reg.register(
+            &reg_json(r#"[{"id":"a","matches":["<all_urls>"],"js":["a.js"]}]"#),
+            Flavor::Chrome,
+        )
+        .unwrap();
+        let e = reg
+            .unregister(Some(&["a".to_string(), "nope".to_string()]))
+            .unwrap_err();
         assert!(e.0.contains("nope"));
         assert_eq!(reg.len(), 1);
     }
