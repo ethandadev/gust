@@ -1169,3 +1169,24 @@ fn recursion_has_practical_depth_and_overflow_is_a_catchable_range_error() {
         Value::String("RangeError".into())
     );
 }
+
+#[test]
+fn released_call_environments_do_not_break_closures_or_arguments() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function plain(a) { let b = a + 1; return b * 2; }
+            function counter() { let n = 0; return () => ++n; }
+            function args() { return arguments; }
+            let total = 0;
+            for (let i = 0; i < 2000; i++) total += plain(i);
+            let c = counter(); c(); c();
+            let a = args(1, 2, 3);
+            let d = counter();
+            plain(1); plain(2);
+            total === 4002000 && c() === 3 && d() === 1 && a.length === 3 && a[2] === 3
+            "#
+        ),
+        Value::Bool(true)
+    );
+}

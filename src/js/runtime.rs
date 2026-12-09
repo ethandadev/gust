@@ -100,6 +100,8 @@ pub struct Realm {
     environments: Vec<Environment>,
     objects: Vec<Object>,
     stored_bytes: usize,
+    /// Counts environments that became reachable from closures or continuations.
+    capture_epoch: u64,
     modules: HashMap<String, ModuleRecord>,
     dynamic_imports: DynamicImports,
     promise_prototype: ObjectId,
@@ -391,6 +393,7 @@ impl Realm {
             environments: vec![global],
             objects,
             stored_bytes: 0,
+            capture_epoch: 0,
             modules: HashMap::new(),
             dynamic_imports: DynamicImports::default(),
             promise_prototype,
@@ -483,6 +486,7 @@ impl Realm {
                 return;
             }
             environment.captured = true;
+            self.capture_epoch += 1;
             let Some(parent) = environment.parent else {
                 return;
             };
@@ -2868,12 +2872,19 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             return Err(Error::range("Maximum call stack size exceeded"));
         }
         self.calls += 1;
+        // Environments created by a call that leaves no closure, arguments object, or
+        // continuation behind cannot be observed again and are released.
+        let environments = self.realm.environments.len();
+        let epoch = self.realm.capture_epoch;
         let result = if closure.function.asynchronous {
             self.call_async(closure, receiver, args)
         } else {
             self.call_function(closure, receiver, args)
         };
         self.calls -= 1;
+        if self.realm.capture_epoch == epoch {
+            self.realm.environments.truncate(environments);
+        }
         result
     }
 

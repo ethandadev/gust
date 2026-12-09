@@ -30,6 +30,8 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
         let result = self
             .function_frame(&closure, receiver, args)
             .and_then(|frame| {
+                // The continuation keeps this environment after the call returns.
+                self.realm.capture(frame.env);
                 self.advance_async(AsyncExecution {
                     function: closure.function,
                     frame,
