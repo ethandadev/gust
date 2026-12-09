@@ -215,6 +215,20 @@ extern "C" fn gust_rust_provide_script(
 }
 
 #[no_mangle]
+extern "C" fn gust_rust_warm_up() {
+    // Lay out and paint a tiny fixed document so Core Text font discovery and glyph caches
+    // are populated before the first real page. Failure only skips the warm-up.
+    let _ = catch_unwind(|| {
+        if let Ok(document) = render::RenderDocument::new(
+            b"<!doctype html><title>Gust</title><h1>Gust</h1><p>Warm <b>up</b> text.</p>",
+            false,
+        ) {
+            let _ = document.paint(64, 64, 1.0);
+        }
+    });
+}
+
+#[no_mangle]
 extern "C" fn gust_rust_close_document(document: *mut c_void) {
     if !document.is_null() {
         // The renderer service relinquishes its sole ownership here.

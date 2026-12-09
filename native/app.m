@@ -29,6 +29,7 @@ extern void gust_rust_provide_script(void *document, size_t slot, const uint8_t 
 extern void gust_rust_paint_document(void *document, uint32_t width, uint32_t height,
                                     double scale, double scrollY, bool reportInitial, void *context);
 extern void gust_drop_pixels(uint8_t *pixels, size_t len);
+extern void gust_rust_warm_up(void);
 
 @protocol GustRenderer
 - (void)prepareHTML:(NSData *)body documentID:(uint64_t)documentID
@@ -46,6 +47,7 @@ extern void gust_drop_pixels(uint8_t *pixels, size_t len);
                  reply:(void (^)(BOOL))reply;
 - (void)probePath:(NSString *)path reply:(void (^)(int, int, int))reply;
 - (void)exitAfterProbe;
+- (void)warmUpWithReply:(void (^)(void))reply;
 @end
 
 static uint64_t nowNS(void) {
@@ -250,6 +252,13 @@ static NSXPCInterface *makeRendererInterface(void) {
         }
     }
     reply(cancelled);
+}
+
+// Starts the service process and loads fonts and text shaping state before the first page
+// needs them. It touches no document and no network.
+- (void)warmUpWithReply:(void (^)(void))reply {
+    gust_rust_warm_up();
+    reply();
 }
 
 - (void)probePath:(NSString *)path reply:(void (^)(int, int, int))reply {
@@ -525,6 +534,10 @@ static NSImage *imageFromPixels(NSData *data, size_t width, size_t height, doubl
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activate];
     [self navigate:self.initialURL];
+    // Launch the sandboxed renderer while the first request is on the network.
+    [self connectRenderer];
+    [[self.renderer remoteObjectProxyWithErrorHandler:^(NSError *error) { (void)error; }]
+        warmUpWithReply:^{}];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)application {
