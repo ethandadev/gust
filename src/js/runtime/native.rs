@@ -185,6 +185,55 @@ natives! {
     ReflectPreventExtensions("Reflect.preventExtensions", 1),
     ReflectSet("Reflect.set", 3),
     ReflectSetPrototypeOf("Reflect.setPrototypeOf", 2),
+    // Date
+    DateUTC("Date.UTC", 7),
+    DateParse("Date.parse", 1),
+    DateGetFullYear("Date.prototype.getFullYear", 0),
+    DateGetMonth("Date.prototype.getMonth", 0),
+    DateGetDate("Date.prototype.getDate", 0),
+    DateGetDay("Date.prototype.getDay", 0),
+    DateGetHours("Date.prototype.getHours", 0),
+    DateGetMinutes("Date.prototype.getMinutes", 0),
+    DateGetSeconds("Date.prototype.getSeconds", 0),
+    DateGetMilliseconds("Date.prototype.getMilliseconds", 0),
+    DateGetUTCFullYear("Date.prototype.getUTCFullYear", 0),
+    DateGetUTCMonth("Date.prototype.getUTCMonth", 0),
+    DateGetUTCDate("Date.prototype.getUTCDate", 0),
+    DateGetUTCDay("Date.prototype.getUTCDay", 0),
+    DateGetUTCHours("Date.prototype.getUTCHours", 0),
+    DateGetUTCMinutes("Date.prototype.getUTCMinutes", 0),
+    DateGetUTCSeconds("Date.prototype.getUTCSeconds", 0),
+    DateGetUTCMilliseconds("Date.prototype.getUTCMilliseconds", 0),
+    DateGetTime("Date.prototype.getTime", 0),
+    DateValueOf("Date.prototype.valueOf", 0),
+    DateGetYear("Date.prototype.getYear", 0),
+    DateGetTimezoneOffset("Date.prototype.getTimezoneOffset", 0),
+    DateSetTime("Date.prototype.setTime", 1),
+    DateSetYear("Date.prototype.setYear", 1),
+    DateSetMilliseconds("Date.prototype.setMilliseconds", 1),
+    DateSetSeconds("Date.prototype.setSeconds", 2),
+    DateSetMinutes("Date.prototype.setMinutes", 3),
+    DateSetHours("Date.prototype.setHours", 4),
+    DateSetDate("Date.prototype.setDate", 1),
+    DateSetMonth("Date.prototype.setMonth", 2),
+    DateSetFullYear("Date.prototype.setFullYear", 3),
+    DateSetUTCMilliseconds("Date.prototype.setUTCMilliseconds", 1),
+    DateSetUTCSeconds("Date.prototype.setUTCSeconds", 2),
+    DateSetUTCMinutes("Date.prototype.setUTCMinutes", 3),
+    DateSetUTCHours("Date.prototype.setUTCHours", 4),
+    DateSetUTCDate("Date.prototype.setUTCDate", 1),
+    DateSetUTCMonth("Date.prototype.setUTCMonth", 2),
+    DateSetUTCFullYear("Date.prototype.setUTCFullYear", 3),
+    DateToISOString("Date.prototype.toISOString", 0),
+    DateToJSON("Date.prototype.toJSON", 1),
+    DateToString("Date.prototype.toString", 0),
+    DateToDateString("Date.prototype.toDateString", 0),
+    DateToTimeString("Date.prototype.toTimeString", 0),
+    DateToUTCString("Date.prototype.toUTCString", 0),
+    DateToLocaleString("Date.prototype.toLocaleString", 0),
+    DateToLocaleDateString("Date.prototype.toLocaleDateString", 0),
+    DateToLocaleTimeString("Date.prototype.toLocaleTimeString", 0),
+    DateToPrimitive("Date.prototype.@@toPrimitive", 1),
     // Hooks used by the JavaScript prelude
     InternalIsCallable("%isCallable", 1),
     InternalNewArray("%newArray", 0),
@@ -334,6 +383,41 @@ impl Realm {
                 object.non_writable.insert(key.into());
             }
         }
+        for (builtin, name, length) in [
+            (Builtin::Object, "Object", 1.0),
+            (Builtin::FunctionConstructor, "Function", 1.0),
+            (Builtin::Array, "Array", 1.0),
+            (Builtin::String, "String", 1.0),
+            (Builtin::Number, "Number", 1.0),
+            (Builtin::Boolean, "Boolean", 1.0),
+            (Builtin::Symbol, "Symbol", 0.0),
+            (Builtin::MapConstructor, "Map", 0.0),
+            (Builtin::Set, "Set", 0.0),
+            (Builtin::WeakMap, "WeakMap", 0.0),
+            (Builtin::WeakSet, "WeakSet", 0.0),
+            (Builtin::RegExp, "RegExp", 2.0),
+            (Builtin::Date, "Date", 7.0),
+            (Builtin::Error, "Error", 1.0),
+            (Builtin::TypeError, "TypeError", 1.0),
+            (Builtin::ReferenceError, "ReferenceError", 1.0),
+            (Builtin::RangeError, "RangeError", 1.0),
+            (Builtin::SyntaxError, "SyntaxError", 1.0),
+            (Builtin::URIError, "URIError", 1.0),
+            (Builtin::EvalError, "EvalError", 1.0),
+        ] {
+            let object = &mut self.objects[builtin as usize];
+            for (key, value) in [
+                ("length", Value::Number(length)),
+                ("name", Value::String(name.into())),
+            ] {
+                if !object.properties.contains_key(key) {
+                    object.properties.insert(key.into(), value);
+                    object.property_order.push(key.into());
+                    object.non_enumerable.insert(key.into());
+                    object.non_writable.insert(key.into());
+                }
+            }
+        }
         // Namespace objects.
         let reflect = self.push_plain_object(Some(object_prototype));
         self.global_binding("Reflect", Value::Object(reflect));
@@ -373,6 +457,7 @@ impl Realm {
             let symbol_id = match property {
                 "@@iterator" => Some((3, "Symbol.iterator")),
                 "@@asyncIterator" => Some((0, "Symbol.asyncIterator")),
+                "@@toPrimitive" => Some((10, "Symbol.toPrimitive")),
                 _ => None,
             };
             // Resolve "A.prototype" style owners through the registered roots.
@@ -469,6 +554,7 @@ impl Realm {
         }
         let mut intrinsics: HashMap<&'static str, ObjectId> = HashMap::new();
         for (name, key) in [
+            ("Date", "Date.prototype"),
             ("Map", "Map.prototype"),
             ("Set", "Set.prototype"),
             ("RegExp", "RegExp.prototype"),
@@ -495,6 +581,14 @@ impl Realm {
             intrinsics.insert(name, roots[name]);
         }
         self.intrinsics = intrinsics;
+        if let Some(&prototype) = self.intrinsics.get("Date.prototype") {
+            let object = &mut self.objects[prototype.index];
+            if let Some(function) = object.properties.get("toUTCString").cloned() {
+                object.properties.insert("toGMTString".into(), function);
+                object.property_order.push("toGMTString".into());
+                object.non_enumerable.insert("toGMTString".into());
+            }
+        }
         // Older builtin implementations exposed as ordinary properties.
         let aliases: &[(&str, &str, Builtin)] = &[
             ("String.prototype", "slice", Builtin::StringSlice),

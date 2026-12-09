@@ -33,6 +33,54 @@ impl Evaluator<'_> {
             n if (Native::ArrayJoin as u32..=Native::ArrayCopyWithin as u32).contains(&(n as u32)) => {
                 self.call_array_native(n, this, args)
             }
+            Native::DateUTC
+            | Native::DateParse
+            | Native::DateGetFullYear
+            | Native::DateGetMonth
+            | Native::DateGetDate
+            | Native::DateGetDay
+            | Native::DateGetHours
+            | Native::DateGetMinutes
+            | Native::DateGetSeconds
+            | Native::DateGetMilliseconds
+            | Native::DateGetUTCFullYear
+            | Native::DateGetUTCMonth
+            | Native::DateGetUTCDate
+            | Native::DateGetUTCDay
+            | Native::DateGetUTCHours
+            | Native::DateGetUTCMinutes
+            | Native::DateGetUTCSeconds
+            | Native::DateGetUTCMilliseconds
+            | Native::DateGetTime
+            | Native::DateValueOf
+            | Native::DateGetYear
+            | Native::DateGetTimezoneOffset
+            | Native::DateSetTime
+            | Native::DateSetYear
+            | Native::DateSetMilliseconds
+            | Native::DateSetSeconds
+            | Native::DateSetMinutes
+            | Native::DateSetHours
+            | Native::DateSetDate
+            | Native::DateSetMonth
+            | Native::DateSetFullYear
+            | Native::DateSetUTCMilliseconds
+            | Native::DateSetUTCSeconds
+            | Native::DateSetUTCMinutes
+            | Native::DateSetUTCHours
+            | Native::DateSetUTCDate
+            | Native::DateSetUTCMonth
+            | Native::DateSetUTCFullYear
+            | Native::DateToISOString
+            | Native::DateToJSON
+            | Native::DateToString
+            | Native::DateToDateString
+            | Native::DateToTimeString
+            | Native::DateToUTCString
+            | Native::DateToLocaleString
+            | Native::DateToLocaleDateString
+            | Native::DateToLocaleTimeString
+            | Native::DateToPrimitive => self.call_date_native(native, this, args),
             Native::IteratorSelf
             | Native::AsyncIteratorSelf
             | Native::GeneratorNext

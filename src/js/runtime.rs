@@ -49,6 +49,7 @@ mod async_function;
 mod binary;
 mod classes;
 mod coroutine;
+mod date;
 mod iterators;
 mod task;
 mod json;
@@ -680,6 +681,7 @@ impl Object {
 
 enum ObjectKind {
     Ordinary,
+    Date(f64),
     Generator {
         task: Option<usize>,
         status: task::GeneratorStatus,
@@ -2393,6 +2395,14 @@ impl<'a> Evaluator<'a> {
             ObjectKind::Builtin(Builtin::Promise) => {
                 let result = self.construct_promise(args)?;
                 return self.adopt_new_target(result, &function, &new_target);
+            }
+            ObjectKind::Builtin(Builtin::Date) => {
+                let date = self.construct_date(args)?;
+                let prototype = self.get_property(&new_target, "prototype")?;
+                if matches!(prototype, Value::Object(_)) {
+                    self.set_prototype(&date, &prototype)?;
+                }
+                return Ok(date);
             }
             ObjectKind::Builtin(builtin @ (Builtin::Number | Builtin::Boolean | Builtin::String)) => {
                 let primitive = self.call_builtin(*builtin, Value::Undefined, args)?;
@@ -4590,7 +4600,7 @@ impl<'a> Evaluator<'a> {
                 };
                 Ok(Value::Number(milliseconds))
             }
-            Builtin::Date => Err(Error::type_error("Date construction is not supported")),
+            Builtin::Date => Ok(Value::String(self.date_to_string())),
             Builtin::ObjectGetOwnPropertyDescriptor => {
                 let target = args.first().unwrap_or(&Value::Undefined);
                 let key = args.get(1).unwrap_or(&Value::Undefined);

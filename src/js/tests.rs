@@ -1583,3 +1583,34 @@ fn classic_for_loops_accept_destructuring_declarations() {
         Value::String("3,4,5,12,12/1,2,3/99".into())
     );
 }
+
+#[test]
+fn date_constructs_parses_formats_and_does_calendar_math() {
+    assert_eq!(
+        evaluate(
+            r#"
+var d = new Date(Date.UTC(2020, 1, 29, 13, 45, 30, 123));
+var out = [];
+out.push(d.toISOString(), d.getTime(), d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+out.push(d.toUTCString(), JSON.stringify({ d }), typeof Date.now(), Date.parse('2000-01-01T00:00:00Z'), Date.parse('2000-01-01T00:00:00.5+02:00'));
+out.push(Date.parse('Sat, 01 Jan 2000 00:00:00 GMT'), Date.parse('Jan 2, 2000 10:00:00 GMT'), Date.parse('garbage'), new Date(NaN).getTime(), String(new Date(NaN)));
+var e = new Date(0); e.setUTCFullYear(2001); e.setUTCMonth(13); e.setUTCDate(40); e.setUTCHours(25, 61, 61, 1001);
+out.push(e.toISOString(), new Date(8.64e15).toISOString(), new Date(8.64e15 + 1).getTime(), new Date(2019, 0).getMonth(), new Date(99, 0).getFullYear());
+out.push(new Date(-1).toISOString(), new Date(-62198755200000).toISOString(), d - new Date(Date.UTC(2020, 1, 29)), d + 1 === d.toString() + '1');
+out.push(Object.prototype.toString.call(d), d instanceof Date, Date.length, Date.prototype.constructor === Date, Date.prototype.toGMTString === Date.prototype.toUTCString);
+out.push(new Date(d).getTime() === d.getTime(), typeof Date(), new Date(2020, 5, 15, 12).getTimezoneOffset() === new Date(2020, 5, 15, 12).getTimezoneOffset());
+var local = new Date(2021, 11, 25, 10, 20, 30, 40);
+out.push(local.getFullYear(), local.getMonth(), local.getDate(), local.getHours(), local.getMinutes(), local.getSeconds(), local.getMilliseconds());
+out.push(d.toJSON(), new Date(NaN).toJSON());
+class D2 extends Date { hello() { return this.getUTCFullYear(); } }
+out.push(new D2(0).hello());
+try { Date.prototype.getTime.call({}); } catch (x) { out.push(x.name); }
+try { new Date(NaN).toISOString(); } catch (x) { out.push(x.name); }
+out.join('|')
+"#
+        ),
+        Value::String(
+            r#"2020-02-29T13:45:30.123Z|1582983930123|2020|1|29|6|13|45|30|123|Sat, 29 Feb 2020 13:45:30 GMT|{"d":"2020-02-29T13:45:30.123Z"}|number|946684800000|946677600500|946684800000|946807200000|NaN|NaN|Invalid Date|2002-03-13T02:02:02.001Z|+275760-09-13T00:00:00.000Z|NaN|0|1999|1969-12-31T23:59:59.999Z|-000001-01-01T00:00:00.000Z|49530123|true|[object Date]|true|7|true|true|true|string|true|2021|11|25|10|20|30|40|2020-02-29T13:45:30.123Z||1970|TypeError|RangeError"#.into()
+        )
+    );
+}

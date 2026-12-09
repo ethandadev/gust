@@ -298,6 +298,7 @@ impl Evaluator<'_> {
                     | ObjectKind::Native(_) => "Function",
                     ObjectKind::Arguments { .. } => "Arguments",
                     ObjectKind::Regex { .. } => "RegExp",
+                    ObjectKind::Date(_) => "Date",
                     ObjectKind::Primitive(Value::Number(_)) => "Number",
                     ObjectKind::Primitive(Value::String(_)) => "String",
                     ObjectKind::Primitive(Value::Bool(_)) => "Boolean",
