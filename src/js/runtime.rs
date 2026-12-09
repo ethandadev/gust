@@ -44,6 +44,7 @@ mod async_function;
 use async_function::AsyncContinuation;
 
 mod binary;
+mod classes;
 mod json;
 mod objects;
 mod trusted_types;
@@ -912,6 +913,9 @@ struct Closure {
     function: Rc<Function>,
     environment: EnvironmentId,
     bound_receiver: Option<Value>,
+    /// The object whose prototype `super` property lookups start from.
+    home: Option<ObjectId>,
+    class: Option<Rc<classes::ClassInfo>>,
 }
 
 struct Frame {
@@ -965,6 +969,8 @@ struct Evaluator<'a, H: ?Sized> {
     nesting: usize,
     /// Lowest stack address the interpreter may use before it throws a RangeError.
     stack_floor: usize,
+    /// Callee and `new.target` of the construction about to start a function frame.
+    construct_info: Option<(Value, Value)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1001,6 +1007,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             calls: 0,
             nesting: 0,
             stack_floor: stack_floor(),
+            construct_info: None,
         }
     }
 
@@ -1057,6 +1064,12 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         if lexical.insert(name, *mode).is_some() {
                             return Err(redeclaration(name));
                         }
+                    }
+                }
+                Stmt::Class(class) => {
+                    let name = class.name.as_deref().expect("class declaration has a name");
+                    if lexical.insert(name, Declaration::Let).is_some() {
+                        return Err(redeclaration(name));
                     }
                 }
                 Stmt::Function(function) => {
@@ -1160,6 +1173,12 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
     fn statement_inner(&mut self, statement: &Stmt, frame: &Frame) -> Result<Completion, Error> {
         Ok(match statement {
             Stmt::Empty | Stmt::Function(_) => Completion::Normal(None),
+            Stmt::Class(class) => {
+                let value = self.eval_class(class, frame)?;
+                let name = class.name.as_deref().expect("class declaration has a name");
+                self.initialize(frame.env, name, value)?;
+                Completion::Normal(None)
+            }
             Stmt::Expr(expr) => Completion::Normal(Some(self.expression(expr, frame)?)),
             Stmt::Declare(mode, declarations) => {
                 self.declare(*mode, declarations, frame)?;
@@ -1350,6 +1369,12 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                             if lexical.insert(name, *mode).is_some() {
                                 return Err(redeclaration(name));
                             }
+                        }
+                    }
+                    Stmt::Class(class) => {
+                        let name = class.name.as_deref().expect("class declaration has a name");
+                        if lexical.insert(name, Declaration::Let).is_some() {
+                            return Err(redeclaration(name));
                         }
                     }
                     Stmt::Function(function) => {
@@ -1765,6 +1790,24 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 self.read(&reference)
             }
             ExprKind::This => Ok(frame.receiver.clone()),
+            ExprKind::DerivedThis => self.derived_this(frame),
+            ExprKind::SuperCall(args) => self.super_call(args, frame),
+            ExprKind::SuperMember(key, derived) => {
+                let this = if *derived {
+                    self.derived_this(frame)?
+                } else {
+                    frame.receiver.clone()
+                };
+                self.super_get(key, frame, &this)
+            }
+            ExprKind::NewTarget => Ok(self.new_target(frame)),
+            ExprKind::Class(class) => {
+                let value = self.eval_class(class, frame)?;
+                if class.name.is_none() {
+                    // Anonymous classes are named by the binding that receives them.
+                }
+                Ok(value)
+            }
             ExprKind::ImportMeta => Ok(Value::Object(
                 self.realm.environments[frame.env]
                     .import_meta
@@ -1848,7 +1891,15 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 self.construct(function, &values)
             }
             ExprKind::Call(callee, arguments) => {
-                let (function, receiver) = if matches!(callee.kind, ExprKind::Member(..)) {
+                let (function, receiver) = if let ExprKind::SuperMember(key, derived) = &callee.kind
+                {
+                    let this = if *derived {
+                        self.derived_this(frame)?
+                    } else {
+                        frame.receiver.clone()
+                    };
+                    (self.super_get(key, frame, &this)?, this)
+                } else if matches!(callee.kind, ExprKind::Member(..)) {
                     let reference = self.reference(callee, frame)?;
                     let function = self.read(&reference)?;
                     let Reference::Property(receiver, _) = reference else {
@@ -2089,6 +2140,16 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
     }
 
     fn construct(&mut self, function: Value, args: &[Value]) -> Result<Value, Error> {
+        let new_target = function.clone();
+        self.construct_with(function, args, new_target)
+    }
+
+    fn construct_with(
+        &mut self,
+        function: Value,
+        args: &[Value],
+        new_target: Value,
+    ) -> Result<Value, Error> {
         if let Value::HostFunction(id) = function {
             return check_size(
                 self.host
@@ -2113,13 +2174,22 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 return Err(Error::limit("call arguments"));
             }
             combined.extend_from_slice(args);
-            return self.construct(target, &combined);
+            let new_target = if new_target == function {
+                target.clone()
+            } else {
+                new_target
+            };
+            return self.construct_with(target, &combined, new_target);
         }
-        match &self.realm.objects[index].kind {
+        let kind = match &self.realm.objects[index].kind {
             ObjectKind::Builtin(builtin @ (Builtin::ArrayBuffer | Builtin::Uint8Array)) => {
-                return self.construct_buffer(*builtin, args);
+                let result = self.construct_buffer(*builtin, args)?;
+                return self.adopt_new_target(result, &function, &new_target);
             }
-            ObjectKind::Builtin(Builtin::Promise) => return self.construct_promise(args),
+            ObjectKind::Builtin(Builtin::Promise) => {
+                let result = self.construct_promise(args)?;
+                return self.adopt_new_target(result, &function, &new_target);
+            }
             ObjectKind::Builtin(
                 Builtin::Object
                 | Builtin::Float32Array
@@ -2136,18 +2206,40 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 | Builtin::SyntaxError
                 | Builtin::URIError
                 | Builtin::EvalError,
-            ) => return self.invoke(Value::Object(id), Value::Undefined, args),
+            ) => {
+                let result = self.invoke(Value::Object(id), Value::Undefined, args)?;
+                return self.adopt_new_target(result, &function, &new_target);
+            }
             ObjectKind::Function(closure)
-                if closure.function.kind == FunctionKind::Ordinary
-                    && !closure.function.asynchronous => {}
+                if matches!(
+                    closure.function.kind,
+                    FunctionKind::Ordinary
+                        | FunctionKind::Constructor
+                        | FunctionKind::DerivedConstructor
+                ) && !closure.function.asynchronous =>
+            {
+                closure.function.kind
+            }
             _ => return Err(Error::type_error("value is not a constructor")),
+        };
+        if kind == FunctionKind::DerivedConstructor {
+            self.construct_info = Some((function.clone(), new_target));
+            let result = self.invoke(function, Value::Undefined, args);
+            self.construct_info = None;
+            return result;
         }
-        let prototype = self.get_property(&Value::Object(id), "prototype")?;
+        let prototype = self.get_property(&new_target, "prototype")?;
         let instance = self.realm.new_object(ObjectKind::Ordinary)?;
         if matches!(prototype, Value::Object(_)) {
             self.set_prototype(&instance, &prototype)?;
         }
-        let result = self.invoke(Value::Object(id), instance.clone(), args)?;
+        if kind == FunctionKind::Constructor {
+            self.run_field_initializers(&function, &instance)?;
+        }
+        self.construct_info = Some((function.clone(), new_target));
+        let result = self.invoke(function, instance.clone(), args);
+        self.construct_info = None;
+        let result = result?;
         Ok(
             if matches!(
                 result,
@@ -2809,6 +2901,8 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             function: Rc::clone(function),
             environment,
             bound_receiver: (function.kind == FunctionKind::Arrow).then(|| frame.receiver.clone()),
+            home: None,
+            class: None,
         };
         let value = self.realm.new_object(ObjectKind::Function(closure))?;
         if function.kind == FunctionKind::Ordinary && !function.asynchronous {
@@ -2923,10 +3017,22 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         args: &[Value],
     ) -> Result<Value, Error> {
         let frame = self.function_frame(&closure, receiver, args)?;
-        match self.statements(&closure.function.body, &frame)? {
-            Completion::Return(value) => Ok(value),
-            _ => Ok(Value::Undefined),
+        let value = match self.statements(&closure.function.body, &frame)? {
+            Completion::Return(value) => value,
+            _ => Value::Undefined,
+        };
+        if closure.function.kind == FunctionKind::DerivedConstructor {
+            if matches!(value, Value::Object(_) | Value::HostObject(_)) {
+                return Ok(value);
+            }
+            if value != Value::Undefined {
+                return Err(Error::type_error(
+                    "derived constructors may only return an object or undefined",
+                ));
+            }
+            return self.derived_this(&frame);
         }
+        Ok(value)
     }
 
     fn function_frame(
@@ -2935,7 +3041,30 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         receiver: Value,
         args: &[Value],
     ) -> Result<Frame, Error> {
+        let construct_info = self.construct_info.take();
+        if matches!(
+            closure.function.kind,
+            FunctionKind::Constructor | FunctionKind::DerivedConstructor
+        ) && construct_info.is_none()
+        {
+            return Err(Error::type_error(
+                "class constructor cannot be invoked without 'new'",
+            ));
+        }
         let env = self.realm.environment(closure.environment, true)?;
+        if closure.function.uses_super && closure.function.kind != FunctionKind::Arrow {
+            if let Some(home) = closure.home {
+                self.define(env, "%home", Declaration::Var, Some(Value::Object(home)))?;
+            }
+            let (callee, new_target) = construct_info
+                .clone()
+                .unwrap_or((Value::Undefined, Value::Undefined));
+            self.define(env, "%fn", Declaration::Var, Some(callee))?;
+            self.define(env, "%nt", Declaration::Var, Some(new_target))?;
+        }
+        if closure.function.kind == FunctionKind::DerivedConstructor {
+            self.define(env, "%this", Declaration::Let, None)?;
+        }
         let simple = closure.function.length() == closure.function.params.len()
             && closure.function.rest.is_none();
         for (index, (name, _)) in closure.function.params.iter().enumerate() {
@@ -4496,7 +4625,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                     object
                         .property_order
                         .iter()
-                        .filter(|key| array_index(key).is_none())
+                        .filter(|key| array_index(key).is_none() && !key.starts_with('\0'))
                         .cloned(),
                 );
                 Ok(keys)
@@ -4533,7 +4662,9 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         .property_order
                         .iter()
                         .filter(|key| {
-                            array_index(key).is_none() && !object.non_enumerable.contains(*key)
+                            array_index(key).is_none()
+                                && !object.non_enumerable.contains(*key)
+                                && !key.starts_with('\0')
                         })
                         .cloned(),
                 );
@@ -4731,6 +4862,7 @@ fn has_block_binding(statement: &Stmt) -> bool {
         statement,
         Stmt::Declare(Declaration::Const | Declaration::Let, _)
             | Stmt::Destructure(Declaration::Const | Declaration::Let, _)
+            | Stmt::Class(_)
             | Stmt::Function(_)
     )
 }

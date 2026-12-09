@@ -10,6 +10,7 @@ pub(super) enum Stmt {
     Declare(Declaration, Bindings),
     Destructure(Declaration, Vec<Declarator>),
     Function(Rc<Function>),
+    Class(Rc<Class>),
     Block(Vec<Stmt>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
@@ -134,6 +135,8 @@ pub(super) struct Function {
     pub body: Vec<Stmt>,
     pub kind: FunctionKind,
     pub asynchronous: bool,
+    /// The body (or a nested arrow) uses `super` or `new.target`.
+    pub uses_super: bool,
 }
 
 impl Function {
@@ -150,6 +153,8 @@ pub(super) enum FunctionKind {
     Ordinary,
     Arrow,
     Method,
+    Constructor,
+    DerivedConstructor,
 }
 
 pub(super) struct Expr {
@@ -196,6 +201,12 @@ pub(super) enum ExprKind {
     Template(Vec<(String, Expr)>, String),
     Variable(String),
     This,
+    /// `this` inside a derived constructor: bound by `super()`.
+    DerivedThis,
+    SuperCall(Vec<Expr>),
+    SuperMember(Box<Expr>, bool),
+    NewTarget,
+    Class(Rc<Class>),
     ImportMeta,
     DynamicImport(Box<Expr>, Rc<str>),
     Array(Vec<ArrayItem>),
@@ -216,6 +227,27 @@ pub(super) enum ExprKind {
     OptionalCall(Box<Expr>, Vec<Expr>),
     Chain(Box<Expr>),
     New(Box<Expr>, Vec<Expr>),
+}
+
+pub(super) struct Class {
+    pub name: Option<String>,
+    pub superclass: Option<Expr>,
+    pub constructor: Rc<Function>,
+    pub members: Vec<ClassMember>,
+}
+
+pub(super) struct ClassMember {
+    pub is_static: bool,
+    pub key: PropKey,
+    pub kind: MemberKind,
+}
+
+pub(super) enum MemberKind {
+    Method(Rc<Function>),
+    Getter(Rc<Function>),
+    Setter(Rc<Function>),
+    Field(Option<Rc<Function>>),
+    StaticBlock(Rc<Function>),
 }
 
 pub(super) enum PropKey {
@@ -323,6 +355,8 @@ struct Parser<'a> {
     module_scope: bool,
     uses_import_meta: bool,
     params_extra: ParamExtras,
+    this_in_derived: bool,
+    saw_super: bool,
 }
 
 #[derive(Default)]
@@ -364,6 +398,8 @@ impl<'a> Parser<'a> {
             module_scope: false,
             uses_import_meta: false,
             params_extra: ParamExtras::default(),
+            this_in_derived: false,
+            saw_super: false,
         })
     }
 
@@ -510,6 +546,7 @@ impl<'a> Parser<'a> {
 
         let statement = match self.peek() {
             Tag::Let | Tag::Const | Tag::Var | Tag::Function => self.statement()?,
+            _ if self.word_is_reserved("class") => self.statement()?,
             _ if self.async_function_start() => self.statement()?,
             _ => return Err(self.syntax("expected an export declaration")),
         };
@@ -520,6 +557,7 @@ impl<'a> Parser<'a> {
                 .map(str::to_owned)
                 .collect(),
             Stmt::Function(function) => function.name.iter().cloned().collect(),
+            Stmt::Class(class) => class.name.iter().cloned().collect(),
             _ => unreachable!(),
         };
         module
@@ -621,6 +659,11 @@ impl<'a> Parser<'a> {
             }
             Tag::LeftBrace => Stmt::Block(self.block()?),
             Tag::Let | Tag::Const | Tag::Var => self.declaration()?,
+            Tag::Reserved if self.word_is_reserved("class") => {
+                self.advance();
+                let name = self.identifier()?;
+                Stmt::Class(self.class_tail(Some(name))?)
+            }
             Tag::Function => {
                 self.advance();
                 let name = self.identifier()?;
@@ -793,6 +836,7 @@ impl<'a> Parser<'a> {
 
     fn single_statement(&mut self) -> Result<Stmt, Error> {
         if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Function)
+            || self.word_is_reserved("class")
             || self.async_function_start()
         {
             return Err(self.syntax("declaration requires a block here"));
@@ -1094,6 +1138,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.function_depth += 1;
+        let derived_this = match kind {
+            FunctionKind::Arrow => self.this_in_derived,
+            FunctionKind::DerivedConstructor => true,
+            _ => false,
+        };
+        let old_this_in_derived = std::mem::replace(&mut self.this_in_derived, derived_this);
+        let old_saw_super = std::mem::replace(&mut self.saw_super, false);
         let old_await_count = std::mem::replace(&mut self.await_count, asynchronous.then_some(0));
         let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let old_switch_depth = std::mem::replace(&mut self.switch_depth, 0);
@@ -1105,6 +1156,9 @@ impl<'a> Parser<'a> {
             self.block()
         };
         let await_count = std::mem::replace(&mut self.await_count, old_await_count);
+        self.this_in_derived = old_this_in_derived;
+        let used_super = self.saw_super;
+        self.saw_super = old_saw_super || (kind == FunctionKind::Arrow && used_super);
         self.loop_depth = old_loop_depth;
         self.switch_depth = old_switch_depth;
         self.labels = old_labels;
@@ -1166,6 +1220,7 @@ impl<'a> Parser<'a> {
             body,
             kind,
             asynchronous,
+            uses_super: used_super,
         }))
     }
 
@@ -1404,6 +1459,18 @@ impl<'a> Parser<'a> {
             let height = value.height;
             return Expr::enclosing(ExprKind::Await(Box::new(value)), height);
         }
+        if self.peek() == Tag::New
+            && self.peek_offset(1) == Tag::Dot
+            && self.tokens.get(self.cursor + 2).is_some_and(|token| {
+                &self.source[token.start..token.end] == "target"
+            })
+        {
+            self.advance();
+            self.advance();
+            self.advance();
+            self.saw_super = true;
+            return Ok(Expr::leaf(ExprKind::NewTarget));
+        }
         if self.eat(Tag::New) {
             let token = self.current();
             if self.peek_offset(1) == Tag::LeftParen
@@ -1491,6 +1558,9 @@ impl<'a> Parser<'a> {
                             let key = self.sequence()?;
                             self.expect(Tag::RightBracket)?;
                             key
+                        } else if self.peek() == Tag::PrivateName {
+                            let name = self.take_text();
+                            Expr::leaf(ExprKind::Literal(Value::String(format!("\0{name}"))))
                         } else {
                             Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
                         };
@@ -1512,7 +1582,12 @@ impl<'a> Parser<'a> {
                 }
                 Tag::Dot | Tag::LeftBracket => {
                     let key = if self.eat(Tag::Dot) {
-                        Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                        if self.peek() == Tag::PrivateName {
+                            let name = self.take_text();
+                            Expr::leaf(ExprKind::Literal(Value::String(format!("\0{name}"))))
+                        } else {
+                            Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                        }
                     } else {
                         self.advance();
                         let key = self.sequence()?;
@@ -1553,7 +1628,13 @@ impl<'a> Parser<'a> {
     fn mark_new(mut value: Expr) -> Result<Expr, Error> {
         match value.kind {
             ExprKind::Call(callee, args) => {
-                value.kind = ExprKind::New(callee, args);
+                // `new a.b(x).c(y)`: only the first argument list belongs to `new`.
+                if Self::contains_call(&callee) {
+                    let callee = Self::mark_new(*callee)?;
+                    value.kind = ExprKind::Call(Box::new(callee), args);
+                } else {
+                    value.kind = ExprKind::New(callee, args);
+                }
                 Ok(value)
             }
             ExprKind::Member(base, key) => {
@@ -1611,7 +1692,47 @@ impl<'a> Parser<'a> {
             }
             Tag::This => {
                 self.advance();
-                ExprKind::This
+                if self.this_in_derived {
+                    ExprKind::DerivedThis
+                } else {
+                    ExprKind::This
+                }
+            }
+            Tag::PrivateName if self.peek_offset(1) == Tag::In => {
+                let name = self.take_text();
+                ExprKind::Literal(Value::String(format!("\0{name}")))
+            }
+            Tag::Reserved if self.word_is_reserved("class") => {
+                self.advance();
+                let name = if self.peek() == Tag::Identifier && !self.word_at(0, "extends") {
+                    Some(self.identifier()?)
+                } else {
+                    None
+                };
+                return Ok(Expr::leaf(ExprKind::Class(self.class_tail(name)?)));
+            }
+            Tag::Reserved if self.word_is_reserved("super") => {
+                self.advance();
+                self.saw_super = true;
+                if self.eat(Tag::LeftParen) {
+                    let args = self.call_arguments()?;
+                    let height = args.iter().map(|arg| arg.height).max().unwrap_or(0);
+                    return Expr::enclosing(ExprKind::SuperCall(args), height);
+                }
+                let key = if self.eat(Tag::Dot) {
+                    Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
+                } else if self.eat(Tag::LeftBracket) {
+                    let key = self.sequence()?;
+                    self.expect(Tag::RightBracket)?;
+                    key
+                } else {
+                    return Err(self.syntax("unexpected super"));
+                };
+                let height = key.height;
+                return Expr::enclosing(
+                    ExprKind::SuperMember(Box::new(key), self.this_in_derived),
+                    height,
+                );
             }
             Tag::Reserved if self.eat_word("import") => {
                 if self.eat(Tag::LeftParen) {
@@ -1922,6 +2043,193 @@ impl<'a> Parser<'a> {
             target: self.expression_pattern(expr)?,
             default: None,
         })
+    }
+
+    fn word_is_reserved(&self, word: &str) -> bool {
+        self.tokens.get(self.cursor).is_some_and(|token| {
+            token.tag == Tag::Reserved && &self.source[token.start..token.end] == word
+        })
+    }
+
+    fn class_member_key(&mut self) -> Result<PropKey, Error> {
+        if self.peek() == Tag::PrivateName {
+            let name = self.take_text();
+            return Ok(PropKey::Name(format!("\0{name}")));
+        }
+        self.property_key()
+    }
+
+    /// Parses an optional initializer as a method-like function returning its value.
+    fn field_initializer(&mut self) -> Result<Option<Rc<Function>>, Error> {
+        if !self.eat(Tag::Assign) {
+            return Ok(None);
+        }
+        self.function_depth += 1;
+        let old_this = std::mem::replace(&mut self.this_in_derived, false);
+        let old_super = std::mem::replace(&mut self.saw_super, false);
+        let old_await = self.await_count.take();
+        let old_in = std::mem::replace(&mut self.allow_in, true);
+        let value = self.assignment();
+        self.allow_in = old_in;
+        self.await_count = old_await;
+        self.this_in_derived = old_this;
+        let uses_super = std::mem::replace(&mut self.saw_super, old_super);
+        self.function_depth -= 1;
+        Ok(Some(Rc::new(Function {
+            name: None,
+            params: Vec::new(),
+            rest: None,
+            body: vec![Stmt::Return(Some(value?))],
+            kind: FunctionKind::Method,
+            asynchronous: false,
+            uses_super,
+        })))
+    }
+
+    fn class_tail(&mut self, name: Option<String>) -> Result<Rc<Class>, Error> {
+        let superclass = if self.word_is_reserved("extends") {
+            self.advance();
+            Some(self.nested(Self::postfix)?)
+        } else {
+            None
+        };
+        let derived = superclass.is_some();
+        self.expect(Tag::LeftBrace)?;
+        let mut constructor = None;
+        let mut members = Vec::new();
+        while self.peek() != Tag::RightBrace {
+            if self.eat(Tag::Semicolon) {
+                continue;
+            }
+            if members.len() >= 4096 {
+                return Err(Error::limit("class member count"));
+            }
+            let mut is_static = false;
+            if self.word_at(0, "static")
+                && !matches!(
+                    self.peek_offset(1),
+                    Tag::LeftParen | Tag::Assign | Tag::Semicolon | Tag::RightBrace
+                )
+            {
+                self.advance();
+                is_static = true;
+                if self.peek() == Tag::LeftBrace {
+                    self.function_depth += 1;
+                    let old_this = std::mem::replace(&mut self.this_in_derived, false);
+                    let old_super = std::mem::replace(&mut self.saw_super, false);
+                    let body = self.block();
+                    self.this_in_derived = old_this;
+                    let uses_super = std::mem::replace(&mut self.saw_super, old_super);
+                    self.function_depth -= 1;
+                    members.push(ClassMember {
+                        is_static: true,
+                        key: PropKey::Name(String::new()),
+                        kind: MemberKind::StaticBlock(Rc::new(Function {
+                            name: None,
+                            params: Vec::new(),
+                            rest: None,
+                            body: body?,
+                            kind: FunctionKind::Method,
+                            asynchronous: false,
+                            uses_super,
+                        })),
+                    });
+                    continue;
+                }
+            }
+            let mut asynchronous = false;
+            let mut accessor = None;
+            if self.word_at(0, "async")
+                && !self.tokens[self.cursor + 1].line_break_before
+                && self.key_start(1)
+                && self.peek_offset(1) != Tag::Star
+            {
+                self.advance();
+                asynchronous = true;
+            } else if (self.word_at(0, "get") || self.word_at(0, "set")) && self.key_start(1) {
+                accessor = Some(self.word_at(0, "get"));
+                self.advance();
+            }
+            if self.peek() == Tag::Star {
+                return Err(self.syntax("generator methods are not supported"));
+            }
+            let key = self.class_member_key()?;
+            let is_constructor = !is_static
+                && accessor.is_none()
+                && !asynchronous
+                && matches!(&key, PropKey::Name(name) if name == "constructor")
+                && self.peek() == Tag::LeftParen;
+            if self.peek() == Tag::LeftParen {
+                if is_constructor {
+                    if constructor.is_some() {
+                        return Err(self.syntax("duplicate constructor"));
+                    }
+                    let kind = if derived {
+                        FunctionKind::DerivedConstructor
+                    } else {
+                        FunctionKind::Constructor
+                    };
+                    let params = self.function_parameters(false)?;
+                    constructor = Some(self.function_body(name.clone(), params, kind, false)?);
+                    continue;
+                }
+                let function = self.method_function(&key, asynchronous)?;
+                members.push(ClassMember {
+                    is_static,
+                    key,
+                    kind: match accessor {
+                        Some(true) => MemberKind::Getter(function),
+                        Some(false) => MemberKind::Setter(function),
+                        None => MemberKind::Method(function),
+                    },
+                });
+            } else if accessor.is_some() || asynchronous {
+                return Err(self.syntax("expected a method"));
+            } else {
+                let init = self.field_initializer()?;
+                self.terminate()?;
+                members.push(ClassMember {
+                    is_static,
+                    key,
+                    kind: MemberKind::Field(init),
+                });
+            }
+        }
+        self.expect(Tag::RightBrace)?;
+        let constructor = match constructor {
+            Some(constructor) => constructor,
+            None => Rc::new(if derived {
+                Function {
+                    name: name.clone(),
+                    params: Vec::new(),
+                    rest: Some("args".into()),
+                    body: vec![Stmt::Expr(Expr::leaf(ExprKind::SuperCall(vec![
+                        Expr::leaf(ExprKind::Spread(Box::new(Expr::leaf(ExprKind::Variable(
+                            "args".into(),
+                        ))))),
+                    ])))],
+                    kind: FunctionKind::DerivedConstructor,
+                    asynchronous: false,
+                    uses_super: true,
+                }
+            } else {
+                Function {
+                    name: name.clone(),
+                    params: Vec::new(),
+                    rest: None,
+                    body: Vec::new(),
+                    kind: FunctionKind::Constructor,
+                    asynchronous: false,
+                    uses_super: false,
+                }
+            }),
+        };
+        Ok(Rc::new(Class {
+            name,
+            superclass,
+            constructor,
+            members,
+        }))
     }
 
     fn property_key(&mut self) -> Result<PropKey, Error> {

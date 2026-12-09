@@ -4,6 +4,7 @@ use super::Error;
 pub(super) enum Tag {
     End,
     Identifier,
+    PrivateName,
     Reserved,
     Number,
     String,
@@ -158,6 +159,7 @@ pub(super) fn tokenize(source: &str) -> Result<Vec<Token>, Error> {
         regex_allowed = match token.tag {
             Tag::RightParen => parens.pop().unwrap_or(false),
             Tag::Identifier
+            | Tag::PrivateName
             | Tag::Number
             | Tag::String
             | Tag::Regex
@@ -209,6 +211,16 @@ impl Lexer<'_> {
                 self.advance();
                 self.consume_while(identifier_part);
                 keyword(&self.source[start..self.cursor])
+            }
+            Some('#')
+                if self.source[start + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(identifier_start) =>
+            {
+                self.advance();
+                self.consume_while(identifier_part);
+                Tag::PrivateName
             }
             Some(ch)
                 if ch.is_ascii_digit()

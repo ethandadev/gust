@@ -1259,3 +1259,68 @@ fn destructuring_patterns_defaults_rest_and_spread_calls() {
         assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
     }
 }
+
+#[test]
+fn classes_support_inheritance_fields_private_names_and_super() {
+    assert_eq!(
+        evaluate(
+            r#"
+            class A {
+                static count = 0;
+                #secret = 42;
+                x = 1;
+                constructor(y) { this.y = y; A.count++; }
+                get secret() { return this.#secret; }
+                set secret(v) { this.#secret = v; }
+                hello() { return 'A.hello ' + this.y; }
+                static make(y) { return new this(y); }
+                #priv() { return 'p' + this.x; }
+                callPriv() { return this.#priv(); }
+                static #sp = 7;
+                static getSp() { return A.#sp; }
+                static { A.init = 'block'; }
+                has(o) { return #secret in o; }
+            }
+            class B extends A {
+                z = this.x + 10;
+                constructor(y) { super(y); this.w = 2; }
+                hello() { return 'B>' + super.hello(); }
+                static make2() { return super.make(5); }
+            }
+            class C extends B {}
+            class E extends Error { constructor(m) { super(m); this.name = 'E'; } }
+            class M extends Map { constructor() { super(); this.q = 1; } }
+            var b = new B(3), c = new C(8), e = new E('oops'), m = new M();
+            m.set(1, 2);
+            b.secret = 9;
+            var threw = '';
+            try { A(); } catch (err) { threw = err.name; }
+            function F() { return new.target === F; }
+            b.hello() === 'B>A.hello 3' && b.x === 1 && b.y === 3 && b.z === 11 && b.w === 2 &&
+                b.secret === 9 && A.count === 2 && b instanceof A && b instanceof B &&
+                b.callPriv() === 'p1' && A.getSp() === 7 && A.init === 'block' &&
+                b.has(b) && !b.has({}) && Object.keys(b).length === 4 &&
+                B.make2() instanceof B && c.hello() === 'B>A.hello 8' && c.z === 11 &&
+                e.message === 'oops' && e.name === 'E' && e instanceof Error && e instanceof E &&
+                threw === 'TypeError' && new F() instanceof F && m.get(1) === 2 && m.q === 1 &&
+                typeof class {} === 'function'
+            "#
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn new_expressions_bind_only_their_own_argument_list() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function F(v) { this.v = v; }
+            F.prototype.m = function () { return this.v; };
+            var o = { G: F };
+            new F(1).m() === 1 && new F(2).v === 2 && new o.G(3).v === 3 && new F instanceof F
+            "#
+        ),
+        Value::Bool(true)
+    );
+}
