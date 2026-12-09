@@ -22,10 +22,29 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 ASSERTIONS = ROOT / "tests/test262/assertions.js"
 FRONTMATTER = re.compile(r"/\*---(.*?)---\*/", re.DOTALL)
-PROLOGUE = re.compile(
-    r"(?:\s|//[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*"
-    r"""(["'])use strict\1(?:\s|;|$)"""
-)
+DIRECTIVE = re.compile(r"""(["'])use strict\1(?:\s|;|$)""")
+
+
+def has_strict_prologue(source):
+    """True when the first statement is a "use strict" directive (comments skipped)."""
+    position = 0
+    length = len(source)
+    while position < length:
+        if source[position].isspace():
+            position += 1
+        elif source.startswith("//", position):
+            end = source.find("\n", position)
+            position = length if end < 0 else end + 1
+        elif source.startswith("/*", position):
+            end = source.find("*/", position + 2)
+            if end < 0:
+                return False
+            position = end + 2
+        else:
+            break
+    return DIRECTIVE.match(source, position) is not None
+
+
 PARSE_ERROR = re.compile(r"^gust: (SyntaxError) at byte (\d+):", re.MULTILINE)
 RUNTIME_ERROR = re.compile(
     r"^gust: (?:Uncaught )?([A-Za-z0-9_$]*Error)\b",
@@ -199,7 +218,7 @@ def checks_for(name, source, metadata, args):
         variants = ["raw" if "raw" in flags else "sloppy"]
     elif "onlyStrict" in flags:
         variants = ["strict"]
-    if PROLOGUE.match(source) and "raw" not in flags:
+    if has_strict_prologue(source) and "raw" not in flags:
         # The source supplies its own directive: run it once, as written.
         variants = ["strict-as-written"]
     return [(variant, includes, expected, "async" in flags, bool(HOST_HOOK.search(source)))
