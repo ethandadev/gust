@@ -753,6 +753,46 @@ static NSString *encodeFormValue(NSString *value) {
         stringByReplacingOccurrencesOfString:@"%20" withString:@"+"];
 }
 
+static BOOL ReduceMotionPreferred(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+
+// Transient message shown as a rounded toast at the page's lower left. It is a
+// label inside a visual-effect box; hiding or changing the label resizes and
+// shows or hides the box, so callers just set stringValue and hidden.
+@interface GustStatusLabel : NSTextField
+@end
+@implementation GustStatusLabel
+- (void)gustRelayout {
+    NSView *box = self.superview;
+    NSView *host = box.superview;
+    if (!box || !host) return;
+    CGFloat maxWidth = MAX(120, host.bounds.size.width - 24 - 28);
+    NSSize size = [self.cell cellSizeForBounds:NSMakeRect(0, 0, maxWidth, 10000)];
+    size.width = MIN(maxWidth, ceil(size.width));
+    size.height = ceil(size.height);
+    box.frame = NSMakeRect(12, 12, size.width + 28, size.height + 18);
+    self.frame = NSMakeRect(14, 9, size.width, size.height);
+}
+- (void)setStringValue:(NSString *)value {
+    [super setStringValue:value];
+    if (!self.hidden) [self gustRelayout];
+}
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:hidden];
+    NSView *box = self.superview;
+    if (!hidden) [self gustRelayout];
+    if (box.hidden == hidden) return;
+    if (hidden || ReduceMotionPreferred()) { box.hidden = hidden; box.alphaValue = 1; return; }
+    box.alphaValue = 0;
+    box.hidden = NO;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = 0.18;
+        box.animator.alphaValue = 1;
+    }];
+}
+@end
+
 @interface GustTab : NSObject
 @property(copy) NSString *title;
 @property(copy) NSString *url;
@@ -887,14 +927,30 @@ static NSString *encodeFormValue(NSString *value) {
     self.canvas.clipsToBounds = YES;
     self.canvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:self.canvas positioned:NSWindowBelow relativeTo:self.chrome];
-    self.status = [NSTextField labelWithString:@""];
-    self.status.frame = NSMakeRect(12, 12, 896, 24);
-    self.status.autoresizingMask = NSViewWidthSizable;
-    self.status.textColor = NSColor.labelColor;
-    self.status.drawsBackground = YES;
-    self.status.backgroundColor = NSColor.windowBackgroundColor;
-    self.status.hidden = YES;
-    [root addSubview:self.status positioned:NSWindowAbove relativeTo:self.canvas];
+    NSVisualEffectView *statusBox = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(12, 12, 200, 30)];
+    statusBox.material = NSVisualEffectMaterialMenu;
+    statusBox.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    statusBox.state = NSVisualEffectStateActive;
+    statusBox.wantsLayer = YES;
+    statusBox.layer.cornerRadius = 10;
+    statusBox.layer.cornerCurve = kCACornerCurveContinuous;
+    statusBox.layer.borderWidth = 0.5;
+    statusBox.layer.borderColor = [NSColor.separatorColor CGColor];
+    statusBox.autoresizingMask = NSViewMaxXMargin | NSViewMaxYMargin;
+    statusBox.hidden = YES;
+    GustStatusLabel *statusLabel = [[GustStatusLabel alloc] initWithFrame:NSMakeRect(14, 9, 172, 16)];
+    statusLabel.editable = NO;
+    statusLabel.selectable = NO;
+    statusLabel.bordered = NO;
+    statusLabel.drawsBackground = NO;
+    statusLabel.font = [NSFont systemFontOfSize:13];
+    statusLabel.textColor = NSColor.labelColor;
+    statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    statusLabel.maximumNumberOfLines = 0;
+    statusLabel.hidden = YES;
+    [statusBox addSubview:statusLabel];
+    self.status = statusLabel;
+    [root addSubview:statusBox positioned:NSWindowAbove relativeTo:self.canvas];
     self.tabs = [NSMutableArray array];
     GustTab *first = [[GustTab alloc] init];
     [self.tabs addObject:first];

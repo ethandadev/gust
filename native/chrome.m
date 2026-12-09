@@ -1310,7 +1310,7 @@ static NSString *DisplayTitle(GustChromeTabItem *item, BOOL *placeholder) {
         _icon.hidden = NO;
         if (self.item.failed) {
             _icon.image = [Symbol(@"exclamationmark.triangle.fill", @"Load failed", 12, NSFontWeightMedium)
-                imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:NSColor.systemOrangeColor]];
+                imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[NSColor.systemOrangeColor]]];
         } else if (!self.item.URLString.length) {
             _icon.image = Symbol(@"globe", @"New tab", 13, NSFontWeightRegular);
         } else {
