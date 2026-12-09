@@ -979,6 +979,7 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
     NSUInteger _maxSegmentConnections;
     NSUInteger _maxConnectionsPerHost;
     double _lastSegmentSave;
+    double _retryDelayScale;
     uint64_t _metricsRequests;
     uint64_t _metricsReused;
     NSString *_metricsProtocol;
@@ -1036,6 +1037,7 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         _maxSegmentConnections = kDefaultMaxSegmentConnections;
         _maxConnectionsPerHost = kDefaultMaxConnectionsPerHost;
         _metricsProtocol = @"";
+        _retryDelayScale = 1.0;
         _ioQueue = dispatch_queue_create("dev.gust.downloads.io", DISPATCH_QUEUE_SERIAL);
         _queue = dispatch_queue_create("dev.gust.downloads", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(_queue, kManagerQueueKey, (__bridge void *)self, NULL);
@@ -1075,6 +1077,12 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         self->_minSegmentBytes = MAX(minSegmentBytes, (uint64_t)kSegmentAlignment);
         self->_maxSegmentConnections = MIN(MAX(maxConnections, (NSUInteger)1), kMaxSegmentConnectionsLimit);
         self->_maxConnectionsPerHost = MIN(MAX(maxPerHost, (NSUInteger)1), kMaxConnectionsPerHostLimit);
+    }];
+}
+
+- (void)setRetryDelayScale:(double)scale {
+    [self sync:^{
+        self->_retryDelayScale = scale > 0 && scale <= 1 ? scale : 1.0;
     }];
 }
 
@@ -2164,7 +2172,7 @@ static double ParseRetryAfter(NSString *header) {
     }
     double delay = MIN(kSegmentBackoffBase * pow(2.0, (double)segment.failures - 1), kSegmentBackoffCap);
     delay *= 0.75 + 0.5 * ((double)arc4random() / (double)UINT32_MAX);
-    delay = MAX(delay, MIN(minimumDelay, kRetryAfterCap));
+    delay = MAX(delay, MIN(minimumDelay, kRetryAfterCap)) * _retryDelayScale;
     segment.retryAt = MonotonicNow() + delay;
     NSUInteger epoch = item.epoch;
     __weak GustDownloadManager *weakSelf = self;
@@ -2814,6 +2822,10 @@ void gust_downloads_set_segment_options(GustDownloadManagerRef ref, uint64_t thr
                                     minSegmentBytes:min_segment_bytes
                                      maxConnections:max_connections
                                          maxPerHost:max_per_host];
+}
+
+void gust_downloads_set_retry_scale(GustDownloadManagerRef ref, double scale) {
+    [ManagerFor(ref) setRetryDelayScale:scale];
 }
 
 void gust_downloads_connection_stats(GustDownloadManagerRef ref, uint64_t *requests, uint64_t *reused,

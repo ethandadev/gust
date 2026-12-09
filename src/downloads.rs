@@ -29,6 +29,7 @@ unsafe extern "C" {
         max_connections: u32,
         max_per_host: u32,
     );
+    fn gust_downloads_set_retry_scale(manager: *mut c_void, scale: f64);
     fn gust_downloads_connection_stats(
         manager: *mut c_void,
         requests: *mut u64,
@@ -269,6 +270,12 @@ impl Manager {
                 max_per_host,
             )
         };
+    }
+
+    /// TEST ONLY: multiplies the pause before a failed piece is requested again (0 < scale <= 1).
+    pub fn set_retry_scale(&self, scale: f64) {
+        // SAFETY: a plain value; the handle is valid for the lifetime of `self`.
+        unsafe { gust_downloads_set_retry_scale(self.0, scale) };
     }
 
     /// Transactions made, how many reused a connection, and the latest protocol.

@@ -34,6 +34,7 @@ Endpoints (query parameters in brackets):
   /__stats        JSON: highest number of file responses in flight at once, and per-connection
                   peak (connections that carried a body at the same time); reset by /__reset
   /__reset        clears the stats and the one-shot memory of break, breakeach and fail503
+  /__heal         from now on fail503 is ignored (the server "recovers"); /__reset undoes it
   /page           a small HTML page of links to the files above, for driving the real app
 """
 
@@ -63,7 +64,7 @@ PAGE = b"""<!doctype html>
 """
 LAST_MODIFIED = "Wed, 21 Oct 2015 07:28:00 GMT"
 LOCK = threading.Lock()
-STATE = {"version": 0, "broken": set(), "log": None, "active": 0, "max_active": 0, "failed503": {}, "ranged_seen": {}}
+STATE = {"version": 0, "broken": set(), "log": None, "active": 0, "max_active": 0, "failed503": {}, "ranged_seen": {}, "healed": False}
 
 
 _TABLES = {}
@@ -132,6 +133,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     STATE["broken"] = set()
                     STATE["failed503"] = {}
                     STATE["ranged_seen"] = {}
+                    STATE["healed"] = False
+                self.respond(200, body=b"ok")
+            elif url.path == "/__heal":
+                with LOCK:
+                    STATE["healed"] = True
                 self.respond(200, body=b"ok")
             else:
                 self.respond(404)
@@ -180,7 +186,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if ranged and "fail503" in query:
             with LOCK:
                 seen = STATE["failed503"].get(self.path, 0)
-                fail = seen < int(query["fail503"])
+                fail = seen < int(query["fail503"]) and not STATE["healed"]
                 if fail:
                     STATE["failed503"][self.path] = seen + 1
             if fail:

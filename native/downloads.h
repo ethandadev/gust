@@ -113,6 +113,9 @@ typedef void (^GustDownloadEventHandler)(GustDownloadItem *item, GustDownloadEve
                        minSegmentBytes:(uint64_t)minSegmentBytes
                         maxConnections:(NSUInteger)maxConnections
                             maxPerHost:(NSUInteger)maxPerHost;
+// TEST ONLY: multiplies every wait before a failed piece is requested again (default 1), so a test
+// can exhaust the retries in milliseconds instead of a minute.
+- (void)setRetryDelayScale:(double)scale;
 // Request counters since the manager was made: transactions, how many reused a connection, and the
 // protocol of the latest one ("h2", "http/1.1").
 - (NSDictionary<NSString *, id> *)connectionStatistics;
@@ -263,6 +266,8 @@ void gust_downloads_set_event_callback(GustDownloadManagerRef manager,
 void gust_downloads_set_segment_options(GustDownloadManagerRef manager, uint64_t threshold,
                                         uint64_t min_segment_bytes, uint32_t max_connections,
                                         uint32_t max_per_host);
+// TEST ONLY: see -setRetryDelayScale:.
+void gust_downloads_set_retry_scale(GustDownloadManagerRef manager, double scale);
 // Transactions made, how many reused a connection, and the latest protocol name (NUL terminated).
 void gust_downloads_connection_stats(GustDownloadManagerRef manager, uint64_t *requests,
                                      uint64_t *reused, char *protocol, size_t protocol_capacity);

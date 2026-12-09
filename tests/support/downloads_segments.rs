@@ -545,6 +545,67 @@ fn the_size_limit_applies_before_any_piece_is_requested() {
 }
 
 #[test]
+fn a_piece_that_never_succeeds_fails_the_download_but_keeps_the_pieces_for_a_resume() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("exhausted");
+    let manager = quick_manager(&fixture, &directory, 4);
+    manager.set_retry_scale(0.02); // the real pauses grow to 8 seconds
+    let size = 3_000_000;
+    // Every ranged request is refused with 503: only the original connection can deliver.
+    let id = manager
+        .start(
+            &fixture.url(&format!("/file/{size}?rate=2000000&fail503=100000&cd=attachment%3B%20filename%3Dgiveup.bin")),
+            None,
+        )
+        .expect("start");
+    let failed = wait_for_state(&manager, &id, State::Failed);
+    assert!(failed.error.contains("503"), "{}", failed.error);
+    assert!(failed.received > 0 && failed.received < size as i64, "{}", failed.received);
+    assert!(failed.resumable);
+    assert_eq!(failed.connections, 0);
+    // The partial file is kept for a resume, at full length.
+    assert_eq!(partial_size(&directory.join("giveup.bin.download")), size as u64);
+    // Asked again a bounded number of times, not forever: the pieces gave up.
+    let attempts = fixture.ranges("giveup.bin").into_iter().flatten().count();
+    assert!(attempts <= 6 * 12, "{attempts} ranged requests");
+    let quiet = fixture.requests().len();
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(fixture.requests().len(), quiet, "nothing may retry after the download failed");
+
+    // Once the server recovers, a resume continues the same pieces and finishes the file.
+    fixture.curl("/__heal");
+    assert!(manager.resume(&id));
+    let done = wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(done.received, size as i64);
+    assert_eq!(std::fs::read(directory.join("giveup.bin")).expect("read"), expected(size));
+}
+
+#[test]
+fn a_file_that_changed_while_paused_is_fetched_again_from_the_start() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("changed");
+    let manager = quick_manager(&fixture, &directory, 4);
+    let size = 3_000_000;
+    let id = manager
+        .start(
+            &fixture.url(&format!("/file/{size}?rate=1000000&versioned=1&cd=attachment%3B%20filename%3Dchanged.bin")),
+            None,
+        )
+        .expect("start");
+    wait_for_bytes(&manager, &id, 900_000);
+    assert!(manager.pause(&id));
+    fixture.curl("/__bump"); // the server now has a new version: other bytes, another ETag
+    assert!(manager.resume(&id));
+    let done = wait_for_state(&manager, &id, State::Completed);
+    assert_eq!(done.received, size as i64);
+    // Not one byte of the old version may be left in the file.
+    assert_eq!(std::fs::read(directory.join("changed.bin")).expect("read"), expected_version(size, 1));
+    let ranges = fixture.ranges("changed.bin");
+    assert!(ranges.iter().any(Option::is_some));
+    assert_eq!(ranges.last(), Some(&None), "the new version was fetched on one stream: {ranges:?}");
+}
+
+#[test]
 fn default_settings_segment_files_of_eight_mebibytes_and_more() {
     let fixture = Fixture::start();
     let directory = TempDir::new("defaults");
