@@ -1,0 +1,7 @@
+//! Gust's network layer: the HTTPS loader with its cache and cookie jar, the WebSocket
+//! transport and the downloads manager. Each module is a thin, checked Rust surface over the
+//! Foundation code in `platform/macos/net`.
+
+pub mod downloads;
+pub mod net;
+pub mod socket;

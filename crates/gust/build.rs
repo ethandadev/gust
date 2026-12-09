@@ -5,15 +5,12 @@ fn main() {
     build_support::compile(&build_support::Library {
         name: "gust_apple",
         sources: &[
-            "net/net.m",
-            "net/downloads.m",
             "regex/regex.m",
             "graphics/metal.m",
             "window/chrome.m",
             "media/media.m",
             "net/modules.m",
             "net/page-socket.m",
-            "net/socket.m",
             "window/app.m",
         ],
         frameworks: &[

@@ -1,4 +1,6 @@
-use crate::{nanos, net, render};
+use crate::nanos;
+use gust_net::net;
+use gust_render as render;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::catch_unwind;
 use std::slice;

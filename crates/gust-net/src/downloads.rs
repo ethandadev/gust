@@ -112,6 +112,12 @@ pub struct SpeedMeter {
     has_pending: c_int,
 }
 
+impl Default for SpeedMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SpeedMeter {
     pub fn new() -> Self {
         let mut meter = Self {

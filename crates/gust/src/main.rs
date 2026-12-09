@@ -1,12 +1,8 @@
 mod apple;
-mod downloads;
 mod ext;
 
-mod net;
-
-mod socket;
-
 use gust_js as js;
+use gust_net::{net, socket};
 use gust_render as render;
 use std::env;
 use std::io::{self, BufRead, Write};
