@@ -85,6 +85,8 @@ pub struct Realm {
     dynamic_imports: DynamicImports,
     promise_prototype: ObjectId,
     jobs: VecDeque<PromiseJob>,
+    /// Frozen template objects, one per tagged-template site.
+    template_objects: HashMap<u64, Value>,
     pending_promise_reactions: usize,
     trusted_types: TrustedTypes,
 }
@@ -388,11 +390,22 @@ impl Realm {
             dynamic_imports: DynamicImports::default(),
             promise_prototype,
             jobs: VecDeque::new(),
+            template_objects: HashMap::new(),
             pending_promise_reactions: 0,
             trusted_types,
         };
         realm.install_natives();
+        realm.run_prelude();
         realm
+    }
+
+    /// Evaluates the JavaScript half of the standard library, then drops its hook.
+    fn run_prelude(&mut self) {
+        const PRELUDE: &str = include_str!("prelude.js");
+        if let Err(error) = self.eval(PRELUDE, &mut ()) {
+            panic!("standard library prelude failed: {error:?}");
+        }
+        self.environments[0].bindings.remove("__gustDefineGlobal");
     }
 
     /// Evaluates one classic script in this persistent realm.
@@ -1909,6 +1922,24 @@ impl<'a> Evaluator<'a> {
                 output.push_str(tail);
                 Ok(Value::String(output))
             }
+            ExprKind::TaggedTemplate(tag, site, substitutions) => {
+                let (function, receiver) = if matches!(tag.kind, ExprKind::Member(..)) {
+                    let reference = self.reference(tag, frame)?;
+                    let function = self.read(&reference)?;
+                    let Reference::Property(receiver, _) = reference else {
+                        unreachable!()
+                    };
+                    (function, receiver)
+                } else {
+                    (self.expression(tag, frame)?, Value::Undefined)
+                };
+                let strings = self.template_object(site)?;
+                let mut values = vec![strings];
+                for expr in substitutions {
+                    values.push(self.expression(expr, frame)?);
+                }
+                self.invoke(function, receiver, &values)
+            }
             ExprKind::Variable(_) | ExprKind::Member(..) => {
                 let reference = self.reference(expr, frame)?;
                 self.read(&reference)
@@ -2061,6 +2092,33 @@ impl<'a> Evaluator<'a> {
                 self.invoke(function, receiver, &values)
             }
         }
+    }
+
+    /// The frozen strings array (with its `raw` twin) for a tagged-template site.
+    fn template_object(&mut self, site: &parser::TemplateSite) -> Result<Value, Error> {
+        if let Some(existing) = self.realm.template_objects.get(&site.id) {
+            return Ok(existing.clone());
+        }
+        let cooked = site
+            .cooked
+            .iter()
+            .map(|text| text.clone().map_or(Value::Undefined, Value::String))
+            .collect();
+        let raw = site.raw.iter().cloned().map(Value::String).collect();
+        let strings = self.new_array(cooked)?;
+        let raw = self.new_array(raw)?;
+        self.call_native(Native::ObjectFreeze, Value::Undefined, std::slice::from_ref(&raw))?;
+        if let Value::Object(id) = &strings {
+            let object = &mut self.realm.objects[id.index];
+            object.properties.insert("raw".into(), raw);
+            object.property_order.push("raw".into());
+            object.non_enumerable.insert("raw".into());
+        }
+        self.call_native(Native::ObjectFreeze, Value::Undefined, std::slice::from_ref(&strings))?;
+        self.realm
+            .template_objects
+            .insert(site.id, strings.clone());
+        Ok(strings)
     }
 
     fn chain(&mut self, expr: &Expr, frame: &Frame) -> Result<Option<(Value, Value)>, Error> {

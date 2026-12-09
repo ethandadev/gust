@@ -1950,3 +1950,60 @@ fn mutated_programs_never_panic_the_parser_or_runtime() {
     }
     assert!(started.elapsed().as_secs() < 120, "fuzzing took {:?}", started.elapsed());
 }
+
+#[test]
+fn tagged_templates_pass_frozen_cooked_and_raw_strings_once_per_site() {
+    assert_eq!(
+        evaluate(
+            r#"
+function t(s, ...v) { return s.join('|') + '#' + v.join(',') + '#' + s.raw.join('|') + '#' + Object.isFrozen(s) + Object.isFrozen(s.raw); }
+var out = [];
+out.push(t`a${1}b\n${2}c`);
+out.push(t`\u{zz}${1}\xg`);
+function id(s) { return s; }
+function f() { return id`x`; }
+out.push(f() === f(), id`x` === id`x`);
+var o = { m(s, a) { return this === o ? 'ok' + a : 'bad'; } };
+out.push(o.m`q${5}`);
+out.push(String.raw`a\n${1}bA`);
+out.push(String.raw`line1
+line2`.length);
+out.push(`x${1}y`);
+out.push(id`a\u{zz}`[0] === undefined, id`a\u{zz}`.raw[0]);
+try { eval('`\\u{zz}`'); out.push('no'); } catch (e) { out.push(e.name); }
+out.join('|')
+"#
+        ),
+        Value::String(r#"a|b
+|c#1,2#a|b\n|c#truetrue||#1#\u{zz}|\xg#truetrue|true|false|ok5|a\n1bA|11|x1y|true|a\u{zz}|SyntaxError"#.into())
+    );
+}
+
+#[test]
+fn prelude_provides_modern_array_set_promise_and_error_apis() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+out.push([1, 2, 3].toReversed().join(), [3, 1, 2].toSorted().join(), [1, 2, 3].toSpliced(1, 1, 'a', 'b').join(), [1, 2, 3].with(-1, 9).join());
+var g = Object.groupBy([1, 2, 3, 4], function (n) { return n % 2 ? 'odd' : 'even'; });
+out.push(Object.keys(g).join(), g.odd.join(), Map.groupBy([1, 2, 3], function (n) { return n > 1; }).get(true).join());
+out.push(String.raw`a\n${1}b`, 'x'.anchor('q"r'), 'abc'.isWellFormed());
+var a = new Set([1, 2, 3]), b = new Set([2, 3, 4]);
+out.push([...a.union(b)].join(), [...a.intersection(b)].join(), [...a.difference(b)].join(), [...a.symmetricDifference(b)].join());
+out.push(a.isSubsetOf(new Set([1, 2, 3, 4])), a.isSupersetOf(new Set([1])), a.isDisjointFrom(new Set([9])));
+var o = {}; o.__defineGetter__('x', function () { return 7; });
+out.push(o.x, typeof o.__lookupGetter__('x'));
+var e = new AggregateError([new Error('a')], 'many');
+out.push(e instanceof Error, e.errors.length, e.message, e.name, Error.isError(e), Error.isError({}));
+out.push(new WeakRef(o).deref() === o, typeof FinalizationRegistry);
+out.push(RegExp.escape('a.b*c'), RegExp.escape('1a'));
+var r = Promise.withResolvers();
+out.push(typeof r.resolve, typeof Promise.try, typeof Promise.allSettled, typeof Promise.any);
+out.push(typeof __gustDefineGlobal);
+out.join('|')
+"#
+        ),
+        Value::String(r#"3,2,1|1,2,3|1,a,b,3|1,2,9|odd,even|1,3|2,3|a\n1b|<a name="q&quot;r">x</a>|true|1,2,3,4|2,3|1|1,4|true|true|true|7|function|true|1|many|AggregateError|true|false|true|function|\x61\.b\*c|\x31a|function|function|function|function|undefined"#.into())
+    );
+}

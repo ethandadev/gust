@@ -163,8 +163,10 @@ impl Evaluator<'_> {
                 };
                 Ok(Value::String(format!("function {name}() {{ [native code] }}")))
             }
-            Native::InternalIsCallable => Ok(Value::Bool(self.is_callable(&arg(0)))),
-            Native::InternalNewArray => self.new_array(Vec::new()),
+            Native::InternalDefineGlobal => {
+                self.realm.global_binding(&arg(0).to_js_string(), arg(1));
+                Ok(Value::Undefined)
+            }
             Native::JsonStringify => self.json_stringify(&arg(0), &arg(1), &arg(2)),
             Native::ReflectApply => {
                 let list = self.list_from_array_like(&arg(2))?;

@@ -246,9 +246,8 @@ natives! {
     DateToLocaleDateString("Date.prototype.toLocaleDateString", 0),
     DateToLocaleTimeString("Date.prototype.toLocaleTimeString", 0),
     DateToPrimitive("Date.prototype.@@toPrimitive", 1),
-    // Hooks used by the JavaScript prelude
-    InternalIsCallable("%isCallable", 1),
-    InternalNewArray("%newArray", 0),
+    // Hook used by the JavaScript prelude; removed from the global scope afterwards.
+    InternalDefineGlobal("__gustDefineGlobal", 2),
 }
 
 impl Native {
@@ -704,7 +703,7 @@ impl Realm {
         object.non_configurable.insert(key.into());
     }
 
-    fn global_binding(&mut self, name: &str, value: Value) {
+    pub(super) fn global_binding(&mut self, name: &str, value: Value) {
         self.environments[0].bindings.insert(
             name.into(),
             Binding {

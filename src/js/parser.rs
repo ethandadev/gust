@@ -30,6 +30,15 @@ pub(super) enum Stmt {
     Label(String, Box<Stmt>),
 }
 
+/// The constant strings of one tagged template, shared by every evaluation of it.
+pub(super) struct TemplateSite {
+    pub id: u64,
+    pub cooked: Vec<Option<String>>,
+    pub raw: Vec<String>,
+}
+
+static NEXT_TEMPLATE_SITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) struct SwitchCase {
     pub test: Option<Expr>,
     pub body: Vec<Stmt>,
@@ -204,6 +213,8 @@ pub(super) enum ExprKind {
     Literal(Value),
     Regex(String, String),
     Template(Vec<(String, Expr)>, String),
+    /// tag`...`: the tag expression, its template site, and the substitutions.
+    TaggedTemplate(Box<Expr>, Rc<TemplateSite>, Vec<Expr>),
     Variable(String),
     This,
     /// `this` inside a derived constructor: bound by `super()`.
@@ -1696,19 +1707,7 @@ impl<'a> Parser<'a> {
             let height = value.height;
             return Expr::enclosing(ExprKind::Await(Box::new(value)), height);
         }
-        if self.peek() == Tag::New
-            && self.peek_offset(1) == Tag::Dot
-            && self.tokens.get(self.cursor + 2).is_some_and(|token| {
-                &self.source[token.start..token.end] == "target"
-            })
-        {
-            self.advance();
-            self.advance();
-            self.advance();
-            self.saw_super = true;
-            return Ok(Expr::leaf(ExprKind::NewTarget));
-        }
-        if self.eat(Tag::New) {
+        if !self.at_new_target() && self.eat(Tag::New) {
             let token = self.current();
             if self.peek_offset(1) == Tag::LeftParen
                 && &self.source[token.start..token.end] == "import"
@@ -1778,6 +1777,21 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
+    /// A template token that opens a literal (starts with a backtick) rather than
+    /// continuing a substitution (starts with a closing brace).
+    fn at_template_start(&self) -> bool {
+        let token = self.current();
+        self.source.as_bytes().get(token.start) == Some(&b'`')
+    }
+
+    fn at_new_target(&self) -> bool {
+        self.peek() == Tag::New
+            && self.peek_offset(1) == Tag::Dot
+            && self.tokens.get(self.cursor + 2).is_some_and(|token| {
+                &self.source[token.start..token.end] == "target"
+            })
+    }
+
     fn postfix(&mut self) -> Result<Expr, Error> {
         let mut value = self.primary()?;
         let mut optional = false;
@@ -1811,6 +1825,12 @@ impl<'a> Parser<'a> {
                             height,
                         )?
                     }
+                }
+                Tag::TemplateHead | Tag::TemplateTail if self.at_template_start() => {
+                    if optional {
+                        return Err(self.syntax("tagged template in an optional chain"));
+                    }
+                    self.nested(|parser| parser.tagged_template(value))?
                 }
                 Tag::LeftParen => {
                     self.advance();
@@ -1941,6 +1961,13 @@ impl<'a> Parser<'a> {
                 }
                 ExprKind::Variable(name)
             }
+            Tag::New if self.at_new_target() => {
+                self.advance();
+                self.advance();
+                self.advance();
+                self.saw_super = true;
+                ExprKind::NewTarget
+            }
             Tag::This => {
                 self.advance();
                 if self.this_in_derived {
@@ -2066,8 +2093,12 @@ impl<'a> Parser<'a> {
         let mut height = 0;
         loop {
             let token = self.advance();
+            let bad_escape = token.bad_escape;
             let text = token.cooked.as_ref().expect("template token value").clone();
-            if token.tag == Tag::TemplateTail {
+            if bad_escape {
+                return Err(self.syntax("invalid escape sequence in template"));
+            }
+            if self.tokens[self.cursor - 1].tag == Tag::TemplateTail {
                 return Expr::enclosing(ExprKind::Template(parts, text), height);
             }
             let expr = self.sequence()?;
@@ -2077,6 +2108,45 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax("expected end of template substitution"));
             }
         }
+    }
+
+    fn tagged_template(&mut self, tag: Expr) -> Result<Expr, Error> {
+        let mut cooked = Vec::new();
+        let mut raw = Vec::new();
+        let mut substitutions = Vec::new();
+        let mut height = tag.height;
+        loop {
+            let index = self.cursor;
+            self.advance();
+            let token = &self.tokens[index];
+            let tail = token.tag == Tag::TemplateTail;
+            let delimiter = if tail { 1 } else { 2 };
+            let segment = &self.source[token.start + 1..token.end - delimiter];
+            raw.push(segment.replace("\r\n", "\n").replace('\r', "\n"));
+            cooked.push(if token.bad_escape {
+                None
+            } else {
+                token.cooked.clone()
+            });
+            if tail {
+                break;
+            }
+            let expr = self.sequence()?;
+            height = height.max(expr.height);
+            substitutions.push(expr);
+            if !matches!(self.peek(), Tag::TemplateHead | Tag::TemplateTail) {
+                return Err(self.syntax("expected end of template substitution"));
+            }
+        }
+        let site = Rc::new(TemplateSite {
+            id: NEXT_TEMPLATE_SITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            cooked,
+            raw,
+        });
+        Expr::enclosing(
+            ExprKind::TaggedTemplate(Box::new(tag), site, substitutions),
+            height,
+        )
     }
 
     fn array(&mut self) -> Result<Expr, Error> {

@@ -105,6 +105,8 @@ pub(super) struct Token {
     pub end: usize,
     pub line_break_before: bool,
     pub cooked: Option<String>,
+    /// A template segment containing an escape that is only legal in tagged templates.
+    pub bad_escape: bool,
 }
 
 // Large minified bundles have a high token-to-byte ratio. Keep token allocation
@@ -250,11 +252,13 @@ impl Lexer<'_> {
             end: self.cursor,
             line_break_before,
             cooked,
+            bad_escape: false,
         })
     }
 
     fn template(&mut self, start: usize) -> Result<Token, Error> {
         let mut output = String::new();
+        let mut bad_escape = false;
         loop {
             let tag = match self.advance() {
                 None => return Err(Error::syntax(start, "unterminated template literal")),
@@ -275,20 +279,21 @@ impl Lexer<'_> {
                         Some('0') if !self.peek().is_some_and(|ch| ch.is_ascii_digit()) => {
                             output.push('\0')
                         }
-                        Some('x') => {
-                            let value = self.hex_digits(2, escape_start)?;
-                            output.push(char::from_u32(value).unwrap());
-                        }
-                        Some('u') => output.push(self.unicode_escape(escape_start)?),
+                        Some('x') => match self.hex_digits(2, escape_start) {
+                            Ok(value) => output.push(char::from_u32(value).unwrap()),
+                            Err(_) => bad_escape = true,
+                        },
+                        Some('u') => match self.unicode_escape(escape_start) {
+                            Ok(ch) => output.push(ch),
+                            Err(_) => bad_escape = true,
+                        },
                         Some('\r') => {
                             if self.peek() == Some('\n') {
                                 self.advance();
                             }
                         }
                         Some(ch) if line_break(ch) => {}
-                        Some(ch) if ch.is_ascii_digit() => {
-                            return Err(Error::syntax(escape_start, "invalid template escape"))
-                        }
+                        Some(ch) if ch.is_ascii_digit() => bad_escape = true,
                         Some(ch) => output.push(ch),
                         None => return Err(Error::syntax(start, "unterminated template escape")),
                     }
@@ -313,6 +318,7 @@ impl Lexer<'_> {
                     end: self.cursor,
                     line_break_before: false,
                     cooked: Some(output),
+                    bad_escape,
                 });
             }
         }
