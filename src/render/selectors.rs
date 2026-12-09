@@ -449,8 +449,7 @@ pub(super) fn is_disabled(nodes: &[Node], index: usize) -> bool {
     }
     let mut parent = node.parent;
     while let Some(ancestor) = parent {
-        if nodes[ancestor].name() == "fieldset" && nodes[ancestor].attribute("disabled").is_some()
-        {
+        if nodes[ancestor].name() == "fieldset" && nodes[ancestor].attribute("disabled").is_some() {
             return true;
         }
         parent = nodes[ancestor].parent;

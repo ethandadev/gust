@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use super::boxes::Decor;
 use super::css::{Align, Display, FlexDirection, Justify, Length, Style, TextAlign, TextStyle};
 use super::forms::{input_kind, is_submitter, InputKind};
 use super::{html, svg, text_runs, video, Flow, Inline, Kind, Layout, Link, Paint, Paragraph, Run};
@@ -13,6 +14,14 @@ pub(super) struct SizeLimits {
 impl SizeLimits {
     pub(super) fn clamp(self, value: f64) -> f64 {
         value.clamp(self.min, self.max)
+    }
+
+    /// Converts border-box limits to content-box limits.
+    pub(super) fn shrink(self, extra: f64) -> Self {
+        Self {
+            min: (self.min - extra).max(0.0),
+            max: self.max - extra,
+        }
     }
 }
 
@@ -74,13 +83,15 @@ impl Layout<'_> {
             };
             return (
                 Some(width.unwrap_or(intrinsic.min(available_width))),
-                Some(height.unwrap_or(
-                    style
-                        .text
-                        .line_height
-                        .resolve(style.text.size)
-                        .unwrap_or(style.text.size * 1.2),
-                )),
+                Some(
+                    height.unwrap_or(
+                        style
+                            .text
+                            .line_height
+                            .resolve(style.text.size)
+                            .unwrap_or(style.text.size * 1.2),
+                    ),
+                ),
             );
         }
         if matches!(self.nodes[index].name(), "canvas" | "video") {
@@ -154,20 +165,38 @@ impl Layout<'_> {
                 });
                 position
             });
-        let fill = style
-            .background
-            .filter(|color| color & 255 != 0)
-            .map(|color| {
-                let index = self.paint.len();
-                self.paint.push(Paint::Fill {
-                    x: area.x,
-                    y: area.y,
-                    width: area.width + left + right,
-                    height: 0.0,
-                    color,
-                });
-                index
+        if self.paint.len() >= super::MAX_PAINT_ITEMS.saturating_sub(4) {
+            return Err("Document contains too many painted items".into());
+        }
+        // SVG roots apply their own opacity while building the graphic.
+        let alpha = (style.opacity < 1.0 && node.name() != "svg").then_some(style.opacity.max(0.0));
+        if let Some(alpha) = alpha {
+            self.paint.push(Paint::OpacityPush(alpha));
+        }
+        let decor = Decor::new(
+            &style,
+            area.x,
+            area.y,
+            area.width + left + right,
+            self.viewport,
+        );
+        let decor = decor.visible().then(|| {
+            let index = self.paint.len();
+            self.paint.push(Paint::Box(decor));
+            index
+        });
+        let clip = style.clip.then(|| {
+            let index = self.paint.len();
+            let [bt, br, bb, bl] = style.border_widths();
+            self.paint.push(Paint::ClipPush {
+                x: area.x + bl,
+                y: area.y + bt,
+                width: (area.width + left + right - bl - br).max(0.0),
+                height: 0.0,
+                radii: [0.0; 4],
             });
+            (index, bt + bb)
+        });
 
         let link = self.href_for(index, inherited_link);
         let x = area.x + left;
@@ -231,27 +260,25 @@ impl Layout<'_> {
         if let Some(Paint::Hit { height, .. }) = hit.map(|index| &mut self.paint[index]) {
             *height = (end - area.y).max(0.0);
         }
-        if let Some(Paint::Fill { height, .. }) = fill.map(|index| &mut self.paint[index]) {
-            *height = (end - area.y).max(0.0);
+        let mut radii = [0.0; 4];
+        if let Some(Paint::Box(decor)) = decor.map(|index| &mut self.paint[index]) {
+            decor.set_height(end - area.y);
+            radii = decor.radii;
         }
-        if input.is_some() || node.name() == "button" {
-            let outer_width = area.width + left + right;
-            let outer_height = end - area.y;
-            let border = 1.0_f64.min(outer_width).min(outer_height).max(0.0);
-            for (x, y, width, height) in [
-                (area.x, area.y, outer_width, border),
-                (area.x, end - border, outer_width, border),
-                (area.x, area.y, border, outer_height),
-                (area.x + outer_width - border, area.y, border, outer_height),
-            ] {
-                self.paint.push(Paint::Fill {
-                    x,
-                    y,
-                    width,
-                    height,
-                    color: 0x767676ff,
-                });
+        if let Some((index, borders)) = clip {
+            if let Paint::ClipPush {
+                height,
+                radii: clip_radii,
+                ..
+            } = &mut self.paint[index]
+            {
+                *height = (end - area.y - borders).max(0.0);
+                *clip_radii = radii;
             }
+            self.paint.push(Paint::ClipPop);
+        }
+        if alpha.is_some() {
+            self.paint.push(Paint::OpacityPop);
         }
         Ok(end)
     }
@@ -429,11 +456,7 @@ impl Layout<'_> {
             {
                 continue;
             }
-            let padding = child_style.padding.map(|value| {
-                self.length(value, width, child_style)
-                    .unwrap_or(0.0)
-                    .max(0.0)
-            });
+            let padding = self.insets(child, width).total;
             let margin = child_style
                 .margin
                 .map(|value| self.length(value, width, child_style));
@@ -830,11 +853,12 @@ fn resize_background(style: Style, paint: &mut [Paint], new_height: f64) {
     } else {
         0
     };
-    if style.background.is_some_and(|color| color & 255 != 0) {
-        if let Some(Paint::Fill { height, .. }) = paint.get_mut(start) {
-            *height = new_height;
+    for item in paint.iter_mut().skip(start).take(2) {
+        if let Paint::Box(decor) = item {
+            decor.set_height(new_height);
         }
     }
+    let _ = style;
 }
 
 fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
@@ -844,6 +868,7 @@ fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
     for item in paint {
         match item {
             Paint::Fill { x, y, .. }
+            | Paint::ClipPush { x, y, .. }
             | Paint::Vector { x, y, .. }
             | Paint::Canvas { x, y, .. }
             | Paint::Video { x, y, .. }
@@ -851,10 +876,15 @@ fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
                 *x += dx;
                 *y += dy;
             }
+            Paint::Box(decor) => {
+                decor.x += dx;
+                decor.y += dy;
+            }
             Paint::Line { x, baseline, .. } => {
                 *x += dx;
                 *baseline += dy;
             }
+            Paint::ClipPop | Paint::OpacityPush(_) | Paint::OpacityPop => {}
         }
     }
     for link in links {

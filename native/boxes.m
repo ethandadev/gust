@@ -322,7 +322,7 @@ uint8_t *gust_image_decode(const uint8_t *bytes, size_t length, size_t max_pixel
         CGImageSourceRef source = CGImageSourceCreateWithData(data, NULL);
         CFRelease(data);
         if (!source) return NULL;
-        CGImageRef image = CGImageSourceCount(source) > 0 ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
+        CGImageRef image = CGImageSourceGetCount(source) > 0 ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
         CFRelease(source);
         if (!image) return NULL;
         size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);

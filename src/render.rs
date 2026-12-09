@@ -1,13 +1,14 @@
+mod boxes;
 mod css;
 mod dom;
 mod flex;
 mod forms;
 mod html;
-mod values;
 mod mse;
 mod script;
 mod selectors;
 mod svg;
+mod values;
 mod video;
 
 use std::cell::{Cell, RefCell};
@@ -569,6 +570,28 @@ impl RenderDocument {
                     } if y + height > scroll_y && *y < viewport_bottom => {
                         canvas.fill(*x, *y - scroll_y, *width, *height, *color)
                     }
+                    Paint::Box(decor)
+                        if decor.y + decor.height + 64.0 > scroll_y
+                            && decor.y - 64.0 < viewport_bottom =>
+                    {
+                        decor.paint(canvas.handle.as_ptr(), scroll_y)
+                    }
+                    Paint::ClipPush {
+                        x,
+                        y,
+                        width,
+                        height,
+                        radii,
+                    } => boxes::clip_push(
+                        canvas.handle.as_ptr(),
+                        (*x, *y - scroll_y, *width, *height),
+                        radii,
+                    ),
+                    Paint::ClipPop => boxes::clip_pop(canvas.handle.as_ptr()),
+                    Paint::OpacityPush(alpha) => {
+                        boxes::opacity_push(canvas.handle.as_ptr(), *alpha)
+                    }
+                    Paint::OpacityPop => boxes::opacity_pop(canvas.handle.as_ptr()),
                     Paint::Line {
                         x,
                         baseline,
@@ -729,6 +752,18 @@ enum Paint {
         height: f64,
         color: u32,
     },
+    /// Background, gradient, borders and shadows of one CSS box.
+    Box(boxes::Decor),
+    ClipPush {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        radii: [f64; 4],
+    },
+    ClipPop,
+    OpacityPush(f64),
+    OpacityPop,
     Line {
         x: f64,
         baseline: f64,
@@ -876,8 +911,7 @@ impl<'a> Layout<'a> {
         inherited_link: Option<usize>,
     ) -> Result<f64, String> {
         let style = self.styles[index];
-        let resolve = |value| self.length(value, available, style).unwrap_or(0.0);
-        let padding = style.padding.map(|v| resolve(v).max(0.0));
+        let padding = self.insets(index, available).total;
         let [_, right, _, left] = padding;
         let [_, mr, _, ml] = style
             .margin
@@ -888,10 +922,18 @@ impl<'a> Layout<'a> {
             preferred_width = Some(self.intrinsic_width(index)?.min(auto_width.max(0.0)));
         }
         let preferred_height = self.definite(style.height, containing_height, style);
+        let (extra_width, extra_height) = if style.border_box {
+            (left + right, padding[0] + padding[2])
+        } else {
+            (0.0, 0.0)
+        };
+        let preferred_width = preferred_width.map(|w| (w - extra_width).max(0.0));
+        let preferred_height = preferred_height.map(|h| (h - extra_height).max(0.0));
         let (preferred_width, preferred_height) =
             self.preferred_media_size(index, preferred_width, preferred_height, available);
         let width = self
             .limits(style.min_width, style.max_width, Some(available), style)
+            .shrink(extra_width)
             .clamp(preferred_width.unwrap_or(auto_width));
         let unused = available - (width + left + right + ml.unwrap_or(0.0) + mr.unwrap_or(0.0));
         let x = x + ml.unwrap_or_else(|| {
@@ -907,12 +949,9 @@ impl<'a> Layout<'a> {
             width,
             height: preferred_height,
             padding,
-            height_limits: self.limits(
-                style.min_height,
-                style.max_height,
-                containing_height,
-                style,
-            ),
+            height_limits: self
+                .limits(style.min_height, style.max_height, containing_height, style)
+                .shrink(extra_height),
         };
         self.box_contents(index, area, inherited_link)
     }

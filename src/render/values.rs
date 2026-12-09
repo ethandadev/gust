@@ -142,7 +142,9 @@ pub fn length(input: &str, auto: bool) -> Option<Length> {
     }
     if let Some(inner) = function_args(input, "calc") {
         let term = calc_sum(&mut Cursor::new(inner))?;
-        return (!term.plain).then_some(Length::Calc(term.calc)).map(simplify);
+        return (!term.plain)
+            .then_some(Length::Calc(term.calc))
+            .map(simplify);
     }
     for name in ["min", "max", "clamp"] {
         if let Some(inner) = function_args(input, name) {
@@ -151,7 +153,7 @@ pub fn length(input: &str, auto: bool) -> Option<Length> {
     }
     let split = input
         .bytes()
-        .position(|b| !(b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e') ))
+        .position(|b| !(b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e')))
         .unwrap_or(input.len());
     // `e` belongs to numbers only when followed by a digit; units such as `em` do not.
     let split = fix_exponent(input, split);
@@ -256,7 +258,12 @@ fn calc_sum(cursor: &mut Cursor) -> Option<Term> {
     let mut total = calc_product(cursor)?;
     loop {
         cursor.skip();
-        let Some(op) = cursor.input.chars().next().filter(|c| matches!(c, '+' | '-')) else {
+        let Some(op) = cursor
+            .input
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '+' | '-'))
+        else {
             return Some(total);
         };
         cursor.input = &cursor.input[1..];
@@ -273,7 +280,12 @@ fn calc_product(cursor: &mut Cursor) -> Option<Term> {
     let mut total = calc_atom(cursor)?;
     loop {
         cursor.skip();
-        let Some(op) = cursor.input.chars().next().filter(|c| matches!(c, '*' | '/')) else {
+        let Some(op) = cursor
+            .input
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '*' | '/'))
+        else {
             return Some(total);
         };
         cursor.input = &cursor.input[1..];
@@ -479,7 +491,12 @@ fn rgb_function(args: &str) -> Option<u32> {
         };
         Some(value.clamp(0.0, 255.0).round() as u32)
     };
-    Some(channel(&parts[0])? << 24 | channel(&parts[1])? << 16 | channel(&parts[2])? << 8 | alpha_part(&parts)?)
+    Some(
+        channel(&parts[0])? << 24
+            | channel(&parts[1])? << 16
+            | channel(&parts[2])? << 8
+            | alpha_part(&parts)?,
+    )
 }
 
 fn hsl_function(args: &str) -> Option<u32> {
@@ -496,7 +513,8 @@ fn hsl_function(args: &str) -> Option<u32> {
         number(hue_text)?
     };
     hue = hue.rem_euclid(360.0);
-    let percent = |s: &str| number(s.strip_suffix('%').unwrap_or(s)).map(|n| (n / 100.0).clamp(0.0, 1.0));
+    let percent =
+        |s: &str| number(s.strip_suffix('%').unwrap_or(s)).map(|n| (n / 100.0).clamp(0.0, 1.0));
     let saturation = percent(&parts[1])?;
     let lightness = percent(&parts[2])?;
     let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
@@ -741,9 +759,16 @@ pub fn linear_gradient(input: &str) -> Option<Gradient> {
             }
             return None;
         };
-        let position = positions.first().and_then(|p| p.strip_suffix('%')).and_then(number);
+        let position = positions
+            .first()
+            .and_then(|p| p.strip_suffix('%'))
+            .and_then(number);
         colors.push((position.map(|p| p as f32 / 100.0), value));
-        if let Some(second) = positions.get(1).and_then(|p| p.strip_suffix('%')).and_then(number) {
+        if let Some(second) = positions
+            .get(1)
+            .and_then(|p| p.strip_suffix('%'))
+            .and_then(number)
+        {
             colors.push((Some(second as f32 / 100.0), value));
         }
     }
@@ -915,7 +940,9 @@ pub fn tracks(input: &str) -> Option<Tracks> {
     for token in split_top(input) {
         if let Some(args) = function_args(token, "repeat") {
             let parts = split_commas(args);
-            let [times, body] = parts[..] else { return None };
+            let [times, body] = parts[..] else {
+                return None;
+            };
             if times == "auto-fill" || times == "auto-fit" {
                 let min = match body.strip_prefix("minmax(") {
                     Some(inner) => {
@@ -930,7 +957,10 @@ pub fn tracks(input: &str) -> Option<Tracks> {
                 }
                 continue;
             }
-            let times: usize = times.parse().ok().filter(|n| (1..=MAX_TRACKS).contains(n))?;
+            let times: usize = times
+                .parse()
+                .ok()
+                .filter(|n| (1..=MAX_TRACKS).contains(n))?;
             let inner: Vec<Track> = split_top(body)
                 .into_iter()
                 .map(track)
@@ -1048,9 +1078,15 @@ fn media_feature(feature: &str, viewport: (f64, f64), dark_scheme: bool) -> bool
             } else {
                 continue;
             };
-            let Some(bound) = media_length(bound) else { return false };
+            let Some(bound) = media_length(bound) else {
+                return false;
+            };
             let actual = if name == "width" { width } else { height };
-            let (l, r) = if flipped { (bound, actual) } else { (actual, bound) };
+            let (l, r) = if flipped {
+                (bound, actual)
+            } else {
+                (actual, bound)
+            };
             return match op {
                 ">=" => l >= r,
                 "<=" => l <= r,
@@ -1158,7 +1194,12 @@ mod tests {
         set_environment((800.0, 600.0), false);
         assert_eq!(color("light-dark(#fff, #000)"), Some(0xffffffff));
         for pair in NAMED_COLORS.windows(2) {
-            assert!(pair[0].0 < pair[1].0, "{} must sort before {}", pair[0].0, pair[1].0);
+            assert!(
+                pair[0].0 < pair[1].0,
+                "{} must sort before {}",
+                pair[0].0,
+                pair[1].0
+            );
         }
     }
 

@@ -4,12 +4,12 @@ use std::rc::Rc;
 use super::html::{preorder, Kind, Node};
 use super::selectors::{self, Pseudo, Selector};
 use super::values::{
-    self, color_or_current, length, linear_gradient, number, shadows, split_top,
-    tracks, Gradient, Shadow, Tracks,
+    self, color_or_current, length, linear_gradient, number, shadows, split_top, tracks, Gradient,
+    Shadow, Tracks,
 };
 
-pub use super::values::{Length, Track};
 pub(super) use super::values::{color, opacity};
+pub use super::values::{Length, Track};
 
 const MAX_RULES: usize = 60_000;
 const MAX_VAR_EXPANSION: usize = 16 * 1024;
@@ -516,12 +516,27 @@ input[type=hidden i] { display: none }
 
 /// Form controls get a clean, modern look that author CSS can override.
 fn form_sheet(dark: bool) -> String {
-    let (field_bg, field_fg, border, border_hover, placeholder, disabled_bg, disabled_fg, accent, button_bg) =
-        if dark {
-            ("#1e1f22", "#e8e8ea", "#5c5f66", "#8a8d94", "#8b8e96", "#2b2c30", "#808389", "#4d8dff", "#2f3136")
-        } else {
-            ("#ffffff", "#1b1b1f", "#8f8f9d", "#5f5f6b", "#757580", "#f3f3f5", "#8a8a93", "#0060df", "#efeff3")
-        };
+    let (
+        field_bg,
+        field_fg,
+        border,
+        border_hover,
+        placeholder,
+        disabled_bg,
+        disabled_fg,
+        accent,
+        button_bg,
+    ) = if dark {
+        (
+            "#1e1f22", "#e8e8ea", "#5c5f66", "#8a8d94", "#8b8e96", "#2b2c30", "#808389", "#4d8dff",
+            "#2f3136",
+        )
+    } else {
+        (
+            "#ffffff", "#1b1b1f", "#8f8f9d", "#5f5f6b", "#757580", "#f3f3f5", "#8a8a93", "#0060df",
+            "#efeff3",
+        )
+    };
     let _ = border_hover;
     format!(
         "
@@ -654,7 +669,11 @@ pub fn compute_all<'a>(
                 changed = true;
             }
         }
-        let node_vars = if changed { Rc::new(own_vars) } else { parent_vars };
+        let node_vars = if changed {
+            Rc::new(own_vars)
+        } else {
+            parent_vars
+        };
         let resolved = resolve_values(&order_list, &node_vars);
         cascade(&resolved, &parent, &mut style, viewport);
         // `::placeholder` colors apply to the control, which draws its own hint.
@@ -713,7 +732,11 @@ pub fn compute_all<'a>(
         let mut copy: Vec<Node> = nodes.to_vec();
         for (parent, pseudo, style, text) in generated {
             let id = copy.len();
-            let name = if pseudo == Pseudo::Before { "::before" } else { "::after" };
+            let name = if pseudo == Pseudo::Before {
+                "::before"
+            } else {
+                "::after"
+            };
             copy.push(Node {
                 kind: Kind::Element {
                     name: name.into(),
@@ -744,7 +767,10 @@ pub fn compute_all<'a>(
         }
         extra = Some(copy);
     }
-    Computed { styles, nodes: extra }
+    Computed {
+        styles,
+        nodes: extra,
+    }
 }
 
 fn content_text(raw: &str, node: &Node) -> Option<String> {
@@ -760,7 +786,10 @@ fn content_text(raw: &str, node: &Node) -> Option<String> {
             .or_else(|| token.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')))
         {
             result.push_str(&unescape(quoted));
-        } else if let Some(name) = token.strip_prefix("attr(").and_then(|t| t.strip_suffix(')')) {
+        } else if let Some(name) = token
+            .strip_prefix("attr(")
+            .and_then(|t| t.strip_suffix(')'))
+        {
             result.push_str(node.attribute(name.trim()).unwrap_or(""));
         } else if token == "open-quote" {
             result.push('\u{201c}');
@@ -800,7 +829,10 @@ fn unescape(input: &str) -> String {
             if chars.peek() == Some(&' ') {
                 chars.next();
             }
-            if let Some(ch) = u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32) {
+            if let Some(ch) = u32::from_str_radix(&digits, 16)
+                .ok()
+                .and_then(char::from_u32)
+            {
                 result.push(ch);
             }
         }
@@ -1138,7 +1170,12 @@ fn grid_line(v: &str) -> Option<GridLine> {
         if part == "auto" {
             return Some((0, 0));
         }
-        Some((part.parse().ok().filter(|n: &i32| n.abs() <= 1000 && *n != 0)?, 0))
+        Some((
+            part.parse()
+                .ok()
+                .filter(|n: &i32| n.abs() <= 1000 && *n != 0)?,
+            0,
+        ))
     };
     let first = parse_one(parts.first()?)?;
     let second = match parts.get(1) {
@@ -1179,7 +1216,9 @@ fn declaration(name: &str, v: &str, result: &mut Vec<Value>) {
             }
         }
         "color" => color(v).map(Value::Color),
-        "background-color" => color_or_current(v).and_then(|c| c.map(|c| Value::Background(Some(c)))),
+        "background-color" => {
+            color_or_current(v).and_then(|c| c.map(|c| Value::Background(Some(c))))
+        }
         "background" => {
             background(v, result);
             None
@@ -1396,7 +1435,9 @@ fn declaration(name: &str, v: &str, result: &mut Vec<Value>) {
             }
             None
         }
-        "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius"
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
         | "border-bottom-left-radius" => {
             let corner = match name {
                 "border-top-left-radius" => 0,
@@ -1523,7 +1564,10 @@ fn declaration(name: &str, v: &str, result: &mut Vec<Value>) {
             None
         }
         "grid-auto-rows" => Some(Value::GridAutoRow(
-            split_top(v).first().and_then(|t| tracks(t)).map(|t| t.tracks[0]),
+            split_top(v)
+                .first()
+                .and_then(|t| tracks(t))
+                .map(|t| t.tracks[0]),
         )),
         "grid-column" => grid_line(v).map(Value::GridColumn),
         "grid-row" => grid_line(v).map(Value::GridRow),
@@ -1569,7 +1613,9 @@ fn declaration(name: &str, v: &str, result: &mut Vec<Value>) {
                 match (side_index(side), property) {
                     (Some(side), "width") => border_width(v).map(|w| Value::BorderWidth(side, w)),
                     (Some(side), "style") => border_style(v).map(|s| Value::BorderStyle(side, s)),
-                    (Some(side), "color") => color_or_current(v).map(|c| Value::BorderColor(side, c)),
+                    (Some(side), "color") => {
+                        color_or_current(v).map(|c| Value::BorderColor(side, c))
+                    }
                     _ => None,
                 }
             } else {
@@ -1630,7 +1676,8 @@ fn background(v: &str, result: &mut Vec<Value>) {
     for token in split_top(v) {
         if token.starts_with("linear-gradient(") || token.starts_with("-webkit-linear-gradient(") {
             gradient = Some(linear_gradient(token));
-        } else if token.starts_with("url(") || token.starts_with("radial-gradient(")
+        } else if token.starts_with("url(")
+            || token.starts_with("radial-gradient(")
             || token.starts_with("conic-gradient(")
         {
             gradient = Some(None);
@@ -1649,8 +1696,9 @@ fn family(input: &str) -> u32 {
     {
         match name {
             "system-ui" | "sans-serif" | "-apple-system" | "blinkmacsystemfont" | "arial"
-            | "helvetica" | "helvetica neue" | "segoe ui" | "roboto" | "inter" | "ui-sans-serif"
-            | "verdana" | "tahoma" | "trebuchet ms" | "sf pro text" | "sf pro display" => return 8,
+            | "helvetica" | "helvetica neue" | "segoe ui" | "roboto" | "inter"
+            | "ui-sans-serif" | "verdana" | "tahoma" | "trebuchet ms" | "sf pro text"
+            | "sf pro display" => return 8,
             "serif" | "times" | "times new roman" | "georgia" | "ui-serif" => return 0,
             "monospace" | "menlo" | "courier" | "courier new" | "monaco" | "consolas"
             | "ui-monospace" | "sfmono-regular" | "sf mono" => return 16,
@@ -1686,7 +1734,10 @@ fn font(input: &str, result: &mut Vec<Value>) {
             };
             result.push(Value::LineHeight(px, factor));
             let remaining = tokens[position + 1..].join(" ");
-            result.push(Value::Family(family(&remaining), is_generic_monospace(&remaining)));
+            result.push(Value::Family(
+                family(&remaining),
+                is_generic_monospace(&remaining),
+            ));
             return;
         }
         match *part {
@@ -1920,7 +1971,9 @@ mod tests {
         let page = "<style>:root{--c:#00f;--pad:4px} .a{--c:#0f0} p{color:var(--c);padding:var(--pad) var(--missing, 7px);margin-left:calc(var(--pad) * 2)}</style><div class=a><p>x</p></div><p id=o>y</p>";
         let nodes = parse(page).unwrap();
         let styles = compute(&nodes, (800.0, 600.0));
-        let paragraphs: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].name() == "p").collect();
+        let paragraphs: Vec<usize> = (0..nodes.len())
+            .filter(|&i| nodes[i].name() == "p")
+            .collect();
         assert_eq!(styles[paragraphs[0]].text.color, 0x00ff00ff);
         assert_eq!(styles[paragraphs[1]].text.color, 0x0000ffff);
         let p = styles[paragraphs[0]];
@@ -1945,7 +1998,10 @@ mod tests {
         assert_eq!(compute(&nodes, (800.0, 600.0))[i].text.color, 0x0000ffff);
         assert_eq!(compute(&nodes, (500.0, 600.0))[i].text.color, 0xff0000ff);
         // The statement at-rule must not swallow the following rule.
-        assert!(matches!(compute(&nodes, (500.0, 600.0))[i].margin[0], Length::Px(0.0)));
+        assert!(matches!(
+            compute(&nodes, (500.0, 600.0))[i].margin[0],
+            Length::Px(0.0)
+        ));
     }
 
     #[test]
@@ -1975,7 +2031,10 @@ mod tests {
         assert_eq!(s.border[3].color, None);
         assert!(matches!(s.radius[1], Length::Px(5.0)));
         assert!(matches!(s.radius[2], Length::Px(3.0)));
-        let none = style_of("<style>div{border:1px solid red;border:none}</style><div></div>", "div");
+        let none = style_of(
+            "<style>div{border:1px solid red;border:none}</style><div></div>",
+            "div",
+        );
         assert_eq!(none.border_widths(), [0.0; 4]);
     }
 
@@ -2005,7 +2064,10 @@ mod tests {
         let code = style_of("<p><code>x</code></p>", "code");
         assert_eq!(code.text.size, 13.0);
         assert_eq!(code.text.flags & FAMILY_MASK, 16);
-        let author = style_of("<style>code{font-family:Menlo, monospace}</style><code>x</code>", "code");
+        let author = style_of(
+            "<style>code{font-family:Menlo, monospace}</style><code>x</code>",
+            "code",
+        );
         assert_eq!(author.text.size, 16.0);
         let hidden = style_of("<div hidden></div>", "div");
         assert_eq!(hidden.display, Display::None);
