@@ -592,7 +592,9 @@ fn retry_resumes_a_dropped_connection_from_where_it_stopped() {
         .start(&fixture.url(&format!("/file/{size}?break=120000&cd=attachment%3B%20filename%3Dretry.bin")), None)
         .expect("start");
     let failed = wait_for_state(&manager, &id, State::Failed);
-    assert_eq!(failed.received, 120_000);
+    // The reset can discard bytes still in flight, so only bound what arrived.
+    assert!(failed.received > 0 && failed.received <= 120_000, "received {}", failed.received);
+    assert_eq!(partial_size(&directory.join("retry.bin.download")), failed.received as u64);
     assert!(failed.resumable);
     assert!(directory.join("retry.bin.download").exists());
 
@@ -600,7 +602,7 @@ fn retry_resumes_a_dropped_connection_from_where_it_stopped() {
     let done = wait_for_state(&manager, &id, State::Completed);
     assert_eq!(done.filename, "retry.bin");
     assert_eq!(std::fs::read(directory.join("retry.bin")).expect("read"), expected(size));
-    assert!(fixture.requests().iter().any(|line| line.contains("range=bytes=120000-")));
+    assert!(fixture.requests().iter().any(|line| line.contains(&format!("range=bytes={}-", failed.received))));
     assert!(done.error.is_empty());
 }
 
@@ -940,4 +942,182 @@ fn a_damaged_or_forged_list_cannot_inject_downloads() {
     let good = manager.info("good").expect("the valid entry loads");
     assert_eq!(good.state, State::Completed);
     assert!(manager.info("traversal").is_none() && manager.info("downgraded").is_none());
+}
+
+fn states(manager: &Manager, ids: &[String]) -> Vec<State> {
+    ids.iter().map(|id| manager.info(id).expect("info").state).collect()
+}
+
+#[test]
+fn concurrent_downloads_are_capped_and_queued_ones_start_as_slots_free_up() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("cap");
+    let manager = Manager::new(directory.path(), None, 2, 1 << 30);
+    manager.set_fixture_root(&fixture.ca_der);
+    let ids: Vec<String> = (0..5)
+        .map(|n| {
+            manager
+                .start(&fixture.url(&format!("/file/600000?chunk=50000&delay=30&cd=attachment%3B%20filename%3Dq{n}.bin")), None)
+                .expect("start")
+        })
+        .collect();
+
+    let mut peak = 0;
+    let mut saw_queued = false;
+    wait_until("all complete", || {
+        let current = states(&manager, &ids);
+        let active = current.iter().filter(|state| **state == State::Downloading).count();
+        peak = peak.max(active);
+        assert!(active <= 2, "{active} active: {current:?}");
+        saw_queued |= current.contains(&State::Queued);
+        // Queued downloads start in the order they were added.
+        let first_queued = current.iter().position(|state| *state == State::Queued);
+        if let Some(index) = first_queued {
+            assert!(!current[index..].iter().any(|state| matches!(state, State::Downloading | State::Completed)), "{current:?}");
+        }
+        current.iter().all(|state| *state == State::Completed)
+    });
+    assert_eq!(peak, 2);
+    assert!(saw_queued);
+    for n in 0..5 {
+        assert_eq!(std::fs::read(directory.join(&format!("q{n}.bin"))).expect("read"), expected(600_000));
+    }
+}
+
+#[test]
+fn pausing_an_active_download_hands_its_slot_to_the_next_queued_one() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("slots");
+    let manager = Manager::new(directory.path(), None, 1, 1 << 30);
+    manager.set_fixture_root(&fixture.ca_der);
+    let url = |name: &str| fixture.url(&format!("/file/800000?chunk=20000&delay=30&cd=attachment%3B%20filename%3D{name}"));
+    let first = manager.start(&url("one.bin"), None).expect("one");
+    let second = manager.start(&url("two.bin"), None).expect("two");
+    assert_eq!(manager.info(&second).expect("info").state, State::Queued);
+    wait_for_bytes(&manager, &first, 100_000);
+
+    assert!(manager.pause(&first));
+    wait_for_bytes(&manager, &second, 50_000);
+    assert_eq!(manager.info(&first).expect("info").state, State::Paused);
+    assert_eq!(manager.info(&second).expect("info").state, State::Downloading);
+
+    // A queued download can itself be paused, and resumed into the queue.
+    let third = manager.start(&url("three.bin"), None).expect("three");
+    assert!(manager.pause(&third));
+    assert_eq!(manager.info(&third).expect("info").state, State::Paused);
+    assert!(manager.resume(&first));
+    assert_eq!(manager.info(&first).expect("info").state, State::Queued);
+
+    wait_for_state(&manager, &second, State::Completed);
+    // Now `first` gets the slot; `third` stays paused until asked.
+    wait_for_state(&manager, &first, State::Completed);
+    assert_eq!(manager.info(&third).expect("info").state, State::Paused);
+    assert!(manager.resume(&third));
+    wait_for_state(&manager, &third, State::Completed);
+    for name in ["one.bin", "two.bin", "three.bin"] {
+        assert_eq!(std::fs::read(directory.join(name)).expect("read"), expected(800_000));
+    }
+}
+
+#[test]
+fn the_concurrency_limit_defaults_to_four_when_unset() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("defaultcap");
+    let manager = Manager::new(directory.path(), None, 0, 0);
+    manager.set_fixture_root(&fixture.ca_der);
+    let ids: Vec<String> = (0..7)
+        .map(|_| manager.start(&fixture.url("/file/400000?chunk=50000&delay=30"), None).expect("start"))
+        .collect();
+    let mut peak = 0;
+    wait_until("all complete", || {
+        let current = states(&manager, &ids);
+        peak = peak.max(current.iter().filter(|state| **state == State::Downloading).count());
+        current.iter().all(|state| *state == State::Completed)
+    });
+    assert_eq!(peak, 4);
+}
+
+#[test]
+fn files_over_the_size_limit_are_refused_before_and_while_streaming() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("sizecap");
+    let limit = 100_000;
+    let manager = Manager::new(directory.path(), None, 4, limit);
+    manager.set_fixture_root(&fixture.ca_der);
+
+    // Announced up front: refused from the headers alone, nothing is created.
+    let announced = manager.start(&fixture.url("/file/200000"), None).expect("announced");
+    let info = wait_for_state(&manager, &announced, State::Failed);
+    assert!(info.error.contains("larger"), "error {:?}", info.error);
+    assert_eq!(info.received, 0);
+    let absurd = manager.start(&fixture.url("/file/10?declared=999999999999999"), None).expect("absurd");
+    assert!(wait_for_state(&manager, &absurd, State::Failed).error.contains("larger"));
+    assert!(directory.files().is_empty(), "files: {:?}", directory.files());
+
+    // No Content-Length: the limit is enforced as bytes arrive and the file is removed.
+    let streamed = manager
+        .start(&fixture.url("/file/400000?chunked=1&chunk=20000&delay=10"), None)
+        .expect("streamed");
+    let info = wait_for_state(&manager, &streamed, State::Failed);
+    assert!(info.error.contains("larger"), "error {:?}", info.error);
+    assert!(info.received <= (limit + 20_000) as i64 * 2);
+    assert!(directory.files().is_empty(), "files: {:?}", directory.files());
+
+    // Exactly at the limit is fine, with or without a Content-Length.
+    let exact = manager.start(&fixture.url("/file/100000?cd=attachment%3B%20filename%3Dexact.bin"), None).expect("exact");
+    wait_for_state(&manager, &exact, State::Completed);
+    let chunked = manager
+        .start(&fixture.url("/file/100000?chunked=1&cd=attachment%3B%20filename%3Dchunked.bin"), None)
+        .expect("chunked");
+    wait_for_state(&manager, &chunked, State::Completed);
+    assert_eq!(std::fs::read(directory.join("exact.bin")).expect("read"), expected(100_000));
+    assert_eq!(std::fs::read(directory.join("chunked.bin")).expect("read"), expected(100_000));
+}
+
+#[test]
+fn too_many_unfinished_downloads_are_refused_but_finished_ones_do_not_count() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("openlimit");
+    let manager = Manager::new(directory.path(), None, 1, 1 << 30);
+    manager.set_fixture_root(&fixture.ca_der);
+    let slow = fixture.url("/file/50000000?chunk=1000&delay=100");
+    let mut ids = Vec::new();
+    for _ in 0..100 {
+        ids.push(manager.start(&slow, None).expect("within the limit"));
+    }
+    let error = manager.start(&slow, None).expect_err("the 101st unfinished download");
+    assert!(error.contains("Too many"), "error {error:?}");
+
+    // Cancelled entries no longer count as open.
+    assert!(manager.cancel(&ids[50]));
+    let again = manager.start(&slow, None).expect("a slot opened up");
+    assert!(manager.remove(&again, false));
+    assert!(manager.start(&slow, None).is_ok());
+}
+
+#[test]
+fn a_huge_saved_list_is_trimmed_to_the_listing_limit() {
+    let fixture = Fixture::start();
+    let directory = TempDir::new("hugelist");
+    let support = TempDir::new("hugelist-state");
+    let state = support.join("downloads.json");
+    let dir = directory.path().to_string_lossy().into_owned();
+    let entries: Vec<String> = (0..1300)
+        .map(|n| {
+            format!(
+                "{{\"id\":\"id-{n}\",\"url\":\"https://example.com/{n}\",\"directory\":\"{dir}\",\"filename\":\"f{n}.bin\",\"state\":3,\"received\":1,\"total\":1}}"
+            )
+        })
+        .collect();
+    std::fs::write(&state, format!("{{\"version\":1,\"downloads\":[{}]}}", entries.join(","))).expect("write");
+    let manager = persistent_manager(&fixture, &directory, &state);
+    assert_eq!(manager.list_json().matches("\"id\":").count(), 1000);
+    assert!(manager.info("id-0").is_some() && manager.info("id-999").is_some());
+    assert!(manager.info("id-1000").is_none());
+
+    // A state file past the size limit is ignored rather than parsed.
+    let oversized = TempDir::new("oversized-state");
+    let big = oversized.join("downloads.json");
+    std::fs::write(&big, vec![b' '; 9 * 1024 * 1024]).expect("write");
+    assert_eq!(persistent_manager(&fixture, &directory, &big).list_json(), "[]");
 }
