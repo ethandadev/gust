@@ -4,6 +4,7 @@
 
 pub mod cookies;
 pub mod downloads;
+pub mod fetch;
 pub mod net;
 pub mod socket;
 pub mod useragent;

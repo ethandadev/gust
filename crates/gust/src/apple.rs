@@ -387,8 +387,23 @@ extern "C" fn gust_rust_collect_resources(
         let Some(document) = document_ref(document) else {
             return;
         };
-        for (slot, src) in document.external_scripts() {
-            unsafe { gust_add_external_resource(context, slot, 0, src.as_ptr(), src.len()) };
+        // Kind 0 is a plain script; 4 and 5 are `crossorigin` (anonymous / use-credentials) and
+        // must be fetched with a CORS check.
+        for fetch in document.external_script_fetches() {
+            let kind = match fetch.cors {
+                None => 0,
+                Some(render::CrossOrigin::Anonymous) => 4,
+                Some(render::CrossOrigin::UseCredentials) => 5,
+            };
+            unsafe {
+                gust_add_external_resource(
+                    context,
+                    fetch.slot,
+                    kind,
+                    fetch.url.as_ptr(),
+                    fetch.url.len(),
+                )
+            };
         }
         if styles_allowed {
             for (slot, href) in document.external_stylesheets().take(MAX_STYLESHEETS) {
@@ -522,6 +537,7 @@ extern "C" fn gust_rust_fetch_resource(
     src: *const u8,
     len: usize,
     stylesheet: bool,
+    cors: u8,
     context: *mut c_void,
 ) {
     let result = catch_unwind(|| {
@@ -534,6 +550,11 @@ extern "C" fn gust_rust_fetch_resource(
             .ok_or("invalid resource URL")?;
         let source = if stylesheet {
             net::fetch_browser_resource(document_url, src, true)?
+        } else if cors != 0 {
+            let (url, source) = gust_net::fetch::fetch_script(document_url, src, cors == 2)
+                .map_err(String::from)?;
+            unsafe { gust_set_resource_url(context, url.as_ptr(), url.len()) };
+            source
         } else {
             let (url, source) = net::fetch_browser_module(document_url, src)?;
             unsafe { gust_set_resource_url(context, url.as_ptr(), url.len()) };

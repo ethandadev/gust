@@ -650,3 +650,427 @@ fn document_cookie_api_shares_the_session_jar_and_refuses_http_only_and_insecure
     ));
     assert_eq!(document_cookie("http://document-cookie-api.example/"), "");
 }
+
+/// The Fetch API against the loopback fixture's /cors routes. The page lives on `alt.localhost`
+/// and the server on `localhost`, so those requests are cross-origin and cross-site.
+mod cors {
+    use super::*;
+    use crate::fetch::{
+        fetch_in, Credentials, FetchRequest, FetchResponse, Mode, Redirect, ReferrerPolicy,
+        ResponseType,
+    };
+    use crate::net::ErrorKind;
+
+    struct Setup {
+        fixture: Fixture,
+        session: BrowserSession,
+    }
+
+    impl Setup {
+        fn start() -> Option<Self> {
+            let fixture = Fixture::start();
+            let session = BrowserSession::new(&fixture.ca_der)?;
+            Some(Self { fixture, session })
+        }
+
+        /// A page on another origin and site than the server.
+        fn page(&self) -> String {
+            format!(
+                "https://alt.localhost:{}/app/page?x=1#frag",
+                self.fixture.port
+            )
+        }
+
+        /// A page on the server's own origin.
+        fn own_page(&self) -> String {
+            self.fixture.url("/app/page?x=1")
+        }
+
+        fn request(&self, document: &str, path: &str) -> FetchRequest {
+            FetchRequest::new(document, &self.fixture.url(path))
+        }
+
+        fn send(&self, request: &FetchRequest) -> Result<FetchResponse, NetError> {
+            fetch_in(&self.session, &[], request)
+        }
+
+        fn log(&self) -> Vec<String> {
+            let text = String::from_utf8(self.fixture.fetch("/cors-log").unwrap().body).unwrap();
+            text.lines().map(str::to_owned).collect()
+        }
+
+        fn reset(&self) {
+            self.fixture.fetch("/cors-reset").unwrap();
+        }
+    }
+
+    fn text(response: &FetchResponse) -> String {
+        String::from_utf8(response.body.clone()).unwrap()
+    }
+
+    fn blocked(result: Result<FetchResponse, NetError>, detail: &str) {
+        match result {
+            Err(error) => {
+                assert_eq!(error.kind, ErrorKind::Blocked, "{error}");
+                assert!(error.detail.contains(detail), "{error}");
+            }
+            Ok(response) => panic!("expected {detail:?}, got HTTP {}", response.status),
+        }
+    }
+
+    fn urlencode(text: &str) -> String {
+        text.bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (byte as char).to_string()
+                }
+                other => format!("%{other:02X}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_simple_cross_origin_get_needs_allow_origin_and_sends_origin_and_a_trimmed_referrer() {
+        let Some(setup) = Setup::start() else { return };
+        let page = setup.page();
+        blocked(
+            setup.send(&setup.request(&page, "/cors/plain")),
+            "no Access-Control-Allow-Origin",
+        );
+        blocked(
+            setup.send(&setup.request(&page, "/cors/plain?acao=https://other.test")),
+            "expected",
+        );
+
+        let response = setup
+            .send(&setup.request(&page, "/cors/plain?acao=origin"))
+            .unwrap();
+        assert_eq!(response.response_type, ResponseType::Cors);
+        let body = text(&response);
+        let origin = format!("https://alt.localhost:{}", setup.fixture.port);
+        assert!(body.contains(&format!("origin={origin} ")), "{body}");
+        // strict-origin-when-cross-origin: the origin, never the path, query or fragment.
+        assert!(body.contains(&format!("referer={origin}/ ")), "{body}");
+
+        let wildcard = setup
+            .send(&setup.request(&page, "/cors/plain?acao=*"))
+            .unwrap();
+        assert_eq!(wildcard.status, 200);
+
+        let mut none = setup.request(&page, "/cors/plain?acao=origin");
+        none.referrer_policy = ReferrerPolicy::NoReferrer;
+        assert!(text(&setup.send(&none).unwrap()).contains("referer= "));
+        let mut full = setup.request(&page, "/cors/plain?acao=origin");
+        full.referrer_policy = ReferrerPolicy::UnsafeUrl;
+        let body = text(&setup.send(&full).unwrap());
+        assert!(
+            body.contains("/app/page?x=1 ") && !body.contains("#frag"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn only_safelisted_and_exposed_response_headers_are_readable_and_set_cookie_never() {
+        let Some(setup) = Setup::start() else { return };
+        let page = setup.page();
+        let response = setup
+            .send(&setup.request(&page, "/cors/h?acao=origin&expose=X-Open&setcookie=a%3D1"))
+            .unwrap();
+        assert_eq!(response.header("x-open"), Some("open"));
+        assert_eq!(response.header("x-secret"), None);
+        assert_eq!(response.header("set-cookie"), None);
+        assert!(response.header("content-type").is_some());
+        let star = setup
+            .send(&setup.request(&page, "/cors/h?acao=origin&expose=*"))
+            .unwrap();
+        assert_eq!(star.header("x-secret"), Some("secret"));
+        // Credentialed requests never get the wildcard.
+        let mut credentialed = setup.request(&page, "/cors/h?acao=origin&acac=true&expose=*");
+        credentialed.credentials = Credentials::Include;
+        assert_eq!(setup.send(&credentialed).unwrap().header("x-secret"), None);
+    }
+
+    #[test]
+    fn credentialed_requests_need_a_specific_origin_and_allow_credentials() {
+        let Some(setup) = Setup::start() else { return };
+        let page = setup.page();
+        let mut request = setup.request(&page, "/cors/c?acao=*");
+        request.credentials = Credentials::Include;
+        blocked(setup.send(&request), "expected");
+        let mut request = setup.request(&page, "/cors/c?acao=origin");
+        request.credentials = Credentials::Include;
+        blocked(setup.send(&request), "Access-Control-Allow-Credentials");
+        let mut request = setup.request(&page, "/cors/c?acao=origin&acac=true");
+        request.credentials = Credentials::Include;
+        assert_eq!(setup.send(&request).unwrap().status, 200);
+    }
+
+    #[test]
+    fn no_cookie_crosses_to_another_site_even_with_credentials_include() {
+        let Some(setup) = Setup::start() else { return };
+        // The server's own site has cookies (set by a top-level visit).
+        cookie_echo(&setup.session, &setup.fixture.url("/cookie-set"), "");
+        let page = setup.page();
+        let mut request = setup.request(&page, "/cors/c?acao=origin&acac=true");
+        request.credentials = Credentials::Include;
+        let body = text(&setup.send(&request).unwrap());
+        assert!(
+            body.contains("cookie= "),
+            "a cross-site request carried cookies: {body}"
+        );
+        // And what a cross-site response sets is not stored.
+        let mut set = setup.request(&page, "/cors/c?acao=origin&acac=true&setcookie=leak%3D1");
+        set.credentials = Credentials::Include;
+        setup.send(&set).unwrap();
+        let echoed = cookie_echo(&setup.session, &setup.fixture.url("/cookie-echo"), "");
+        assert!(!echoed.contains("leak"), "{echoed}");
+        // From a page on the server's own site the same request does carry them.
+        let own = setup.own_page();
+        let mut same_site = setup.request(&own, "/cors/c");
+        same_site.credentials = Credentials::Include;
+        let body = text(&setup.send(&same_site).unwrap());
+        assert!(
+            body.contains("plain=1") && body.contains("strict=2"),
+            "{body}"
+        );
+        // `omit` sends none even there, and the default sends them to the same origin.
+        let mut omit = setup.request(&own, "/cors/c");
+        omit.credentials = Credentials::Omit;
+        assert!(text(&setup.send(&omit).unwrap()).contains("cookie= "));
+        assert!(text(&setup.send(&setup.request(&own, "/cors/c")).unwrap()).contains("plain=1"));
+    }
+
+    #[test]
+    fn unsafe_methods_and_headers_trigger_a_preflight_that_is_checked_and_cached() {
+        let Some(setup) = Setup::start() else { return };
+        let page = setup.page();
+        let put = |path: &str| {
+            let mut request = setup.request(&page, path);
+            request.method = "PUT".into();
+            request.headers = vec![
+                ("X-Custom".into(), "1".into()),
+                ("Content-Type".into(), "application/json".into()),
+                ("Cookie".into(), "evil=1".into()),
+            ];
+            request.body = b"{}".to_vec();
+            request
+        };
+        setup.reset();
+        let allowed = "acao=origin&acam=PUT&acah=x-custom,content-type&maxage=60";
+        let response = setup.send(&put(&format!("/cors/p1?{allowed}"))).unwrap();
+        let body = text(&response);
+        assert!(
+            body.contains("body={}") && body.contains("ct=application/json"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("evil"),
+            "a forbidden header was sent: {body}"
+        );
+        let log = setup.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(
+            log[0].starts_with("OPTIONS /cors/p1") && log[0].contains("cookie= "),
+            "{log:?}"
+        );
+        assert!(
+            log[0].contains("acrm=PUT") && log[0].contains("acrh=content-type,x-custom"),
+            "{log:?}"
+        );
+        assert!(log[1].starts_with("PUT /cors/p1"), "{log:?}");
+        // The preflight is cached for max-age, so the second request skips it.
+        setup.send(&put(&format!("/cors/p1?{allowed}"))).unwrap();
+        assert_eq!(setup.log().len(), 3);
+        assert_eq!(setup.session.preflight.len(), 1);
+
+        // Failures: method, header, status, missing origin, wildcard with credentials.
+        blocked(
+            setup.send(&put(
+                "/cors/p2?acao=origin&acam=POST&acah=x-custom,content-type",
+            )),
+            "method PUT",
+        );
+        blocked(
+            setup.send(&put("/cors/p3?acao=origin&acam=PUT&acah=x-custom")),
+            "content-type",
+        );
+        blocked(
+            setup.send(&put("/cors/p4?acao=origin&acam=PUT&acah=*&pstatus=403")),
+            "HTTP 403",
+        );
+        blocked(
+            setup.send(&put("/cors/p5?acam=PUT&acah=*")),
+            "no Access-Control-Allow-Origin",
+        );
+        let mut credentialed = put("/cors/p6?acao=origin&acac=true&acam=*&acah=*");
+        credentialed.credentials = Credentials::Include;
+        blocked(setup.send(&credentialed), "method PUT");
+        // Wildcards do work without credentials.
+        assert!(setup.send(&put("/cors/p7?acao=*&acam=*&acah=*")).is_ok());
+        // A failed preflight means the actual request was never sent.
+        assert!(setup
+            .log()
+            .iter()
+            .all(|line| !line.starts_with("PUT /cors/p2")));
+    }
+
+    #[test]
+    fn redirects_are_rechecked_per_hop_and_the_modes_apply() {
+        let Some(setup) = Setup::start() else { return };
+        let page = setup.page();
+        let ok = format!(
+            "/cors/a?acao=origin&redirect={}",
+            urlencode(&setup.fixture.url("/cors/b?acao=origin"))
+        );
+        let followed = setup.send(&setup.request(&page, &ok)).unwrap();
+        assert!(
+            followed.redirected && followed.url.contains("/cors/b"),
+            "{followed:?}"
+        );
+        // The second hop has no Access-Control-Allow-Origin: refused.
+        let bad = format!(
+            "/cors/a?acao=origin&redirect={}",
+            urlencode(&setup.fixture.url("/cors/b"))
+        );
+        blocked(
+            setup.send(&setup.request(&page, &bad)),
+            "no Access-Control-Allow-Origin",
+        );
+
+        let mut manual = setup.request(&page, &ok);
+        manual.redirect = Redirect::Manual;
+        let opaque = setup.send(&manual).unwrap();
+        assert_eq!(
+            (opaque.response_type, opaque.status),
+            (ResponseType::OpaqueRedirect, 0)
+        );
+        let mut error = setup.request(&page, &ok);
+        error.redirect = Redirect::Error;
+        assert_eq!(
+            setup.send(&error).unwrap_err().kind,
+            ErrorKind::RedirectBlocked
+        );
+        // A redirect that keeps pointing at itself ends after the hop limit.
+        let own = setup.own_page();
+        assert_eq!(
+            setup.send(&setup.request(&own, "/loop")).unwrap_err().kind,
+            ErrorKind::TooManyRedirects
+        );
+
+        // same-origin mode refuses a cross-origin URL; no-cors returns an opaque response.
+        let mut same = setup.request(&page, "/cors/m?acao=origin");
+        same.mode = Mode::SameOrigin;
+        blocked(setup.send(&same), "same-origin mode");
+        let mut no_cors = setup.request(&page, "/cors/m");
+        no_cors.mode = Mode::NoCors;
+        let response = setup.send(&no_cors).unwrap();
+        assert_eq!(
+            (response.response_type, response.status),
+            (ResponseType::Opaque, 0)
+        );
+        assert!(response.body.is_empty() && response.headers.is_empty());
+        no_cors.method = "PUT".into();
+        blocked(setup.send(&no_cors), "no-cors mode");
+    }
+
+    #[test]
+    fn same_origin_requests_are_plain_and_post_redirects_become_get() {
+        let Some(setup) = Setup::start() else { return };
+        let own = setup.own_page();
+        // No CORS headers needed, no Origin header on a same-origin GET, the full referrer.
+        let response = setup.send(&setup.request(&own, "/cors/s")).unwrap();
+        assert_eq!(response.response_type, ResponseType::Basic);
+        let body = text(&response);
+        assert!(
+            body.contains("origin= ") && body.contains("/app/page?x=1 "),
+            "{body}"
+        );
+        assert_eq!(response.header("x-secret"), Some("secret"));
+        assert_eq!(response.header("set-cookie"), None);
+
+        // Cookies are kept for same-origin requests by default and not at all for `omit`.
+        let mut omit = setup.request(&own, "/cors/s?setcookie=omitted%3D1");
+        omit.credentials = Credentials::Omit;
+        setup.send(&omit).unwrap();
+        setup
+            .send(&setup.request(&own, "/cors/s?setcookie=kept%3D1"))
+            .unwrap();
+        let echoed = text(&setup.send(&setup.request(&own, "/cors/s")).unwrap());
+        assert!(
+            echoed.contains("kept=1") && !echoed.contains("omitted"),
+            "{echoed}"
+        );
+
+        // A 302 after POST is retried as GET without the body; a 307 keeps both.
+        let landing = urlencode("/cors/landing");
+        let mut post = setup.request(&own, &format!("/cors/post?redirect={landing}"));
+        post.method = "POST".into();
+        post.headers = vec![("Content-Type".into(), "text/plain".into())];
+        post.body = b"payload".to_vec();
+        let followed = text(&setup.send(&post).unwrap());
+        assert!(
+            followed.starts_with("GET ") && followed.ends_with("body="),
+            "{followed}"
+        );
+        post.url = setup
+            .fixture
+            .url(&format!("/cors/post?redirect={landing}&rstatus=307"));
+        let kept = text(&setup.send(&post).unwrap());
+        assert!(
+            kept.starts_with("POST ") && kept.ends_with("body=payload"),
+            "{kept}"
+        );
+
+        // Bad requests never reach the network.
+        let mut trace = setup.request(&own, "/cors/s");
+        trace.method = "TRACE".into();
+        blocked(setup.send(&trace), "forbidden request method");
+        let mut body = setup.request(&own, "/cors/s");
+        body.body = b"x".to_vec();
+        blocked(setup.send(&body), "cannot have a body");
+        let mut header = setup.request(&own, "/cors/s");
+        header.headers = vec![("X-A".into(), "1\r\nSet-Cookie: a=b".into())];
+        blocked(setup.send(&header), "invalid request header");
+        let insecure = FetchRequest::new(&own, "http://localhost/");
+        assert_eq!(
+            setup.send(&insecure).unwrap_err().kind,
+            ErrorKind::InsecureScheme
+        );
+    }
+
+    #[test]
+    fn crossorigin_scripts_are_fetched_with_a_cors_check_and_javascript_type() {
+        use crate::fetch::{script_request, script_result};
+        let Some(setup) = Setup::start() else { return };
+        let page = setup.page();
+        let load = |path: &str, credentials: bool| {
+            let url = setup.fixture.url(path);
+            script_result(fetch_in(
+                &setup.session,
+                &[],
+                &script_request(&page, &url, credentials),
+            )?)
+        };
+        // Without Access-Control-Allow-Origin the bytes (and so their digest) stay hidden.
+        blocked_error(
+            load("/cors/s.js?js=1", false),
+            "no Access-Control-Allow-Origin",
+        );
+        let (url, source) = load("/cors/s.js?js=1&acao=origin", false).unwrap();
+        assert!(url.ends_with("/cors/s.js?js=1&acao=origin") && source == "// cors script\n");
+        assert!(load("/cors/s.js?js=1&acao=*", false).is_ok());
+        // use-credentials needs the credentialed form of the answer.
+        blocked_error(load("/cors/s.js?js=1&acao=*", true), "expected");
+        assert!(load("/cors/s.js?js=1&acao=origin&acac=true", true).is_ok());
+        blocked_error(
+            load("/cors/s.js?js=1&acao=origin&ctype=text/plain", false),
+            "JavaScript Content-Type",
+        );
+    }
+
+    fn blocked_error(result: Result<(String, String), NetError>, detail: &str) {
+        let error = result.expect_err("expected the load to be refused");
+        assert_eq!(error.kind, ErrorKind::Blocked, "{error}");
+        assert!(error.detail.contains(detail), "{error}");
+    }
+}

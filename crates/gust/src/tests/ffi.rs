@@ -23,9 +23,17 @@ fn exported_functions_refuse_null_pointers() {
         null(),
         context,
     );
-    gust_rust_fetch_resource(null(), null(), 0, false, context);
-    gust_rust_fetch_resource(c"https://example.com/".as_ptr(), null(), 4, true, context);
-    gust_rust_fetch_resource(null(), b"a.js".as_ptr(), 4, false, context);
+    gust_rust_fetch_resource(null(), null(), 0, false, 0, context);
+    gust_rust_fetch_resource(
+        c"https://example.com/".as_ptr(),
+        null(),
+        4,
+        true,
+        0,
+        context,
+    );
+    gust_rust_fetch_resource(null(), b"a.js".as_ptr(), 4, false, 0, context);
+    gust_rust_fetch_resource(null(), b"a.js".as_ptr(), 4, false, 2, context);
     gust_rust_fetch_module(null(), null(), context);
     gust_rust_fetch_module(c"https://example.com/".as_ptr(), null(), context);
     gust_rust_collect_resources(null(), true, context);
@@ -100,6 +108,7 @@ fn exported_functions_refuse_invalid_text_and_sizes() {
         invalid.as_ptr(),
         invalid.len(),
         false,
+        1,
         context,
     );
     gust_rust_fetch_module(text.as_ptr(), c"a.js".as_ptr(), context);

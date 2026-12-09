@@ -23,6 +23,8 @@ typedef struct {
     RustwebBytes error;
     RustwebBytes protocol;
     RustwebBytes csp;
+    // Every response header as "Name: value\n" lines; filled only for rustweb_request.
+    RustwebBytes headers;
     uint64_t headers_elapsed_nanos;
     uint16_t status;
     uint8_t has_headers_elapsed;
@@ -647,6 +649,8 @@ void rustweb_clear_cache(void) {
 @property(nonatomic, copy) NSString *documentString;
 @property(nonatomic) BOOL topLevel;
 @property(nonatomic) BOOL chainCrossSite;
+// A request made through rustweb_request: the Rust caller applies CORS and follows redirects.
+@property(nonatomic) BOOL apiRequest;
 @end
 
 @implementation RustwebFetchDelegate
@@ -708,12 +712,12 @@ void rustweb_clear_cache(void) {
 }
 
 - (NSUInteger)bodyLimit {
-    if (self.origin == nil) return maxBodyBytes;
+    if (self.apiRequest || self.origin == nil) return maxBodyBytes;
     return self.loadsStylesheet ? maxStylesheetBodyBytes : maxScriptBodyBytes;
 }
 
 - (NSString *)bodyLimitError {
-    return self.origin == nil ? @"response body exceeds 32 MiB" :
+    return self.apiRequest || self.origin == nil ? @"response body exceeds 32 MiB" :
         [NSString stringWithFormat:@"%@ response body exceeds %@", self.subresourceName,
                                    self.loadsStylesheet ? @"2 MiB" : @"16 MiB"];
 }
@@ -729,6 +733,18 @@ void rustweb_clear_cache(void) {
 // Applies the response policy to a live or cached response. Returns NO and records a failure
 // when the response may not be used. `knownLength` is the decoded length of a cached body, or -1.
 - (BOOL)acceptResponse:(NSHTTPURLResponse *)http knownLength:(int64_t)knownLength {
+    if (self.apiRequest) {
+        // No type or status policy: the page's code decides what to do with the response. Only the
+        // network-position and size rules apply.
+        if (self.origin != nil && !AllowsSubresourceTarget(http.URL, self.origin)) {
+            [self fail:RustwebErrorBlocked
+               message:@"response did not come from an allowed HTTPS location "
+                        "(a public page may not load from a private network address)"];
+        } else if (knownLength > (int64_t)maxBodyBytes || http.expectedContentLength > (int64_t)maxBodyBytes) {
+            [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
+        }
+        return self.failure == nil;
+    }
     if (self.origin != nil) {
         NSString *essence = ContentTypeEssence([http valueForHTTPHeaderField:@"Content-Type"]);
         BOOL validType = self.loadsStylesheet ? [essence isEqualToString:@"text/css"] : IsJavaScriptContentType(essence);
@@ -770,6 +786,12 @@ void rustweb_clear_cache(void) {
    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                    newRequest:(NSURLRequest *)request
             completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    if (self.apiRequest) {
+        // The Rust caller follows redirects itself, so each hop gets its own CORS, credential and
+        // cookie decisions. Delivering nil makes the redirect response the result.
+        completionHandler(nil);
+        return;
+    }
     if (!IsHTTPSURL(request.URL)) {
         [self fail:RustwebErrorRedirectBlocked
            message:@"redirect does not point to an HTTPS URL without credentials"];
@@ -1080,16 +1102,27 @@ static void WriteResult(RustwebFetchResponse *out, RustwebFetchDelegate *delegat
     NSString *policy = [response valueForHTTPHeaderField:@"Content-Security-Policy"];
     NSData *policyData = [policy dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     NSData *body = response == nil ? [NSData data] : [delegate.body copy];
+    NSMutableString *headerLines = [NSMutableString string];
+    if (delegate.apiRequest && response != nil) {
+        for (id key in response.allHeaderFields) {
+            NSString *name = [key description];
+            NSString *value = [[response.allHeaderFields[key] description]
+                stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            [headerLines appendFormat:@"%@: %@\n", name, [value stringByReplacingOccurrencesOfString:@"\r" withString:@" "]];
+        }
+    }
+    NSData *headerData = [headerLines dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
     BOOL hasTiming = response != nil && delegate.startedAt != 0 && delegate.headersAt >= delegate.startedAt;
 
     // Hold the backing bytes across the autorelease pool and until Rust copies them.
-    out->owner = CFBridgingRetain(@[urlData, typeData, body, errorData, protocolData, policyData]);
+    out->owner = CFBridgingRetain(@[urlData, typeData, body, errorData, protocolData, policyData, headerData]);
     out->url = BytesForData(urlData);
     out->content_type = BytesForData(typeData);
     out->body = BytesForData(body);
     out->error = BytesForData(errorData);
     out->protocol = BytesForData(protocolData);
     out->csp = BytesForData(policyData);
+    out->headers = BytesForData(headerData);
     out->error_kind = failure == nil ? 0 : (failureKind != 0 ? failureKind : RustwebErrorOther);
     out->cache_state = delegate.cacheState;
     out->status = (uint16_t)response.statusCode;
@@ -1371,6 +1404,152 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
             return;
         }
 
+        if (!pooled) {
+            [session finishTasksAndInvalidate];
+        }
+        WriteResult(out, delegate, delegate.failure, delegate.failureKind);
+    }
+}
+
+// One HTTP exchange for the Rust fetch API (crates/gust-net/src/fetch.rs). It differs from
+// rustweb_fetch in three ways: the method, headers and body are the caller's; redirects are not
+// followed (the 3xx response is the result, so Rust can apply CORS and credential rules per hop);
+// and the response carries every header. Cookies are sent and stored through the jar only when
+// `useCookies` is set, and the jar itself withholds them from third-party requests.
+void rustweb_request(RustwebBytes rawURL, RustwebBytes rawMethod, RustwebBytes rawHeaders,
+                     RustwebBytes requestBody, RustwebBytes rawDocumentURL, RustwebBytes fixtureRoot,
+                     uint8_t useCookies, const void *browserHandle, const RustwebOptions *options,
+                     RustwebFetchResponse *out) {
+#if !GUST_TEST_HOOKS
+    fixtureRoot.len = 0;
+#endif
+    @autoreleasepool {
+        GustBrowserSession *browser = (__bridge GustBrowserSession *)browserHandle;
+        NSURL *documentURL = nil;
+        if (rawDocumentURL.len != 0) {
+            documentURL = ParseURL(rawDocumentURL, nil);
+            if (!IsHTTPSURL(documentURL)) {
+                WriteFailure(out, RustwebErrorInvalidURL, @"expected an absolute HTTPS document URL without credentials");
+                return;
+            }
+        }
+        NSURL *url = ParseURL(rawURL, nil);
+        if (!IsHTTPSURL(url)) {
+            BOOL otherScheme = url.scheme.length != 0 && [url.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame;
+            WriteFailure(out, otherScheme ? RustwebErrorInsecureScheme : RustwebErrorInvalidURL,
+                         @"expected an absolute HTTPS URL without credentials");
+            return;
+        }
+        if (documentURL != nil && !AllowsSubresourceTarget(url, documentURL)) {
+            WriteFailure(out, RustwebErrorBlocked,
+                         @"request URL must be an HTTPS location the page may load "
+                          "(a public page may not load from a private network address)");
+            return;
+        }
+        NSString *method = rawMethod.len == 0 ? @"GET" :
+            [[NSString alloc] initWithBytes:rawMethod.data length:rawMethod.len encoding:NSUTF8StringEncoding];
+        NSSet<NSString *> *methods = [NSSet setWithArray:@[@"GET", @"HEAD", @"POST", @"PUT", @"DELETE", @"PATCH", @"OPTIONS"]];
+        if (![methods containsObject:method]) {
+            WriteFailure(out, RustwebErrorBlocked, @"unsupported request method");
+            return;
+        }
+        if (requestBody.len > 1024 * 1024 || rawHeaders.len > 64 * 1024) {
+            WriteFailure(out, RustwebErrorTooLarge, @"request exceeds the browser transport limits");
+            return;
+        }
+
+        RustwebFetchDelegate *delegate = [RustwebFetchDelegate new];
+        delegate.apiRequest = YES;
+        delegate.origin = documentURL;
+        if (useCookies && browser != nil && options != NULL && options->cookie_jar != NULL) {
+            delegate.cookieJar = options->cookie_jar;
+            delegate.cookieHeader = options->cookie_header;
+            delegate.cookieStore = options->cookie_store;
+            delegate.cookieSameSite = options->cookie_same_site;
+            delegate.documentString = documentURL.absoluteString;
+            delegate.topLevel = documentURL == nil;
+        }
+        if (fixtureRoot.len != 0 || browser.fixtureRoot != nil) {
+            if (!IsLoopbackHost(url.host)) {
+                WriteFailure(out, RustwebErrorBlocked, @"fixture certificates are restricted to loopback hosts");
+                return;
+            }
+            delegate.fixtureRoot = browser.fixtureRoot ?: [NSData dataWithBytes:fixtureRoot.data length:fixtureRoot.len];
+        }
+        delegate.completed = dispatch_semaphore_create(0);
+        delegate.body = [NSMutableData data];
+        delegate.cacheable = NO;
+
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+        request.HTTPMethod = method;
+        request.mainDocumentURL = documentURL ?: url;
+        request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        if (options != NULL) {
+            NSString *agent = options->user_agent.len == 0 ? nil :
+                [[NSString alloc] initWithBytes:options->user_agent.data length:options->user_agent.len
+                                       encoding:NSUTF8StringEncoding];
+            NSString *language = options->accept_language.len == 0 ? nil :
+                [[NSString alloc] initWithBytes:options->accept_language.data length:options->accept_language.len
+                                       encoding:NSUTF8StringEncoding];
+            if (agent.length != 0) [request setValue:agent forHTTPHeaderField:@"User-Agent"];
+            if (language.length != 0) [request setValue:language forHTTPHeaderField:@"Accept-Language"];
+        }
+        NSString *headerText = rawHeaders.len == 0 ? @"" :
+            [[NSString alloc] initWithBytes:rawHeaders.data length:rawHeaders.len encoding:NSUTF8StringEncoding];
+        for (NSString *line in [headerText componentsSeparatedByString:@"\n"]) {
+            NSRange colon = [line rangeOfString:@":"];
+            if (colon.location == NSNotFound || colon.location == 0) continue;
+            NSString *name = [line substringToIndex:colon.location];
+            NSString *value = [[line substringFromIndex:colon.location + 1]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            // Cookies come from the jar alone, and the transport owns framing.
+            NSString *lower = name.lowercaseString;
+            if ([lower isEqualToString:@"cookie"] || [lower isEqualToString:@"host"] ||
+                [lower isEqualToString:@"content-length"] || [lower isEqualToString:@"transfer-encoding"]) continue;
+            [request setValue:value forHTTPHeaderField:name];
+        }
+        if (requestBody.len != 0) {
+            request.HTTPBody = [NSData dataWithBytes:requestBody.data length:requestBody.len];
+        }
+        NSString *cookies = [delegate cookieHeaderForURL:url method:method];
+        if (cookies.length != 0) [request setValue:cookies forHTTPHeaderField:@"Cookie"];
+
+        BOOL fixture = delegate.fixtureRoot != nil;
+        request.timeoutInterval = fixture ? fixtureIdleTimeout : idleTimeout;
+        NSTimeInterval budget = fixture ? fixtureDeadline : subresourceDeadline;
+        NSURLSession *session = nil;
+        NSURLSessionDataTask *task = nil;
+        BOOL pooled = NO;
+        if (@available(macOS 12.0, *)) {
+            if (browser != nil || delegate.fixtureRoot == nil) {
+                pooled = YES;
+                session = browser.session ?: PooledFetchSession();
+                task = [session dataTaskWithRequest:request];
+                task.delegate = delegate;
+            }
+        }
+        if (!pooled) {
+            NSURLSessionConfiguration *configuration = FetchConfiguration();
+            configuration.timeoutIntervalForRequest = request.timeoutInterval;
+            configuration.timeoutIntervalForResource = budget;
+            session = [NSURLSession sessionWithConfiguration:configuration delegate:delegate delegateQueue:nil];
+            task = [session dataTaskWithRequest:request];
+            if (@available(macOS 12.0, *)) {
+                task.delegate = delegate;
+            }
+        }
+        delegate.startedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        [task resume];
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)((budget + 1) * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(delegate.completed, deadline) != 0) {
+            if (pooled) {
+                [task cancel];
+            } else {
+                [session invalidateAndCancel];
+            }
+            WriteFailure(out, RustwebErrorTimeout, @"HTTPS request timed out");
+            return;
+        }
         if (!pooled) {
             [session finishTasksAndInvalidate];
         }

@@ -8,8 +8,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 
 
+CORS_LOG = []
+CORS_LOCK = threading.Lock()
 BODY = b"gust fixture\x00\xff\r\n"
 SCRIPT = "print('Crossing 港');\n".encode("utf-8")
 STYLESHEET = "body::before { content: '港'; }\n".encode("utf-8")
@@ -68,8 +71,86 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def cors(self, body=b""):
+        """/cors/<name>?acao=..&acac=..&acam=..&acah=..&maxage=..&expose=..&redirect=..&setcookie=..
+
+        Answers with whatever CORS headers the query asks for and echoes what it saw, so tests can
+        check both what the client sent and what it was allowed to read. /cors-log lists every
+        request received since /cors-reset."""
+        url = urllib.parse.urlsplit(self.path)
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(url.query).items()}
+        origin = self.headers.get("Origin")
+        with CORS_LOCK:
+            CORS_LOG.append(
+                f"{self.command} {url.path} origin={origin or ''} "
+                f"cookie={self.headers.get('Cookie', '')} referer={self.headers.get('Referer', '')} "
+                f"acrm={self.headers.get('Access-Control-Request-Method', '')} "
+                f"acrh={self.headers.get('Access-Control-Request-Headers', '')}"
+            )
+        headers = []
+        acao = query.get("acao")
+        if acao is not None:
+            headers.append(("Access-Control-Allow-Origin", origin or "" if acao == "origin" else acao))
+        for key, name in (("acac", "Access-Control-Allow-Credentials"),
+                          ("acam", "Access-Control-Allow-Methods"),
+                          ("acah", "Access-Control-Allow-Headers"),
+                          ("maxage", "Access-Control-Max-Age"),
+                          ("expose", "Access-Control-Expose-Headers")):
+            if key in query:
+                headers.append((name, query[key]))
+        headers.append(("X-Open", "open"))
+        headers.append(("X-Secret", "secret"))
+        if "setcookie" in query:
+            headers.append(("Set-Cookie", query["setcookie"]))
+        if self.command == "OPTIONS":
+            self.html(int(query.get("pstatus", 204)), b"", headers)
+            return
+        if "redirect" in query:
+            headers.append(("Location", query["redirect"]))
+            self.html(int(query.get("rstatus", 302)), b"", headers)
+            return
+        if "js" in query:
+            script = b"// cors script\n"
+            self.send_response(200)
+            self.send_header("Content-Type", query.get("ctype", "text/javascript"))
+            self.send_header("Content-Length", str(len(script)))
+            for name, value in headers:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(script)
+            return
+        text = (f"{self.command} cookie={self.headers.get('Cookie', '')} origin={origin or ''} "
+                f"referer={self.headers.get('Referer', '')} ct={self.headers.get('Content-Type', '')} "
+                f"auth={self.headers.get('Authorization', '')} body={body.decode()}")
+        self.html(200, text.encode(), headers)
+
+    def do_OPTIONS(self):
+        if self.path.startswith("/cors/"):
+            self.cors()
+        else:
+            self.html(405, b"")
+
+    def do_PUT(self):
+        self.do_other()
+
+    def do_DELETE(self):
+        self.do_other()
+
+    def do_PATCH(self):
+        self.do_other()
+
+    def do_other(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/cors/"):
+            self.cors(body)
+        else:
+            self.html(405, b"")
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/cors/"):
+            self.cors(body)
+            return
         origin = f"https://localhost:{self.server.server_port}"
         if self.path == "/form-post" and self.headers.get("Origin") == origin and \
                 self.headers.get("Content-Type") == "application/x-www-form-urlencoded" and \
@@ -83,6 +164,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.html(401, b"Sign-in failed")
 
     def do_GET(self):
+        if self.path.startswith("/cors/"):
+            self.cors()
+            return
+        if self.path == "/cors-log":
+            with CORS_LOCK:
+                self.html(200, "\n".join(CORS_LOG).encode())
+            return
+        if self.path == "/cors-reset":
+            with CORS_LOCK:
+                CORS_LOG.clear()
+            self.html(200, b"ok")
+            return
         if self.path == "/form-start":
             self.html(200, b"<form method='post' action='/form-post'><input name='email'>"
                       b"<input name='password' type='password'><button>Sign in</button></form>",

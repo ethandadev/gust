@@ -71,8 +71,10 @@ extern bool gust_rust_form_set_input(void *document, size_t node, const uint8_t 
 extern bool gust_rust_form_submission(const void *document, size_t node, bool implicit, void *result);
 extern bool gust_rust_might_request_resources(const uint8_t *body, size_t len);
 extern void gust_rust_collect_resources(const void *document, bool stylesAllowed, void *context);
+// cors: 0 for a plain load, 1 for crossorigin="anonymous", 2 for "use-credentials". A CORS load
+// is refused unless the server's Access-Control-Allow-Origin names the document's origin.
 extern void gust_rust_fetch_resource(const char *documentURL, const uint8_t *src, size_t len,
-                                     bool stylesheet, void *context);
+                                     bool stylesheet, uint8_t cors, void *context);
 extern void gust_rust_provide_resource(void *document, size_t slot, const uint8_t *source, size_t len,
                                         bool stylesheet);
 extern void gust_rust_provide_script_url(void *document, size_t slot, const char *url);
@@ -2608,7 +2610,10 @@ static NSRect inlineVideoRect(NSArray *entry) {
             for (NSArray *entry in requests) {
                 if (!IsResourceEntry(entry)) continue;
                 NSUInteger kind = [entry[1] unsignedIntegerValue];
-                if (kind > 3) continue;
+                if (kind > 5) continue;
+                // 4 and 5 are crossorigin scripts; the renderer is told they are plain scripts.
+                uint8_t cors = kind == 4 ? 1 : (kind == 5 ? 2 : 0);
+                if (cors) kind = 0;
                 NSData *src = [entry[2] dataUsingEncoding:NSUTF8StringEncoding];
                 if (src.length == 0 || src.length > (kind == 3 ? 256 * 1024 : 8192)) continue;
                 NSNumber *index = @(operations.count);
@@ -2628,11 +2633,11 @@ static NSRect inlineVideoRect(NSArray *entry) {
                     }
                     GustResourceResponse *response = [[GustResourceResponse alloc] init];
                     gust_rust_fetch_resource(page.url.UTF8String, src.bytes, src.length,
-                                              kind == 1, (__bridge void *)response);
+                                              kind == 1, cors, (__bridge void *)response);
                     if (response.source) {
                         NSArray *resource = kind == 0 && response.url
-                            ? @[entry[0], entry[1], response.source, response.url]
-                            : @[entry[0], entry[1], response.source];
+                            ? @[entry[0], @(kind), response.source, response.url]
+                            : @[entry[0], @(kind), response.source];
                         NSUInteger length = [response.source lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
                         @synchronized (sources) {
                             if (length <= maxResourceBytesPerPage - fetchedBytes) {
