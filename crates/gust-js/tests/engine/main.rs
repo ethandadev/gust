@@ -12,6 +12,7 @@ mod intl;
 mod lexing;
 mod limits;
 mod stacks;
+mod subclassing;
 mod text_coding;
 mod typed_arrays;
 

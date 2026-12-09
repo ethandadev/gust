@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 
@@ -20,6 +20,20 @@ pub(super) enum Reaction {
         rejected: Option<Value>,
         target: ObjectId,
     },
+    /// A `then` whose result promise was made by a subclass constructor.
+    ThenCapability {
+        fulfilled: Option<Value>,
+        rejected: Option<Value>,
+        resolve: Value,
+        reject: Value,
+    },
+}
+
+/// A promise together with the functions that settle it (a PromiseCapability record).
+pub(super) struct Capability {
+    promise: Value,
+    resolve: Value,
+    reject: Value,
 }
 
 pub(super) struct Outcome {
@@ -32,8 +46,11 @@ pub(super) enum PromiseCallback {
     Resolve(PromiseResolver),
     Finally {
         cleanup: Value,
+        constructor: Value,
         rejected: bool,
     },
+    /// The executor handed to a subclass constructor to capture its resolving functions.
+    Executor(Rc<RefCell<(Value, Value)>>),
     Restore(Rc<Outcome>),
     Collect {
         array: Value,
@@ -224,6 +241,60 @@ impl Evaluator<'_> {
         Ok([resolve, reject])
     }
 
+    /// NewPromiseCapability(C): a promise made by constructor `c` and its resolving functions.
+    fn new_promise_capability(&mut self, c: &Value) -> Result<Capability, Error> {
+        if *c == self.realm.builtin(Builtin::Promise) {
+            let target = self.new_promise()?;
+            let [resolve, reject] = self.resolver_pair(target)?;
+            return Ok(Capability {
+                promise: Value::Object(target),
+                resolve,
+                reject,
+            });
+        }
+        if !self.is_constructor(c) {
+            return Err(Error::type_error(
+                "Promise capability requires a constructor",
+            ));
+        }
+        let slots = Rc::new(RefCell::new((Value::Undefined, Value::Undefined)));
+        let executor = self.new_promise_callback(PromiseCallback::Executor(Rc::clone(&slots)))?;
+        let promise = self.construct(c.clone(), &[executor])?;
+        let (resolve, reject) = slots.borrow().clone();
+        if self.type_name(&resolve)? != "function" || self.type_name(&reject)? != "function" {
+            return Err(Error::type_error(
+                "Promise resolve or reject function is not callable",
+            ));
+        }
+        Ok(Capability {
+            promise,
+            resolve,
+            reject,
+        })
+    }
+
+    /// SpeciesConstructor(object, default).
+    fn species_constructor(&mut self, object: &Value, default: Value) -> Result<Value, Error> {
+        let constructor = self.get_property(object, "constructor")?;
+        if constructor == Value::Undefined {
+            return Ok(default);
+        }
+        if !matches!(constructor, Value::Object(_)) {
+            return Err(Error::type_error("constructor is not an object"));
+        }
+        let species = Value::Symbol(8, Some("Symbol.species".into()));
+        let species = self.get_key(&constructor, &species)?;
+        if matches!(species, Value::Undefined | Value::Null) {
+            return Ok(default);
+        }
+        if !self.is_constructor(&species) {
+            return Err(Error::type_error(
+                "object.constructor[Symbol.species] is not a constructor",
+            ));
+        }
+        Ok(species)
+    }
+
     pub(super) fn construct_promise(&mut self, args: &[Value]) -> Result<Value, Error> {
         let executor = args.first().cloned().unwrap_or(Value::Undefined);
         if self.type_name(&executor)? != "function" {
@@ -268,12 +339,28 @@ impl Evaluator<'_> {
                 }
                 Ok(Value::Undefined)
             }
-            PromiseCallback::Finally { cleanup, rejected } => {
+            PromiseCallback::Executor(slots) => {
+                let mut slots = slots.borrow_mut();
+                if slots.0 != Value::Undefined || slots.1 != Value::Undefined {
+                    return Err(Error::type_error(
+                        "Promise executor has already been called",
+                    ));
+                }
+                *slots = (value, args.get(1).cloned().unwrap_or(Value::Undefined));
+                Ok(Value::Undefined)
+            }
+            PromiseCallback::Finally {
+                cleanup,
+                constructor,
+                rejected,
+            } => {
                 let result = self.invoke(cleanup.clone(), Value::Undefined, &[])?;
                 self.realm.account_for("", &value)?;
-                let constructor = self.realm.builtin(Builtin::Promise);
-                let settled =
-                    self.call_promise_builtin(Builtin::PromiseResolve, constructor, &[result])?;
+                let settled = self.call_promise_builtin(
+                    Builtin::PromiseResolve,
+                    constructor.clone(),
+                    &[result],
+                )?;
                 let restore =
                     self.new_promise_callback(PromiseCallback::Restore(Rc::new(Outcome {
                         rejected: *rejected,
@@ -332,8 +419,11 @@ impl Evaluator<'_> {
         iterable: Value,
         race: bool,
     ) -> Result<Value, Error> {
-        let target = self.new_promise()?;
-        let [resolve, reject] = self.resolver_pair(target)?;
+        let Capability {
+            promise,
+            resolve,
+            reject,
+        } = self.new_promise_capability(&receiver)?;
         let result = (|| {
             let resolve_item = self.get_property(&receiver, "resolve")?;
             if self.type_name(&resolve_item)? != "function" {
@@ -376,7 +466,7 @@ impl Evaluator<'_> {
             let reason = self.exception_value(error)?;
             self.invoke(reject, Value::Undefined, &[reason])?;
         }
-        Ok(Value::Object(target))
+        Ok(promise)
     }
 
     pub(super) fn resolve_promise(&mut self, target: ObjectId, value: Value) -> Result<(), Error> {
@@ -475,6 +565,33 @@ impl Evaluator<'_> {
                     self.resolve_promise(target, outcome.value.clone())
                 }
             }
+            PromiseJob::React(
+                Reaction::ThenCapability {
+                    fulfilled,
+                    rejected,
+                    resolve,
+                    reject,
+                },
+                outcome,
+            ) => {
+                let handler = if outcome.rejected {
+                    rejected
+                } else {
+                    fulfilled
+                };
+                let value = outcome.value.clone();
+                let Some(handler) = handler else {
+                    let settle = if outcome.rejected { reject } else { resolve };
+                    return self.invoke(settle, Value::Undefined, &[value]).map(drop);
+                };
+                match self.invoke(handler, Value::Undefined, &[value]) {
+                    Ok(value) => self.invoke(resolve, Value::Undefined, &[value]).map(drop),
+                    Err(error) => {
+                        let reason = self.exception_value(error)?;
+                        self.invoke(reject, Value::Undefined, &[reason]).map(drop)
+                    }
+                }
+            }
             PromiseJob::Assimilate {
                 target,
                 receiver,
@@ -531,10 +648,8 @@ impl Evaluator<'_> {
             | Builtin::PromiseReject
             | Builtin::PromiseAll
             | Builtin::PromiseRace => {
-                if receiver != self.realm.builtin(Builtin::Promise) {
-                    return Err(Error::type_error(
-                        "Promise method requires the Promise constructor",
-                    ));
+                if !matches!(receiver, Value::Object(_) | Value::HostFunction(_)) {
+                    return Err(Error::type_error("Promise method called on a non-object"));
                 }
                 if matches!(builtin, Builtin::PromiseAll | Builtin::PromiseRace) {
                     return self.aggregate_promise(
@@ -550,13 +665,23 @@ impl Evaluator<'_> {
                 {
                     return Ok(first);
                 }
-                let target = self.new_promise()?;
-                if reject {
-                    self.settle_promise(target, true, first)?;
-                } else {
-                    self.resolve_promise(target, first)?;
+                if receiver == self.realm.builtin(Builtin::Promise) {
+                    let target = self.new_promise()?;
+                    if reject {
+                        self.settle_promise(target, true, first)?;
+                    } else {
+                        self.resolve_promise(target, first)?;
+                    }
+                    return Ok(Value::Object(target));
                 }
-                Ok(Value::Object(target))
+                let capability = self.new_promise_capability(&receiver)?;
+                let settle = if reject {
+                    capability.reject
+                } else {
+                    capability.resolve
+                };
+                self.invoke(settle, Value::Undefined, &[first])?;
+                Ok(capability.promise)
             }
             Builtin::PromiseThen => {
                 let source = self
@@ -566,6 +691,21 @@ impl Evaluator<'_> {
                 let rejected =
                     self.promise_handler(args.get(1).cloned().unwrap_or(Value::Undefined))?;
                 self.realm.reserve_promise_job()?;
+                let default = self.realm.builtin(Builtin::Promise);
+                let constructor = self.species_constructor(&receiver, default.clone())?;
+                if constructor != default {
+                    let capability = self.new_promise_capability(&constructor)?;
+                    self.subscribe_promise(
+                        source,
+                        Reaction::ThenCapability {
+                            fulfilled,
+                            rejected,
+                            resolve: capability.resolve,
+                            reject: capability.reject,
+                        },
+                    )?;
+                    return Ok(capability.promise);
+                }
                 let target = self.new_promise()?;
                 self.subscribe_promise(
                     source,
@@ -582,14 +722,23 @@ impl Evaluator<'_> {
                 self.invoke(then, receiver, &[Value::Undefined, first])
             }
             Builtin::PromiseFinally => {
+                if !matches!(receiver, Value::Object(_) | Value::HostFunction(_)) {
+                    return Err(Error::type_error(
+                        "Promise.prototype.finally called on a non-object",
+                    ));
+                }
+                let default = self.realm.builtin(Builtin::Promise);
+                let constructor = self.species_constructor(&receiver, default)?;
                 let (fulfilled, rejected) = if self.type_name(&first)? == "function" {
                     (
                         self.new_promise_callback(PromiseCallback::Finally {
                             cleanup: first.clone(),
+                            constructor: constructor.clone(),
                             rejected: false,
                         })?,
                         self.new_promise_callback(PromiseCallback::Finally {
                             cleanup: first,
+                            constructor,
                             rejected: true,
                         })?,
                     )

@@ -883,6 +883,61 @@ impl Evaluator<'_> {
         ))
     }
 
+    /// The constructor `ArraySpeciesCreate` would use for the result of an Array method called
+    /// on `original`, or `None` when the result is a plain Array.
+    fn array_species_constructor(&mut self, original: &Value) -> Result<Option<Value>, Error> {
+        if !self.is_array_value(original) {
+            return Ok(None);
+        }
+        let mut constructor = self.get_property(original, "constructor")?;
+        if matches!(constructor, Value::Object(_)) {
+            let species = Value::Symbol(8, Some("Symbol.species".into()));
+            constructor = self.get_key(&constructor, &species)?;
+            if constructor == Value::Null {
+                constructor = Value::Undefined;
+            }
+        }
+        if constructor == Value::Undefined || constructor == self.realm.builtin(Builtin::Array) {
+            return Ok(None);
+        }
+        if !self.is_constructor(&constructor) {
+            return Err(Error::type_error(
+                "object.constructor[Symbol.species] is not a constructor",
+            ));
+        }
+        Ok(Some(constructor))
+    }
+
+    /// Builds an Array method's result: a plain Array, or an instance of the species
+    /// constructor created with `length` whose elements are defined one by one.
+    fn species_result(
+        &mut self,
+        species: Option<Value>,
+        length: usize,
+        items: Vec<Option<Value>>,
+    ) -> Result<Value, Error> {
+        let Some(constructor) = species else {
+            let result = self.new_array(Vec::new())?;
+            self.write_elements(&result, items, 0)?;
+            return Ok(result);
+        };
+        let result = self.construct(constructor, &[Value::Number(length as f64)])?;
+        if !matches!(result, Value::Object(_)) {
+            return Err(Error::type_error(
+                "species constructor did not return an object",
+            ));
+        }
+        let count = items.len();
+        for (index, item) in items.into_iter().enumerate() {
+            if let Some(value) = item {
+                self.step()?;
+                self.define_data(&result, &Value::String(index.to_string()), value, true)?;
+            }
+        }
+        self.set_property(&result, "length", Value::Number(count as f64))?;
+        Ok(result)
+    }
+
     fn array_native_callback(&mut self, args: &[Value]) -> Result<Value, Error> {
         let callback = args.first().cloned().unwrap_or(Value::Undefined);
         if !self.is_callable(&callback) {
@@ -992,16 +1047,23 @@ impl Evaluator<'_> {
                 let length = self.length_of(&this)? as f64;
                 let start = self.relative_index(args.first(), length, 0.0)?;
                 let end = self.relative_index(args.get(1), length, length)?;
+                let species = self.array_species_constructor(&this)?;
                 let mut items = Vec::new();
                 let mut index = start;
                 while index < end {
                     self.step()?;
-                    items.push(self.get_index(&this, index as u64)?);
+                    items.push(if self.has_index(&this, index as u64)? {
+                        Some(self.get_index(&this, index as u64)?)
+                    } else {
+                        None
+                    });
                     index += 1.0;
                 }
-                self.new_array(items)
+                let count = items.len();
+                self.species_result(species, count, items)
             }
             Native::ArraySplice => {
+                let species = self.array_species_constructor(&this)?;
                 let old_length = self.length_of(&this)?;
                 let mut items = self.array_elements(&this)?;
                 let length = items.len() as f64;
@@ -1019,7 +1081,11 @@ impl Evaluator<'_> {
                     .map(|item| item.unwrap_or(Value::Undefined))
                     .collect();
                 self.write_elements(&this, items, old_length)?;
-                self.new_array(removed)
+                if species.is_none() {
+                    return self.new_array(removed);
+                }
+                let count = removed.len();
+                self.species_result(species, count, removed.into_iter().map(Some).collect())
             }
             Native::ArrayShift => {
                 let old_length = self.length_of(&this)?;
@@ -1141,6 +1207,7 @@ impl Evaluator<'_> {
                 }
             }
             Native::ArrayConcat => {
+                let species = self.array_species_constructor(&this)?;
                 let mut items = Vec::new();
                 let mut sources = vec![this.clone()];
                 sources.extend(args.iter().cloned());
@@ -1162,9 +1229,7 @@ impl Evaluator<'_> {
                         items.push(Some(source));
                     }
                 }
-                let result = self.new_array(Vec::new())?;
-                self.write_elements(&result, items, 0)?;
-                Ok(result)
+                self.species_result(species, 0, items)
             }
             Native::ArrayFlat | Native::ArrayFlatMap => {
                 let (depth, mapper) = if native == Native::ArrayFlatMap {
@@ -1174,9 +1239,13 @@ impl Evaluator<'_> {
                 } else {
                     (self.coerce_integer(&arg(0))?, None)
                 };
+                let species = self.array_species_constructor(&this)?;
                 let mut output = Vec::new();
                 self.flatten_into(&this, depth, &mapper, arg(1), &mut output)?;
-                self.new_array(output)
+                if species.is_none() {
+                    return self.new_array(output);
+                }
+                self.species_result(species, 0, output.into_iter().map(Some).collect())
             }
             Native::ArraySort => {
                 let comparator = arg(0);
@@ -1251,6 +1320,11 @@ impl Evaluator<'_> {
                 if length as usize > MAX_PROPERTIES * 4 {
                     return Err(Error::limit("array length"));
                 }
+                let species = if matches!(native, Native::ArrayMap | Native::ArrayFilter) {
+                    self.array_species_constructor(&this)?
+                } else {
+                    None
+                };
                 let find = matches!(
                     native,
                     Native::ArrayFind
@@ -1298,10 +1372,9 @@ impl Evaluator<'_> {
                     }
                 }
                 Ok(match native {
-                    Native::ArrayMap => {
-                        let result = self.new_array(Vec::new())?;
-                        self.write_elements(&result, mapped, 0)?;
-                        result
+                    Native::ArrayMap => self.species_result(species, length as usize, mapped)?,
+                    Native::ArrayFilter if species.is_some() => {
+                        self.species_result(species, 0, filtered.into_iter().map(Some).collect())?
                     }
                     Native::ArrayFilter => self.new_array(filtered)?,
                     Native::ArraySome => Value::Bool(false),

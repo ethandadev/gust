@@ -918,7 +918,13 @@
       const from = relativeIndex(begin, length, 0);
       const to = relativeIndex(end, length, length);
       const count = Math.max(to - from, 0);
-      const result = new ArrayBuffer(count);
+      const C = speciesConstructor(this, ArrayBuffer);
+      const result = new C(count);
+      if (!isObject(result) || result.byteLength === undefined || isTypedArray(result)) {
+        throw new TypeError('species constructor did not return an ArrayBuffer');
+      }
+      if (result === this) throw new TypeError('species constructor returned the same ArrayBuffer');
+      if (result.byteLength < count) throw new TypeError('species constructor returned a too small ArrayBuffer');
       new Uint8Array(result).set(new Uint8Array(this, from, count));
       return result;
     },
@@ -1165,4 +1171,15 @@
   tag(TextDecoder.prototype, 'TextDecoder');
   defineGlobal('TextEncoder', TextEncoder);
   defineGlobal('TextDecoder', TextDecoder);
+
+  // ---- Symbol.species ---------------------------------------------------------
+  // `get [Symbol.species]() { return this; }` on the constructors that create derived
+  // objects (Array methods, Promise.prototype.then, ArrayBuffer.prototype.slice, ...).
+  for (const C of [Array, Promise, RegExp, Map, Set, ArrayBuffer, TypedArray]) {
+    const get = getOwnPropertyDescriptor(
+      { get [Symbol.species]() { return this; } },
+      Symbol.species,
+    ).get;
+    defineProperty(C, Symbol.species, { get, enumerable: false, configurable: true });
+  }
 })();
