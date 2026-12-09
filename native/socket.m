@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#import <Security/SecProtocolTypes.h>
 #import <dispatch/dispatch.h>
 #include <arpa/inet.h>
 #include <stdint.h>
@@ -216,6 +217,8 @@ const void *gust_socket_connect(GustSocketBytes endpoint, GustSocketBytes docume
         config.URLCache = nil;
         config.URLCredentialStorage = nil;
         config.timeoutIntervalForRequest = 10;
+        // TLS 1.0 and 1.1 are deprecated and downgradable.
+        config.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
         socket.session = [NSURLSession sessionWithConfiguration:config delegate:socket delegateQueue:nil];
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url.URL];
         request.HTTPShouldHandleCookies = NO;

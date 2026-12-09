@@ -1,4 +1,6 @@
 #import "page-socket.h"
+#import <Security/Security.h>
+#import <Security/SecProtocolTypes.h>
 
 static const NSUInteger MaxTextBytes = 64 * 1024;
 static const NSUInteger MaxPendingMessages = 32;
@@ -75,6 +77,8 @@ static NSURLComponents *SocketParts(NSURL *url, NSString *scheme) {
     config.URLCredentialStorage = nil;
     config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     config.timeoutIntervalForRequest = 10;
+    // TLS 1.0 and 1.1 are deprecated and downgradable.
+    config.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
     self.session = [NSURLSession sessionWithConfiguration:config delegate:self
                                            delegateQueue:NSOperationQueue.mainQueue];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:endpoint.URL];
