@@ -350,7 +350,7 @@ pub(super) enum Unary {
     Delete,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Binary {
     Add,
     Subtract,
@@ -2121,6 +2121,12 @@ impl<'a> Parser<'a> {
                 let number = self.number(token)?;
                 ExprKind::Literal(Value::Number(number))
             }
+            Tag::BigInt => {
+                let index = self.cursor;
+                self.advance();
+                let value = self.bigint(&self.tokens[index])?;
+                ExprKind::Literal(Value::BigInt(Rc::new(value)))
+            }
             Tag::String => {
                 let index = self.cursor;
                 self.advance();
@@ -2711,6 +2717,11 @@ impl<'a> Parser<'a> {
                     self.number(&self.tokens[index])?,
                 )))
             }
+            Tag::BigInt => {
+                let index = self.cursor;
+                self.advance();
+                Ok(PropKey::Name(self.bigint(&self.tokens[index])?.to_string()))
+            }
             _ => Ok(PropKey::Name(self.property_name()?)),
         }
     }
@@ -2856,6 +2867,19 @@ impl<'a> Parser<'a> {
         }
         text.parse()
             .map_err(|_| Error::syntax(token.start, "invalid number"))
+    }
+
+    /// The value of a BigInt literal token (`1_000n`, `0xFFn`).
+    fn bigint(&self, token: &Token) -> Result<super::BigInt, Error> {
+        let text = self.source[token.start..token.end - 1].replace('_', "");
+        let (digits, radix) = match text.as_bytes().get(..2) {
+            Some(b"0x" | b"0X") => (&text[2..], 16),
+            Some(b"0b" | b"0B") => (&text[2..], 2),
+            Some(b"0o" | b"0O") => (&text[2..], 8),
+            _ => (text.as_str(), 10),
+        };
+        super::BigInt::parse_digits(digits, radix)
+            .ok_or_else(|| Error::syntax(token.start, "BigInt literal is too large"))
     }
 
     fn identifier(&mut self) -> Result<String, Error> {

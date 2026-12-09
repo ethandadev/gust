@@ -126,6 +126,11 @@ natives! {
     BooleanProtoValueOf("Boolean.prototype.valueOf", 0),
     SymbolProtoToString("Symbol.prototype.toString", 0),
     SymbolProtoValueOf("Symbol.prototype.valueOf", 0),
+    BigIntAsIntN("BigInt.asIntN", 2),
+    BigIntAsUintN("BigInt.asUintN", 2),
+    BigIntProtoToString("BigInt.prototype.toString", 0),
+    BigIntProtoValueOf("BigInt.prototype.valueOf", 0),
+    BigIntProtoToLocaleString("BigInt.prototype.toLocaleString", 0),
     // Globals
     Eval("eval", 1),
     ParseInt("parseInt", 2),
@@ -319,6 +324,7 @@ impl Realm {
             ("Number", Builtin::Number),
             ("Boolean", Builtin::Boolean),
             ("Symbol", Builtin::Symbol),
+            ("BigInt", Builtin::BigInt),
             ("Function", Builtin::FunctionConstructor),
             ("Map", Builtin::MapConstructor),
             ("Set", Builtin::Set),
@@ -380,6 +386,7 @@ impl Realm {
         self.number_prototype = Some(prototype_of(self, "Number"));
         self.boolean_prototype = Some(prototype_of(self, "Boolean"));
         self.symbol_prototype = Some(prototype_of(self, "Symbol"));
+        self.bigint_prototype = Some(prototype_of(self, "BigInt"));
         roots.insert("Object.prototype", object_prototype);
         let iterator_prototype = self.push_plain_object(Some(object_prototype));
         roots.insert("%IteratorPrototype%", iterator_prototype);
@@ -463,6 +470,7 @@ impl Realm {
             (Builtin::Number, "Number", 1.0),
             (Builtin::Boolean, "Boolean", 1.0),
             (Builtin::Symbol, "Symbol", 0.0),
+            (Builtin::BigInt, "BigInt", 1.0),
             (Builtin::MapConstructor, "Map", 0.0),
             (Builtin::Set, "Set", 0.0),
             (Builtin::WeakMap, "WeakMap", 0.0),
@@ -647,6 +655,7 @@ impl Realm {
             ("Number", "Number.prototype"),
             ("Boolean", "Boolean.prototype"),
             ("String", "String.prototype"),
+            ("BigInt", "BigInt.prototype"),
         ] {
             if let Some(Value::Object(prototype)) =
                 self.objects[roots[name].index].properties.get("prototype")
@@ -673,6 +682,7 @@ impl Realm {
             ("WeakMap", true, "WeakMap"),
             ("WeakSet", true, "WeakSet"),
             ("Symbol", true, "Symbol"),
+            ("BigInt", true, "BigInt"),
             ("Reflect", false, "Reflect"),
             ("Math", false, "Math"),
             ("JSON", false, "JSON"),
@@ -866,6 +876,9 @@ impl Evaluator<'_> {
     pub(super) fn coerce_number(&mut self, value: &Value) -> Result<f64, Error> {
         match value {
             Value::Symbol(..) => Err(Error::type_error("cannot convert a symbol to a number")),
+            Value::BigInt(_) => Err(Error::type_error(
+                "Cannot convert a BigInt value to a number",
+            )),
             Value::Object(_) => {
                 let primitive = self.coerce_primitive(value, Hint::Number)?;
                 self.coerce_number(&primitive)

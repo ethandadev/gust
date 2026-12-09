@@ -4,6 +4,7 @@
 
 use gust_js::{Realm, Value};
 
+mod bigint;
 mod globals;
 mod host;
 mod lexing;

@@ -7,6 +7,7 @@ pub(super) enum Tag {
     PrivateName,
     Reserved,
     Number,
+    BigInt,
     String,
     Regex,
     TemplateHead,
@@ -167,6 +168,7 @@ pub(super) fn tokenize_limited(source: &str, max_tokens: usize) -> Result<Vec<To
             Tag::Identifier
             | Tag::PrivateName
             | Tag::Number
+            | Tag::BigInt
             | Tag::String
             | Tag::Regex
             | Tag::TemplateTail
@@ -244,8 +246,11 @@ impl Lexer<'_> {
                             .get(start + 1)
                             .is_some_and(u8::is_ascii_digit)) =>
             {
-                self.number(start)?;
-                Tag::Number
+                if self.number(start)? {
+                    Tag::BigInt
+                } else {
+                    Tag::Number
+                }
             }
             Some(_) => self.punctuation(start)?,
         };
@@ -487,17 +492,23 @@ impl Lexer<'_> {
         Ok(value)
     }
 
-    fn number(&mut self, start: usize) -> Result<(), Error> {
+    /// Scans a numeric literal; returns true for a BigInt literal (`10n`, `0xFFn`).
+    fn number(&mut self, start: usize) -> Result<bool, Error> {
         let radix = match self.source.as_bytes().get(start..start + 2) {
             Some(b"0x" | b"0X") => Some(16),
             Some(b"0b" | b"0B") => Some(2),
             Some(b"0o" | b"0O") => Some(8),
             _ => None,
         };
+        let mut bigint = false;
         if let Some(radix) = radix {
             self.cursor += 2;
             if self.digits(start, radix)? == 0 {
                 return Err(Error::syntax(start, "expected digits after numeric prefix"));
+            }
+            if self.peek() == Some('n') {
+                self.advance();
+                bigint = true;
             }
         } else {
             let bytes = self.source.as_bytes();
@@ -519,13 +530,14 @@ impl Lexer<'_> {
                     if self.peek().is_some_and(identifier_part) {
                         return Err(Error::syntax(start, "invalid numeric literal"));
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             } else if bytes.get(start) == Some(&b'0') && bytes.get(start + 1) == Some(&b'_') {
                 return Err(Error::syntax(start, "invalid numeric separator"));
             } else {
                 self.digits(start, 10)?;
             }
+            let integer_end = self.cursor;
             if self.peek() == Some('.') {
                 self.advance();
                 if self.peek() == Some('_') {
@@ -542,12 +554,20 @@ impl Lexer<'_> {
                     return Err(Error::syntax(start, "expected exponent digits"));
                 }
             }
+            // `123n`: a plain decimal integer with no leading zero (`0n` itself is fine).
+            let plain = self.cursor == integer_end
+                && !legacy
+                && self.source.as_bytes().get(start) != Some(&b'.');
+            if plain && self.peek() == Some('n') {
+                self.advance();
+                bigint = true;
+            }
         }
 
         if self.peek().is_some_and(identifier_part) {
             return Err(Error::syntax(start, "invalid numeric literal"));
         }
-        Ok(())
+        Ok(bigint)
     }
 
     /// Consumes digits with `_` separators allowed only between two digits;

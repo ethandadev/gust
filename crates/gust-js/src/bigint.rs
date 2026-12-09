@@ -106,7 +106,14 @@ fn divide_magnitudes(u: &[u32], v: &[u32]) -> (Vec<u32>, Vec<u32>) {
     }
     if v.len() == 1 {
         let (quotient, remainder) = divide_small(u, v[0]);
-        return (quotient, if remainder == 0 { Vec::new() } else { vec![remainder] });
+        return (
+            quotient,
+            if remainder == 0 {
+                Vec::new()
+            } else {
+                vec![remainder]
+            },
+        );
     }
     let n = v.len();
     let m = u.len() - n;
@@ -265,6 +272,10 @@ impl BigInt {
 
     pub fn is_negative(&self) -> bool {
         self.negative
+    }
+
+    pub fn is_odd(&self) -> bool {
+        self.magnitude.first().is_some_and(|limb| limb & 1 == 1)
     }
 
     pub fn bit_length(&self) -> usize {
@@ -481,11 +492,7 @@ impl BigInt {
             // Floor division: round the magnitude up when any discarded bit was set.
             let whole = bits / 32;
             let part = bits % 32;
-            let lost = self
-                .magnitude
-                .iter()
-                .take(whole)
-                .any(|limb| *limb != 0)
+            let lost = self.magnitude.iter().take(whole).any(|limb| *limb != 0)
                 || (part != 0
                     && self
                         .magnitude
@@ -530,12 +537,16 @@ impl BigInt {
             return Some(Self::zero());
         }
         if bits > MAX_BITS as u64 {
-            return if self.negative { None } else { Some(self.clone()) };
+            return if self.negative {
+                None
+            } else {
+                Some(self.clone())
+            };
         }
         let bits = bits as usize;
         let limbs = bits.div_ceil(32);
         let mut low: Vec<u32> = self.magnitude.iter().copied().take(limbs).collect();
-        if bits % 32 != 0 {
+        if !bits.is_multiple_of(32) {
             if let Some(last) = low.get_mut(limbs - 1) {
                 *last &= (1u32 << (bits % 32)) - 1;
             }
@@ -692,7 +703,10 @@ mod tests {
         assert_eq!(big("  42  ").to_string(), "42");
         assert_eq!(big("").to_string(), "0");
         assert_eq!(big("-255").to_string_radix(16), "-ff");
-        assert_eq!(big("4294967296").to_string_radix(2), format!("1{}", "0".repeat(32)));
+        assert_eq!(
+            big("4294967296").to_string_radix(2),
+            format!("1{}", "0".repeat(32))
+        );
         assert_eq!(big("1000000000").to_string_radix(10), "1000000000");
         assert!(BigInt::parse_string("1.5").is_none());
         assert!(BigInt::parse_string("12n").is_none());
@@ -717,7 +731,10 @@ mod tests {
         let make = |value: i128| BigInt::parse_string(&value.to_string()).unwrap();
         for &a in &values {
             for &b in &values {
-                assert_eq!(make(a).add(&make(b)).unwrap().to_string(), (a + b).to_string());
+                assert_eq!(
+                    make(a).add(&make(b)).unwrap().to_string(),
+                    (a + b).to_string()
+                );
                 assert_eq!(
                     make(a).subtract(&make(b)).unwrap().to_string(),
                     (a - b).to_string()
@@ -753,16 +770,24 @@ mod tests {
 
     #[test]
     fn powers_shifts_and_the_size_cap() {
-        assert_eq!(BigInt::from_u64(2).power(100).unwrap().to_string(), "1267650600228229401496703205376");
+        assert_eq!(
+            BigInt::from_u64(2).power(100).unwrap().to_string(),
+            "1267650600228229401496703205376"
+        );
         assert_eq!(big("-3").power(3).unwrap().to_string(), "-27");
         assert_eq!(big("-1").power(1_000_001).unwrap().to_string(), "-1");
         assert!(BigInt::from_u64(2).power(MAX_BITS as u32 + 5).is_none());
         assert!(BigInt::from_u64(3).power(u32::MAX).is_none());
-        assert_eq!(BigInt::from_u64(1).shift_left(70).unwrap().to_string(), "1180591620717411303424");
+        assert_eq!(
+            BigInt::from_u64(1).shift_left(70).unwrap().to_string(),
+            "1180591620717411303424"
+        );
         assert_eq!(big("-5").shift_left(-1).unwrap().to_string(), "-3");
         assert_eq!(big("5").shift_left(-1).unwrap().to_string(), "2");
         assert_eq!(big("-1").shift_left(-1000).unwrap().to_string(), "-1");
-        assert!(BigInt::from_u64(1).shift_left(MAX_BITS as i64 * 2).is_none());
+        assert!(BigInt::from_u64(1)
+            .shift_left(MAX_BITS as i64 * 2)
+            .is_none());
     }
 
     #[test]
@@ -785,7 +810,13 @@ mod tests {
         assert_eq!(big("128").as_int_n(8).unwrap().to_string(), "-128");
         assert_eq!(big("127").as_int_n(8).unwrap().to_string(), "127");
         assert_eq!(big("-129").as_int_n(8).unwrap().to_string(), "127");
-        assert_eq!(big("18446744073709551615").as_int_n(64).unwrap().to_string(), "-1");
+        assert_eq!(
+            big("18446744073709551615")
+                .as_int_n(64)
+                .unwrap()
+                .to_string(),
+            "-1"
+        );
         assert_eq!(big("5").as_uint_n(0).unwrap().to_string(), "0");
         assert_eq!(big("-1").as_uint_n(64).unwrap().to_u64_wrapping(), u64::MAX);
         assert_eq!(big("-2").to_i64_wrapping(), -2);
@@ -795,10 +826,19 @@ mod tests {
     fn float_conversions_round_correctly() {
         assert_eq!(big("9007199254740993").to_f64(), 9_007_199_254_740_992.0);
         assert_eq!(big("9007199254740995").to_f64(), 9_007_199_254_740_996.0);
-        assert_eq!(BigInt::from_u64(1).shift_left(200).unwrap().to_f64(), 2f64.powi(200));
-        assert_eq!(BigInt::from_u64(1).shift_left(2000).unwrap().to_f64(), f64::INFINITY);
+        assert_eq!(
+            BigInt::from_u64(1).shift_left(200).unwrap().to_f64(),
+            2f64.powi(200)
+        );
+        assert_eq!(
+            BigInt::from_u64(1).shift_left(2000).unwrap().to_f64(),
+            f64::INFINITY
+        );
         assert_eq!(big("-12").to_f64(), -12.0);
-        assert_eq!(BigInt::from_f64(1e21).unwrap().to_string(), "1000000000000000000000");
+        assert_eq!(
+            BigInt::from_f64(1e21).unwrap().to_string(),
+            "1000000000000000000000"
+        );
         assert_eq!(BigInt::from_f64(-0.0).unwrap().to_string(), "0");
         assert!(BigInt::from_f64(1.5).is_none());
         assert!(BigInt::from_f64(f64::NAN).is_none());

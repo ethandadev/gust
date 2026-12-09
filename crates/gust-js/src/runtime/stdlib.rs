@@ -12,6 +12,11 @@ impl Evaluator<'_> {
         self.step()?;
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Undefined);
         match native {
+            Native::BigIntAsIntN
+            | Native::BigIntAsUintN
+            | Native::BigIntProtoToString
+            | Native::BigIntProtoValueOf
+            | Native::BigIntProtoToLocaleString => self.call_bigint_native(native, this, args),
             Native::ObjectValues | Native::ObjectEntries => {
                 let target = arg(0);
                 if matches!(target, Value::Null | Value::Undefined) {
@@ -331,6 +336,7 @@ impl Evaluator<'_> {
             Value::Number(_) => "Number".to_owned(),
             Value::String(_) => "String".to_owned(),
             Value::Symbol(..) => "Symbol".to_owned(),
+            Value::BigInt(_) => "BigInt".to_owned(),
             Value::HostFunction(_) => "Function".to_owned(),
             Value::HostObject(_) | Value::Float32Array(_) => "Object".to_owned(),
             Value::Object(id) => {
@@ -494,6 +500,9 @@ impl Evaluator<'_> {
             }
             Value::String(text) => json_quote(text, output),
             Value::Undefined | Value::Symbol(..) | Value::HostFunction(_) => return Ok(false),
+            Value::BigInt(_) => {
+                return Err(Error::type_error("Do not know how to serialize a BigInt"))
+            }
             Value::Float32Array(_) => output.push_str("{}"),
             Value::Object(_) | Value::HostObject(_) => {
                 if self.is_callable(&value) {

@@ -45,6 +45,7 @@ use promise::{PromiseCallback, PromiseJob, PromiseState};
 
 mod async_function;
 
+mod bigint_ops;
 mod binary;
 mod classes;
 pub(crate) mod coroutine;
@@ -76,6 +77,7 @@ pub struct Realm {
     number_prototype: Option<ObjectId>,
     boolean_prototype: Option<ObjectId>,
     symbol_prototype: Option<ObjectId>,
+    bigint_prototype: Option<ObjectId>,
     /// Symbols that have been used as property keys, by id.
     symbol_keys: HashMap<u64, Value>,
     intrinsics: HashMap<&'static str, ObjectId>,
@@ -380,6 +382,7 @@ impl Realm {
             number_prototype: None,
             boolean_prototype: None,
             symbol_prototype: None,
+            bigint_prototype: None,
             symbol_keys: HashMap::new(),
             intrinsics: HashMap::new(),
             global_object: None,
@@ -555,6 +558,7 @@ impl Realm {
             ObjectKind::Primitive(Value::Number(_)) => Some("Number.prototype"),
             ObjectKind::Primitive(Value::Bool(_)) => Some("Boolean.prototype"),
             ObjectKind::Primitive(Value::String(_)) => Some("String.prototype"),
+            ObjectKind::Primitive(Value::BigInt(_)) => Some("BigInt.prototype"),
             _ => None,
         };
         let mut object = Object::new(kind);
@@ -821,6 +825,7 @@ enum Builtin {
     Int32Array,
     Uint32Array,
     Float64Array,
+    BigInt,
     Symbol,
     SymbolFor,
     SymbolKeyFor,
@@ -947,6 +952,7 @@ impl Builtin {
         Self::Int32Array,
         Self::Uint32Array,
         Self::Float64Array,
+        Self::BigInt,
         Self::Symbol,
         Self::SymbolFor,
         Self::SymbolKeyFor,
@@ -2085,10 +2091,27 @@ impl<'a> Evaluator<'a> {
             ExprKind::Update(step, prefix, operand) => {
                 let reference = self.reference(operand, frame)?;
                 let before = self.read(&reference)?;
-                let before = self.coerce_number(&before)?;
-                let after = before + f64::from(*step);
-                self.write(&reference, Value::Number(after))?;
-                Ok(Value::Number(if *prefix { after } else { before }))
+                let (before, after) = match self.coerce_numeric(&before)? {
+                    Value::BigInt(big) => {
+                        let one = crate::BigInt::from_u64(1);
+                        let after = if *step > 0 {
+                            big.add(&one)
+                        } else {
+                            big.subtract(&one)
+                        }
+                        .ok_or_else(|| Error::range("Maximum BigInt size exceeded"))?;
+                        (Value::BigInt(big), Value::BigInt(Rc::new(after)))
+                    }
+                    numeric => {
+                        let before = numeric.number();
+                        (
+                            Value::Number(before),
+                            Value::Number(before + f64::from(*step)),
+                        )
+                    }
+                };
+                self.write(&reference, after.clone())?;
+                Ok(if *prefix { after } else { before })
             }
             ExprKind::Conditional(condition, yes, no) => {
                 let choice = if self.expression(condition, frame)?.is_truthy() {
@@ -2249,11 +2272,14 @@ impl<'a> Evaluator<'a> {
         Ok(match op {
             Unary::Not => Value::Bool(!value.is_truthy()),
             Unary::Plus => Value::Number(self.coerce_number(&value)?),
-            Unary::Minus => Value::Number(-self.coerce_number(&value)?),
-            Unary::BitNot => {
-                let number = self.coerce_number(&value)?;
-                Value::Number(f64::from(!(to_uint32(number) as i32)))
-            }
+            Unary::Minus => match self.coerce_numeric(&value)? {
+                Value::BigInt(big) => Value::BigInt(Rc::new(big.negate())),
+                numeric => Value::Number(-numeric.number()),
+            },
+            Unary::BitNot => match self.coerce_numeric(&value)? {
+                Value::BigInt(big) => Value::BigInt(Rc::new(big.bit_not())),
+                numeric => Value::Number(f64::from(!(to_uint32(numeric.number()) as i32))),
+            },
             Unary::Typeof => Value::String(self.type_name(&value)?.into()),
             Unary::Void => Value::Undefined,
             Unary::Delete => unreachable!(),
@@ -2268,6 +2294,7 @@ impl<'a> Evaluator<'a> {
             Value::Number(_) => "number",
             Value::String(_) => "string",
             Value::Symbol(..) => "symbol",
+            Value::BigInt(_) => "bigint",
             Value::HostFunction(_) => "function",
             Value::Object(id) => {
                 let object = &self.realm.objects[self.realm.check_object(*id)?];
@@ -2786,6 +2813,7 @@ impl<'a> Evaluator<'a> {
             Value::Number(_) => self.primitive_property(self.realm.number_prototype, base, key),
             Value::Bool(_) => self.primitive_property(self.realm.boolean_prototype, base, key),
             Value::Symbol(..) => self.primitive_property(self.realm.symbol_prototype, base, key),
+            Value::BigInt(_) => self.primitive_property(self.realm.bigint_prototype, base, key),
             Value::Object(id) => {
                 let mut index = self.realm.check_object(*id)?;
                 if matches!(self.realm.objects[index].kind, ObjectKind::Proxy { .. }) {
@@ -3062,11 +3090,26 @@ impl<'a> Evaluator<'a> {
                 Ok((left, right))
             }
             _ => {
-                let left = Value::Number(self.coerce_number(&left)?);
-                let right = Value::Number(self.coerce_number(&right)?);
+                let left = self.coerce_numeric(&left)?;
+                let right = self.coerce_numeric(&right)?;
                 Ok((left, right))
             }
         }
+    }
+
+    /// The wrapper object (`Object(1)`, `Object(1n)`) of a primitive.
+    fn primitive_wrapper(&mut self, primitive: Value) -> Result<Value, Error> {
+        let wrapper = self
+            .realm
+            .new_object(ObjectKind::Primitive(primitive.clone()))?;
+        let prototype = match primitive {
+            Value::Symbol(..) => self.realm.symbol_prototype,
+            _ => None,
+        };
+        if let (Value::Object(id), Some(prototype)) = (&wrapper, prototype) {
+            self.realm.objects[id.index].prototype = Some(prototype);
+        }
+        Ok(wrapper)
     }
 
     /// Evaluates source text as a global script, reporting syntax errors as exceptions.
@@ -3093,7 +3136,11 @@ impl<'a> Evaluator<'a> {
     fn sloppy_this(&mut self, receiver: Value) -> Result<Value, Error> {
         match receiver {
             Value::Undefined | Value::Null => Ok(self.global_this()),
-            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Symbol(..) => {
+            Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Symbol(..)
+            | Value::BigInt(_) => {
                 let wrapper = self
                     .realm
                     .new_object(ObjectKind::Primitive(receiver.clone()))?;
@@ -3863,8 +3910,12 @@ impl<'a> Evaluator<'a> {
         match builtin {
             Builtin::Number => match args.first() {
                 None => Ok(Value::Number(0.0)),
-                Some(value) => Ok(Value::Number(self.coerce_number(value)?)),
+                Some(value) => match self.coerce_numeric(value)? {
+                    Value::BigInt(big) => Ok(Value::Number(big.to_f64())),
+                    numeric => Ok(numeric),
+                },
             },
+            Builtin::BigInt => self.bigint_function(args),
             Builtin::Boolean => Ok(Value::Bool(args.first().is_some_and(Value::is_truthy))),
             Builtin::FunctionConstructor => {
                 let mut parameters = Vec::new();
@@ -5153,10 +5204,10 @@ impl<'a> Evaluator<'a> {
                 None | Some(Value::Null | Value::Undefined) => {
                     self.realm.new_object(ObjectKind::Ordinary)
                 }
-                Some(value @ Value::Object(_)) => Ok(value.clone()),
-                _ => Err(Error::type_error(
-                    "primitive Object wrappers are not supported",
-                )),
+                Some(
+                    value @ (Value::Object(_) | Value::HostObject(_) | Value::HostFunction(_)),
+                ) => Ok(value.clone()),
+                Some(primitive) => self.primitive_wrapper(primitive.clone()),
             },
             Builtin::ObjectCreate => {
                 let prototype = args.first().cloned().unwrap_or(Value::Undefined);
@@ -5617,8 +5668,14 @@ fn short_circuits(op: Binary, left: &Value) -> bool {
 }
 
 fn binary(op: Binary, left: Value, right: Value) -> Result<Value, Error> {
+    let stringy = matches!(left, Value::String(_)) || matches!(right, Value::String(_));
+    if !(stringy && matches!(op, Binary::Add)) {
+        if let Some(result) = bigint_ops::bigint_binary(op, &left, &right)? {
+            return Ok(result);
+        }
+    }
     Ok(match op {
-        Binary::Add if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) => {
+        Binary::Add if stringy => {
             let mut text = left.to_js_string();
             let tail = right.to_js_string();
             if text.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
@@ -5678,6 +5735,9 @@ fn js_pow(base: f64, exponent: f64) -> f64 {
 }
 
 fn loose_equal(left: &Value, right: &Value) -> bool {
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return bigint_ops::bigint_loose_equal(left, right);
+    }
     match (left, right) {
         (Value::Undefined, Value::Null) | (Value::Null, Value::Undefined) => true,
         (Value::Number(_), Value::String(_) | Value::Bool(_))
@@ -5691,6 +5751,9 @@ fn loose_equal(left: &Value, right: &Value) -> bool {
 fn compare(left: &Value, right: &Value) -> Option<Ordering> {
     if let (Value::String(left), Value::String(right)) = (left, right) {
         return Some(left.encode_utf16().cmp(right.encode_utf16()));
+    }
+    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+        return bigint_ops::bigint_compare(left, right);
     }
     left.number().partial_cmp(&right.number())
 }

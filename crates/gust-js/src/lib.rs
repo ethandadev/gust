@@ -87,6 +87,8 @@ pub enum Value {
     Number(f64),
     String(String),
     Symbol(u64, Option<String>),
+    /// An arbitrary-precision integer (`1n`). Shared, so cloning a value is cheap.
+    BigInt(Rc<BigInt>),
     Object(ObjectId),
     HostObject(u64),
     HostFunction(u64),
@@ -101,6 +103,7 @@ impl Value {
             Self::Bool(value) => *value,
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
+            Self::BigInt(value) => !value.is_zero(),
             _ => true,
         }
     }
@@ -130,6 +133,7 @@ impl Display for Value {
             Self::Bool(value) => value.fmt(f),
             Self::Number(value) => f.write_str(&number_string(*value)),
             Self::String(value) => f.write_str(value),
+            Self::BigInt(value) => write!(f, "{value}"),
             Self::Symbol(_, description) => {
                 write!(f, "Symbol({})", description.as_deref().unwrap_or(""))
             }
