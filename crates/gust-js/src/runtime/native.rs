@@ -255,6 +255,8 @@ natives! {
     // Hook used by the JavaScript prelude; removed from the global scope afterwards.
     InternalDefineGlobal("__gustDefineGlobal", 2),
     InternalCaptureStack("__gustCaptureStack", 2),
+    InternalUtf8Encode("__gustUtf8Encode", 1),
+    InternalUtf8Decode("__gustUtf8Decode", 3),
 }
 
 impl Native {

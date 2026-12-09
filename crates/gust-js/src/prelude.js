@@ -1004,4 +1004,165 @@
   }
   install(DataView.prototype, dataViewMethods);
   defineGlobal('DataView', DataView);
+
+  // ---- TextEncoder / TextDecoder (UTF-8 and UTF-16LE) -------------------------
+  // Hosts that provide their own versions simply define the globals first.
+  const utf8Encode = __gustUtf8Encode;
+  const utf8Decode = __gustUtf8Decode;
+  const encodingNames = {
+    'utf-8': 'utf-8', utf8: 'utf-8', 'unicode-1-1-utf-8': 'utf-8',
+    'utf-16le': 'utf-16le', 'utf-16': 'utf-16le', 'ucs-2': 'utf-16le',
+    'unicode-1-1-utf-16': 'utf-16le',
+  };
+  const textState = new WeakMap();
+  function sourceBytes(input) {
+    if (input === undefined) return new Uint8Array(0);
+    if (isTypedArray(input)) {
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+    if (isObject(input) && dataViewSlots.has(input)) {
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+    if (isObject(input) && typeof input.byteLength === 'number' && input.constructor === ArrayBuffer) {
+      return new Uint8Array(input);
+    }
+    throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
+  }
+  function utf8Length(codePoint) {
+    return codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+  }
+  class TextEncoder {
+    constructor() {
+      textState.set(this, 'encoder');
+    }
+    get encoding() {
+      if (textState.get(this) !== 'encoder') throw new TypeError('receiver is not a TextEncoder');
+      return 'utf-8';
+    }
+    encode(input) {
+      if (textState.get(this) !== 'encoder') throw new TypeError('receiver is not a TextEncoder');
+      return new Uint8Array(utf8Encode(input === undefined ? '' : String(input)));
+    }
+    encodeInto(source, destination) {
+      if (textState.get(this) !== 'encoder') throw new TypeError('receiver is not a TextEncoder');
+      source = String(source);
+      if (!(destination instanceof Uint8Array)) {
+        throw new TypeError("The provided value is not of type 'Uint8Array'");
+      }
+      const bytes = new Uint8Array(utf8Encode(source));
+      if (bytes.length <= destination.length) {
+        destination.set(bytes);
+        return { read: source.length, written: bytes.length };
+      }
+      let read = 0;
+      let written = 0;
+      for (const character of source) {
+        const length = utf8Length(character.codePointAt(0));
+        if (written + length > destination.length) break;
+        read += character.length;
+        written += length;
+      }
+      destination.set(new Uint8Array(bytes.buffer, 0, written));
+      return { read, written };
+    }
+  }
+  tag(TextEncoder.prototype, 'TextEncoder');
+  // The length of the incomplete UTF-8 sequence at the end of `bytes`, if any.
+  function incompleteTail(bytes) {
+    const limit = Math.min(3, bytes.length);
+    for (let back = 1; back <= limit; back++) {
+      const byte = bytes[bytes.length - back];
+      if ((byte & 0xC0) === 0x80) continue;
+      const needed = byte >= 0xF0 && byte <= 0xF4 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC2 && byte < 0xE0 ? 2 : 1;
+      return needed > back ? back : 0;
+    }
+    return 0;
+  }
+  class TextDecoder {
+    constructor(label, options) {
+      const name = encodingNames[(label === undefined ? 'utf-8' : String(label)).trim().toLowerCase()];
+      if (name === undefined) throw new RangeError("The encoding label provided ('" + label + "') is invalid.");
+      if (options !== undefined && options !== null && !isObject(options)) {
+        throw new TypeError('options must be an object');
+      }
+      textState.set(this, {
+        encoding: name,
+        fatal: options !== undefined && options !== null && !!options.fatal,
+        ignoreBOM: options !== undefined && options !== null && !!options.ignoreBOM,
+        pending: new Uint8Array(0),
+        seenBOM: false,
+      });
+    }
+    get encoding() { return stateOf(this).encoding; }
+    get fatal() { return stateOf(this).fatal; }
+    get ignoreBOM() { return stateOf(this).ignoreBOM; }
+    decode(input, options) {
+      const state = stateOf(this);
+      const stream = options !== undefined && options !== null && !!options.stream;
+      let bytes = sourceBytes(input);
+      if (state.pending.length > 0) {
+        const joined = new Uint8Array(state.pending.length + bytes.length);
+        joined.set(state.pending);
+        joined.set(bytes, state.pending.length);
+        bytes = joined;
+        state.pending = new Uint8Array(0);
+      }
+      if (state.encoding === 'utf-16le') return decodeUtf16(state, bytes, stream);
+      if (stream) {
+        const tail = incompleteTail(bytes);
+        if (tail > 0) {
+          state.pending = bytes.slice(bytes.length - tail);
+          bytes = bytes.subarray(0, bytes.length - tail);
+        }
+      }
+      // The byte-order mark is dropped only at the very start of a stream.
+      const text = utf8Decode(bytes, state.fatal, state.ignoreBOM || state.seenBOM);
+      if (stream) state.seenBOM = state.seenBOM || bytes.length > 0;
+      else state.seenBOM = false;
+      return text;
+    }
+  }
+  function stateOf(decoder) {
+    const state = isObject(decoder) ? textState.get(decoder) : undefined;
+    if (state === undefined || state === 'encoder') throw new TypeError('receiver is not a TextDecoder');
+    return state;
+  }
+  function decodeUtf16(state, bytes, stream) {
+    let length = bytes.length - (bytes.length % 2);
+    if (stream && length >= 2) {
+      const last = bytes[length - 1] << 8 | bytes[length - 2];
+      if (last >= 0xD800 && last <= 0xDBFF) length -= 2;
+    }
+    if (stream) {
+      if (length < bytes.length) state.pending = bytes.slice(length);
+    } else if (length < bytes.length && state.fatal) {
+      throw new TypeError('The encoded data was not valid for encoding utf-16le');
+    }
+    let result = '';
+    let index = 0;
+    if (!state.ignoreBOM && !state.seenBOM && length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) index = 2;
+    for (; index < length; index += 2) {
+      const unit = bytes[index] | bytes[index + 1] << 8;
+      if (unit >= 0xD800 && unit <= 0xDBFF && index + 3 < length) {
+        const next = bytes[index + 2] | bytes[index + 3] << 8;
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          result += String.fromCharCode(unit, next);
+          index += 2;
+          continue;
+        }
+      }
+      if (unit >= 0xD800 && unit <= 0xDFFF) {
+        if (state.fatal) throw new TypeError('The encoded data was not valid for encoding utf-16le');
+        result += '\uFFFD';
+        continue;
+      }
+      result += String.fromCharCode(unit);
+    }
+    if (!stream && length < bytes.length) result += '\uFFFD';
+    state.seenBOM = stream && (state.seenBOM || length > 0);
+    return result;
+  }
+  tag(TextDecoder.prototype, 'TextDecoder');
+  defineGlobal('TextEncoder', TextEncoder);
+  defineGlobal('TextDecoder', TextDecoder);
 })();

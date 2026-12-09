@@ -330,6 +330,12 @@ impl Realm {
         Ok(id)
     }
 
+    /// A new `ArrayBuffer` object holding `bytes`.
+    pub(super) fn buffer_from_bytes(&mut self, bytes: Vec<u8>) -> Result<Value, Error> {
+        let length = bytes.len();
+        self.new_buffer(length, || Ok(bytes)).map(Value::Object)
+    }
+
     fn new_buffer(
         &mut self,
         length: usize,

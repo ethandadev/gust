@@ -210,6 +210,27 @@ impl Evaluator<'_> {
                 self.attach_stack(&arg(0), skip)?;
                 Ok(Value::Undefined)
             }
+            Native::InternalUtf8Encode => {
+                let text = self.coerce_text(&arg(0))?;
+                self.realm.buffer_from_bytes(text.into_bytes())
+            }
+            Native::InternalUtf8Decode => {
+                // (bufferSource, fatal, ignoreBOM)
+                let bytes = self.realm.buffer_source(&arg(0))?;
+                let mut bytes = bytes.as_slice();
+                if !arg(2).is_truthy() {
+                    bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+                }
+                if arg(1).is_truthy() {
+                    return match std::str::from_utf8(bytes) {
+                        Ok(text) => Ok(Value::String(text.to_owned())),
+                        Err(_) => Err(Error::type_error(
+                            "The encoded data was not valid for encoding utf-8",
+                        )),
+                    };
+                }
+                Ok(Value::String(String::from_utf8_lossy(bytes).into_owned()))
+            }
             Native::InternalDefineGlobal => {
                 self.realm.global_binding(&arg(0).to_js_string(), arg(1));
                 Ok(Value::Undefined)

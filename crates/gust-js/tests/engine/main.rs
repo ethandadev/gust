@@ -10,6 +10,7 @@ mod host;
 mod lexing;
 mod limits;
 mod stacks;
+mod text_coding;
 mod typed_arrays;
 
 /// Evaluates `source` in a fresh realm and returns the completion value.

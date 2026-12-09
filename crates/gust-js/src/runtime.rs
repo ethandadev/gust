@@ -411,7 +411,12 @@ impl Realm {
         }
         if let Some(global) = self.global_object {
             let object = &mut self.objects[global.index];
-            for hook in ["__gustDefineGlobal", "__gustCaptureStack"] {
+            for hook in [
+                "__gustDefineGlobal",
+                "__gustCaptureStack",
+                "__gustUtf8Encode",
+                "__gustUtf8Decode",
+            ] {
                 object.properties.remove(hook);
                 object.property_order.retain(|name| name != hook);
                 object.non_enumerable.remove(hook);
