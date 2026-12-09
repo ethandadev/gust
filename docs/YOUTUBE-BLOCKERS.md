@@ -285,8 +285,10 @@ Implemented on the `worktree-agent-a4a23f5380e3b10d3` branch (details in `SECURI
 | B06 cookies | Done: in-memory jar, SameSite Lax default, third-party blocked, `document.cookie` bridge. |
 | B29 dynamic `<script>` | Done: inline and external, CSP/`strict-dynamic`, integrity, `load`/`error` events. Dynamic module scripts are not supported. |
 
-First failure now (observed with `gust report https://m.youtube.com/`): the page's scripts are
-allowed and fetched, and the first problem is an engine limit, `JavaScript resource limit
+First failure now (observed with `gust report https://m.youtube.com/` and in a window with
+`GUST_TIMING=1 Gust.app/Contents/MacOS/Gust browse https://m.youtube.com/`, which prints
+`GUST_SCRIPT error ...`): the page's scripts are allowed and fetched, and the first problem is an
+engine limit, `JavaScript resource limit
 exceeded: token count`, not a policy block (engine work, B07 onwards).
 
 `tools/compat/compat_corpus.py` no longer passes a script-driven site on a server-rendered

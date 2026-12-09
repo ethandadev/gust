@@ -41,6 +41,8 @@ static const NSUInteger maxModuleImportBatch = 256;
 static const NSUInteger maxDocumentModuleImports = 64;
 // Scripts a page may insert at run time: per reply, and fetched per document.
 static const NSUInteger maxScriptFetchBatch = 64;
+static const NSUInteger maxScriptErrorsPerReply = 16;
+static const NSUInteger maxScriptErrorBytes = 1024;
 static const NSUInteger maxDocumentInsertedScripts = 256;
 
 static NSOperationQueue *ResourceQueue(void) {
@@ -87,6 +89,7 @@ extern void gust_rust_provide_module_edge(void *document, const char *importer, 
 extern void gust_rust_drain_module_imports(void *document, void *context);
 // Scripts inserted at run time that the browser must fetch, and the answer for one of them.
 extern void gust_rust_drain_script_fetches(void *document, void *context);
+extern void gust_rust_drain_script_errors(void *document, void *context);
 extern bool gust_rust_complete_inserted_script(void *document, uint32_t token, const uint8_t *source,
                                                size_t len, const char *url, const char *error);
 extern bool gust_rust_complete_module_import(void *document, uint32_t request, const char *key, const char *error);
@@ -362,6 +365,20 @@ static void AppendCookieWrites(void *document, NSMutableArray *output) {
     if (writes.count) [output addObject:@[@"cookie", writes]];
 }
 
+void gust_add_script_error(void *context, const uint8_t *message, size_t len) {
+    NSMutableArray *errors = (__bridge NSMutableArray *)context;
+    NSString *text = len > 0 ? stringFromBytes(message, MIN(len, maxScriptErrorBytes)) : nil;
+    if (text && errors.count < maxScriptErrorsPerReply) [errors addObject:text];
+}
+
+// Appends the errors scripts and the script policy produced since the last reply as a trailing
+// @[@"errors", @[...]] row. The browser prints them when GUST_TIMING is set.
+static void AppendScriptErrors(void *document, NSMutableArray *output) {
+    NSMutableArray *errors = [NSMutableArray array];
+    gust_rust_drain_script_errors(document, (__bridge void *)errors);
+    if (errors.count) [output addObject:@[@"errors", errors]];
+}
+
 void gust_add_script_fetch(void *context, uint32_t token, const uint8_t *url, size_t urlLen, uint8_t cors) {
     NSMutableArray *fetches = (__bridge NSMutableArray *)context;
     NSString *address = urlLen > 0 && urlLen <= 8192 ? stringFromBytes(url, urlLen) : nil;
@@ -588,6 +605,7 @@ static NSXPCInterface *makeRendererInterface(void) {
             if (commands.count) [frame.links addObject:@[@"socket", commands]];
             AppendModuleImports(_document, frame.links, _pendingModuleImports);
             AppendScriptFetches(_document, frame.links, _pendingInsertedScripts);
+            AppendScriptErrors(_document, frame.links);
             AppendCookieWrites(_document, frame.links);
             _paintedDocument = YES;
         }
@@ -605,7 +623,8 @@ static NSXPCInterface *makeRendererInterface(void) {
             gust_rust_drain_sockets(_document, (__bridge void *)commands);
             AppendModuleImports(_document, commands, _pendingModuleImports);
             AppendScriptFetches(_document, commands, _pendingInsertedScripts);
-            AppendCookieWrites(_document, commands);
+            AppendScriptErrors(_document, commands);
+                AppendCookieWrites(_document, commands);
         }
     }
     reply(commands);
@@ -633,6 +652,7 @@ static NSXPCInterface *makeRendererInterface(void) {
                 if (sockets.count) [commands addObject:@[@"socket", sockets]];
                 AppendModuleImports(_document, commands, _pendingModuleImports);
                 AppendScriptFetches(_document, commands, _pendingInsertedScripts);
+                AppendScriptErrors(_document, commands);
                 AppendCookieWrites(_document, commands);
             }
         }
@@ -661,6 +681,7 @@ static NSXPCInterface *makeRendererInterface(void) {
                 if (sockets.count) [commands addObject:@[@"socket", sockets]];
                 AppendModuleImports(_document, commands, _pendingModuleImports);
                 AppendScriptFetches(_document, commands, _pendingInsertedScripts);
+                AppendScriptErrors(_document, commands);
                 AppendCookieWrites(_document, commands);
             }
         }
@@ -2506,6 +2527,18 @@ static NSRect inlineVideoRect(NSArray *entry) {
     }
 }
 
+// With GUST_TIMING set, prints what a page's scripts reported: policy refusals ("Refused to ...")
+// and the first missing Web API or uncaught error, one line each, so a window-mode load shows
+// where a page stopped instead of only that it rendered.
+- (void)reportScriptErrors:(NSArray *)errors tab:(GustTab *)tab navigation:(uint64_t)navigation {
+    if (!self.timing || ![errors isKindOfClass:NSArray.class] || tab.navigation != navigation) return;
+    for (NSString *error in errors) {
+        if (![error isKindOfClass:NSString.class]) continue;
+        BOOL policy = [error hasPrefix:@"Refused to "] || [error hasPrefix:@"Failed to find a valid digest"];
+        fprintf(stderr, "GUST_SCRIPT %s %s\n", policy ? "policy" : "error", error.UTF8String);
+    }
+}
+
 - (void)finishInsertedScript:(NSNumber *)token source:(NSString *)source url:(NSString *)url
                        error:(NSString *)error tab:(GustTab *)tab navigation:(uint64_t)navigation
                   connection:(NSXPCConnection *)connection {
@@ -2604,6 +2637,8 @@ static NSRect inlineVideoRect(NSArray *entry) {
         if (![tail isKindOfClass:NSArray.class] || tail.count != 2) break;
         if ([tail[0] isEqual:@"module"]) {
             [self handleModuleImports:tail[1] tab:tab navigation:navigation connection:connection];
+        } else if ([tail[0] isEqual:@"errors"]) {
+            [self reportScriptErrors:tail[1] tab:tab navigation:navigation];
         } else if ([tail[0] isEqual:@"script"]) {
             [self handleScriptFetches:tail[1] tab:tab navigation:navigation connection:connection];
         } else if ([tail[0] isEqual:@"socket"]) {

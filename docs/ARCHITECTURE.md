@@ -122,7 +122,11 @@ runs the loader, renderer or interpreter in-process with no window and no XPC co
    Replies can end with rows the browser acts on: `@[@"module", ...]` (a dynamic `import()` to
    load), `@[@"socket", ...]`, `@[@"script", @[@[token, url, cors]]]` (a `<script>` the page
    inserted at run time: fetch it and answer with `completeInsertedScript:`) and
-   `@[@"cookie", @[assignment, ...]]` (`document.cookie` writes, applied to the browser's jar).
+   `@[@"cookie", @[assignment, ...]]` (`document.cookie` writes, applied to the browser's jar) and
+   `@[@"errors", @[message, ...]]` (script and policy errors, printed as `GUST_SCRIPT policy|error
+   <message>` on stderr when `GUST_TIMING=1`, so a window-mode load shows the first policy
+   refusal or script error; `tools/test/capture_window.py` hides the app's stderr, so run
+   `GUST_TIMING=1 Gust.app/Contents/MacOS/Gust browse <url>` for that).
 7. If the renderer exits or the connection breaks, the browser process recovers the tab with a
    new renderer connection (`recoverRenderer:`); `verify-renderer` exercises this.
 

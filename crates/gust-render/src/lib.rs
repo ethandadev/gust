@@ -154,6 +154,8 @@ pub struct RenderDocument {
     script_bytes: usize,
     /// The document's base URL, to resolve the `src` of scripts inserted at run time.
     base_url: Option<url::Url>,
+    /// How many entries of `script_errors` the browser has already been told about.
+    errors_reported: usize,
     /// Scripts inserted at run time: how many were started, those waiting for the browser to
     /// fetch them, and the fetches not yet handed out.
     inserted_total: usize,
@@ -298,6 +300,7 @@ impl RenderDocument {
             cookies: page_cookies::PageCookies::new(&context.cookies, !context.url.is_empty()),
             script_bytes: 0,
             base_url: base,
+            errors_reported: 0,
             inserted_total: 0,
             next_insert_token: 1,
             awaiting_scripts: Vec::new(),
@@ -762,6 +765,18 @@ impl RenderDocument {
 
     pub fn script_errors(&self) -> &[String] {
         &self.script_errors
+    }
+
+    /// The script and policy errors recorded since the last call, so the browser can report the
+    /// first missing Web API or script failure of a page.
+    pub fn take_new_script_errors(&mut self) -> Vec<String> {
+        let new = self
+            .script_errors
+            .get(self.errors_reported..)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default();
+        self.errors_reported = self.script_errors.len();
+        new
     }
 
     pub fn run_due_timers(&mut self) {

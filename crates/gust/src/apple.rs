@@ -97,6 +97,7 @@ extern "C" {
         specifier: *const u8,
         specifier_len: usize,
     );
+    fn gust_add_script_error(context: *mut c_void, message: *const u8, len: usize);
     fn gust_add_script_fetch(
         context: *mut c_void,
         token: u32,
@@ -604,6 +605,19 @@ extern "C" fn gust_rust_drain_module_imports(document: *mut c_void, context: *mu
                     request.specifier.len(),
                 );
             }
+        }
+    });
+}
+
+/// Reports the script and policy errors recorded since the last call.
+#[no_mangle]
+extern "C" fn gust_rust_drain_script_errors(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return;
+        };
+        for message in document.take_new_script_errors() {
+            unsafe { gust_add_script_error(context, message.as_ptr(), message.len()) };
         }
     });
 }
