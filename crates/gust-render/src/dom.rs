@@ -1,9 +1,15 @@
 use super::html::{self, Kind, Node, MAX_DEPTH, MAX_NODES};
 use super::selectors;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MAX_DOM_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SCRIPTS: usize = 64;
+/// External scripts collected from one document. YouTube's mobile page needs a few dozen.
+pub(super) const MAX_EXTERNAL_SCRIPTS: usize = 64;
+/// Inline scripts collected from one document.
+const MAX_INLINE_SCRIPTS: usize = 512;
+/// One inline script, and all inline scripts together (the engine caps a source at 4 MiB).
+const MAX_INLINE_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INLINE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXTERNAL_STYLESHEETS: usize = 32;
 
 pub type NodeId = usize;
@@ -14,7 +20,6 @@ pub enum PageScript {
         src: String,
         source: Option<String>,
         resolved_url: Option<String>,
-        deferred: bool,
     },
     Module {
         input: String,
@@ -23,10 +28,40 @@ pub enum PageScript {
     },
 }
 
+/// The `crossorigin` attribute of a script: CORS without or with credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossOrigin {
+    Anonymous,
+    UseCredentials,
+}
+
+/// One `<script>` element as the loader sees it, before any policy is applied.
+#[derive(Clone, Debug)]
+pub struct ScriptElement {
+    /// The element, so a script can be matched with the DOM node that produced it.
+    #[allow(dead_code)] // used by dynamically inserted scripts
+    pub node: NodeId,
+    /// The element's place in document order, for meta-CSP positioning.
+    pub position: usize,
+    pub module: bool,
+    pub src: Option<String>,
+    /// The text of an inline script. Empty for external scripts.
+    pub text: String,
+    pub nonce: Option<String>,
+    pub integrity: Option<String>,
+    pub crossorigin: Option<CrossOrigin>,
+    pub is_async: bool,
+    pub defer: bool,
+}
+
 pub struct Document {
     pub(super) nodes: Vec<Node>,
     retained_mutation_bytes: usize,
     pub(super) input_values: HashMap<NodeId, String>,
+    /// Script elements made by `createElement` that have not run yet.
+    dynamic_scripts: HashSet<NodeId>,
+    /// Dynamic scripts that were inserted into the document, in insertion order.
+    inserted_scripts: Vec<NodeId>,
 }
 
 impl Document {
@@ -41,6 +76,8 @@ impl Document {
             nodes: html::parse(input)?,
             retained_mutation_bytes: bytes.len(),
             input_values: HashMap::new(),
+            dynamic_scripts: HashSet::new(),
+            inserted_scripts: Vec::new(),
         })
     }
 
@@ -105,65 +142,209 @@ impl Document {
         false
     }
 
+    /// Describes one `<script>` element, or `None` when it is not a JavaScript script
+    /// (a data block, an import map, a `nomodule` script, an empty inline script).
+    pub fn script_element(&self, id: NodeId) -> Option<ScriptElement> {
+        let node = self.nodes.get(id)?;
+        if node.name() != "script" {
+            return None;
+        }
+        let module = node
+            .attribute("type")
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"));
+        if !module
+            && (!node.attribute("type").is_none_or(is_classic_script)
+                || node.attribute("nomodule").is_some())
+        {
+            return None;
+        }
+        let src = node.attribute("src").map(str::to_owned);
+        if let Some(src) = &src {
+            if src.trim().is_empty() || src.len() > 8192 {
+                return None;
+            }
+        }
+        let text = if src.is_some() {
+            String::new()
+        } else {
+            let text = self.text_content(id).unwrap_or_default();
+            if text.is_empty() || text.len() > MAX_INLINE_SCRIPT_BYTES {
+                return None;
+            }
+            text
+        };
+        let crossorigin = node.attribute("crossorigin").map(|value| {
+            if value.trim().eq_ignore_ascii_case("use-credentials") {
+                CrossOrigin::UseCredentials
+            } else {
+                CrossOrigin::Anonymous
+            }
+        });
+        let position = html::preorder(&self.nodes, 0)
+            .position(|candidate| candidate == id)
+            .unwrap_or(usize::MAX);
+        Some(ScriptElement {
+            node: id,
+            position,
+            module,
+            src,
+            text,
+            nonce: node.attribute("nonce").map(str::to_owned),
+            integrity: node.attribute("integrity").map(str::to_owned),
+            crossorigin,
+            is_async: node.attribute("async").is_some(),
+            defer: node.attribute("defer").is_some(),
+        })
+    }
+
+    /// The scripts of the parsed document in document order, within the script budgets.
+    /// With `scripting` on, a `<noscript>` element's contents are not scripts. Scripts in
+    /// `<template>` contents are never collected.
+    pub fn script_elements(&self, scripting: bool) -> Vec<ScriptElement> {
+        let mut external = 0;
+        let mut inline = 0;
+        let mut inline_bytes = 0usize;
+        let mut collected = Vec::new();
+        for (position, id) in html::preorder(&self.nodes, 0).enumerate() {
+            if self.nodes[id].name() != "script" || self.in_template(id) {
+                continue;
+            }
+            if scripting && self.in_noscript(id) {
+                continue;
+            }
+            let Some(mut element) = self.script_element(id) else {
+                continue;
+            };
+            element.position = position;
+            if element.src.is_some() {
+                external += 1;
+                if external > MAX_EXTERNAL_SCRIPTS {
+                    continue;
+                }
+            } else {
+                inline += 1;
+                inline_bytes = inline_bytes.saturating_add(element.text.len());
+                if inline > MAX_INLINE_SCRIPTS || inline_bytes > MAX_INLINE_TOTAL_BYTES {
+                    continue;
+                }
+            }
+            collected.push(element);
+        }
+        collected
+    }
+
+    fn in_noscript(&self, id: NodeId) -> bool {
+        let mut current = self.nodes[id].parent;
+        while let Some(parent) = current {
+            if self.nodes[parent].name() == "noscript" {
+                return true;
+            }
+            current = self.nodes[parent].parent;
+        }
+        false
+    }
+
+    /// The scripts of the document as they would run, without any policy applied.
+    #[cfg(test)]
     pub fn scripts(&self) -> Vec<PageScript> {
-        html::preorder(&self.nodes, 0)
-            .filter(|&id| {
-                let node = &self.nodes[id];
-                node.name() == "script" && !self.in_template(id)
-            })
-            .take(MAX_SCRIPTS)
-            .filter_map(|id| {
-                let node = &self.nodes[id];
-                let module = node
-                    .attribute("type")
-                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"));
-                if module {
-                    if ["async", "integrity"]
-                        .iter()
-                        .any(|name| node.attribute(name).is_some())
-                    {
-                        return None;
-                    }
-                    let (input, inline) = if let Some(src) = node.attribute("src") {
-                        (src.to_owned(), false)
-                    } else {
-                        (self.text_content(node.children.first().copied()?)?, true)
-                    };
-                    return (!input.is_empty()
-                        && input.len() <= if inline { 256 * 1024 } else { 8192 })
-                    .then_some(PageScript::Module {
-                        input,
-                        inline,
-                        key: None,
-                    });
-                }
-                if !node.attribute("type").is_none_or(is_classic_script)
-                    || node.attribute("nomodule").is_some()
-                {
-                    return None;
-                }
-                if let Some(src) = node.attribute("src") {
-                    // Initial classic dependencies are loaded in document order.
-                    if src.is_empty()
-                        || src.len() > 8192
-                        || ["async", "integrity"]
-                            .iter()
-                            .any(|attr| node.attribute(attr).is_some())
-                    {
-                        return None;
-                    }
-                    Some(PageScript::External {
-                        src: src.to_owned(),
-                        source: None,
-                        resolved_url: None,
-                        deferred: node.attribute("defer").is_some(),
-                    })
-                } else {
-                    self.text_content(node.children.first().copied()?)
-                        .map(PageScript::Inline)
-                }
+        self.script_elements(false)
+            .into_iter()
+            .map(|element| match (element.module, element.src) {
+                (true, Some(input)) => PageScript::Module {
+                    input,
+                    inline: false,
+                    key: None,
+                },
+                (true, None) => PageScript::Module {
+                    input: element.text,
+                    inline: true,
+                    key: None,
+                },
+                (false, Some(src)) => PageScript::External {
+                    src,
+                    source: None,
+                    resolved_url: None,
+                },
+                (false, None) => PageScript::Inline(element.text),
             })
             .collect()
+    }
+
+    /// The `<meta http-equiv="Content-Security-Policy">` policies of the document head with
+    /// their positions in document order.
+    pub fn meta_csp_policies(&self) -> Vec<(usize, String)> {
+        html::preorder(&self.nodes, 0)
+            .enumerate()
+            .filter_map(|(position, id)| {
+                let node = &self.nodes[id];
+                if !is_meta_csp(node) || self.in_template(id) {
+                    return None;
+                }
+                let in_head = node
+                    .parent
+                    .is_some_and(|parent| self.nodes[parent].name() == "head");
+                in_head.then(|| Some((position, node.attribute("content")?.to_owned())))?
+            })
+            .collect()
+    }
+
+    /// Makes `<noscript>` fallback content visible. Used when scripting is off.
+    pub fn show_noscript(&mut self) {
+        for id in 0..self.nodes.len() {
+            if self.nodes[id].name() != "noscript" || self.in_template(id) {
+                continue;
+            }
+            if let Kind::Element { attributes, .. } = &mut self.nodes[id].kind {
+                match attributes.iter_mut().find(|(name, _)| name == "style") {
+                    Some((_, style)) => *style = format!("display: block; {style}"),
+                    None => attributes.push(("style".into(), "display: block".into())),
+                }
+            }
+        }
+    }
+
+    /// The `href` of the first `<base>` element that has one.
+    pub fn base_href(&self) -> Option<&str> {
+        html::preorder(&self.nodes, 0)
+            .map(|id| &self.nodes[id])
+            .filter(|node| node.name() == "base")
+            .find_map(|node| node.attribute("href"))
+    }
+
+    /// Script elements created by script and inserted into the document since the last call.
+    #[allow(dead_code)] // consumed by the dynamic script loader
+    pub fn take_inserted_scripts(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.inserted_scripts)
+    }
+
+    fn is_connected(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if node == 0 {
+                return true;
+            }
+            current = self.nodes[node].parent;
+        }
+        false
+    }
+
+    /// Queues script elements of the just-inserted subtree that were made by
+    /// `createElement`. Each runs at most once; HTML-parsed and fragment scripts never do.
+    fn note_inserted_scripts(&mut self, root: NodeId) {
+        if self.dynamic_scripts.is_empty() || !self.is_connected(root) {
+            return;
+        }
+        let ready: Vec<NodeId> = html::preorder(&self.nodes, root)
+            .filter(|id| self.dynamic_scripts.contains(id))
+            .filter(|&id| {
+                let node = &self.nodes[id];
+                node.attribute("src").is_some() || !node.children.is_empty()
+            })
+            .collect();
+        for id in ready {
+            self.dynamic_scripts.remove(&id);
+            self.inserted_scripts.push(id);
+        }
     }
 
     pub fn external_stylesheets(&self) -> impl Iterator<Item = (NodeId, &str)> {
@@ -275,10 +456,15 @@ impl Document {
     pub fn create_element(&mut self, name: &str) -> Result<NodeId, String> {
         let name = valid_name(name)?;
         self.reserve(1, name.len())?;
-        Ok(self.add(Kind::Element {
+        let script = name == "script";
+        let id = self.add(Kind::Element {
             name,
             attributes: Vec::new(),
-        }))
+        });
+        if script {
+            self.dynamic_scripts.insert(id);
+        }
+        Ok(id)
     }
 
     pub fn create_text(&mut self, text: String) -> Result<NodeId, String> {
@@ -376,6 +562,7 @@ impl Document {
         });
         self.nodes[child].parent = Some(parent);
         self.nodes[parent].children.insert(index, child);
+        self.note_inserted_scripts(child);
         Ok(())
     }
 

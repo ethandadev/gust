@@ -448,10 +448,24 @@ impl Evaluator<'_> {
                 _ => Err(Error::type_error("Symbol method requires a symbol")),
             },
             // ---- Globals ----
-            Native::Eval => match arg(0) {
-                Value::String(source) => self.eval_global(&source),
-                other => Ok(other),
-            },
+            Native::Eval => {
+                let input = arg(0);
+                let is_trusted_script = self
+                    .realm
+                    .trusted_type_value(&input, TrustedType::Script)
+                    .is_some();
+                if is_trusted_script || matches!(input, Value::String(_)) {
+                    // A TrustedScript is accepted as is. A string needs the default policy when
+                    // the document requires Trusted Types.
+                    let checked = self.trusted_sink_value(input, TrustedType::Script, "eval")?;
+                    match checked {
+                        Value::String(source) => self.eval_global(&source),
+                        other => Ok(other),
+                    }
+                } else {
+                    Ok(input)
+                }
+            }
             Native::ParseInt => {
                 let text = self.coerce_text(&arg(0))?;
                 let radix = to_int32(self.coerce_number(&arg(1))?);

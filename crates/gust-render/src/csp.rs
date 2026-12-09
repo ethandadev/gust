@@ -403,6 +403,7 @@ impl Policy {
             .or(self.default_src.as_ref())
     }
 
+    #[allow(dead_code)] // enforced once inline event handlers are compiled
     fn attr_list(&self) -> Option<&SourceList> {
         self.script_src_attr
             .as_ref()
@@ -568,6 +569,7 @@ impl Policies {
     }
 
     /// May an inline event handler attribute (`onclick="..."`) with this text run?
+    #[allow(dead_code)] // enforced once inline event handlers are compiled
     pub fn check_event_handler(
         &self,
         text: &str,

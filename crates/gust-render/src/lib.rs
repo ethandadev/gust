@@ -6,7 +6,6 @@
 //! which this crate's build script compiles.
 
 mod boxes;
-#[allow(dead_code)] // wired into the document in the next commits
 mod csp;
 mod css;
 mod dom;
@@ -16,15 +15,14 @@ mod gl_buffer;
 mod gl_program;
 mod grid;
 mod html;
+mod loader;
 mod mse;
 mod position;
 mod script;
 mod selectors;
-#[allow(dead_code)] // wired into the document in the next commits
 mod sri;
 mod svg;
 mod table;
-#[allow(dead_code)] // wired into the document in the next commits
 mod url;
 mod values;
 mod video;
@@ -46,7 +44,35 @@ pub use script::{VideoPlaybackEvent, VideoPlaybackState, WebSocketCommand, WebSo
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_PAINT_ITEMS: usize = 100_000;
-const MAX_STYLESHEET_BYTES: usize = 512 * 1024;
+const MAX_STYLESHEET_BYTES: usize = 2 * 1024 * 1024;
+/// One external script. The JavaScript engine applies its own, smaller source limit.
+const MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+/// All external scripts of one document together.
+const MAX_SCRIPT_TOTAL_BYTES: usize = 48 * 1024 * 1024;
+
+/// What the browser process knows about a document that the renderer cannot see: where it
+/// came from and the response's Content-Security-Policy. An empty context describes a document
+/// loaded from a local file or a string, which has no policy and no base URL.
+#[derive(Clone, Debug, Default)]
+pub struct SecurityContext {
+    /// The document's URL after redirects.
+    pub url: String,
+    /// The enforced `Content-Security-Policy` header value (several policies are joined with
+    /// commas). `Content-Security-Policy-Report-Only` must not be passed here.
+    pub csp: String,
+}
+
+/// An external script the browser process should fetch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScriptFetch<'a> {
+    pub slot: usize,
+    /// Absolute when the document has a URL.
+    pub url: &'a str,
+    /// `Some` when the script element has a `crossorigin` attribute (a CORS fetch).
+    pub cors: Option<CrossOrigin>,
+}
+
+pub use dom::CrossOrigin;
 
 pub struct Frame {
     pub pixels: Vec<u8>,
@@ -103,6 +129,12 @@ pub struct RenderDocument {
     script_errors: Vec<String>,
     script_state: Option<script::ScriptState>,
     pending_scripts: Vec<dom::PageScript>,
+    /// Parallel to `pending_scripts`: phase, integrity and CSP inputs of each script.
+    script_meta: Vec<loader::ScriptMeta>,
+    /// Scripts the document policy refused, integrity failures and similar load errors.
+    policy_errors: Vec<String>,
+    policies: csp::Policies,
+    script_bytes: usize,
     stylesheets: Vec<LinkedStylesheet>,
     modules: ModuleGraph,
     display_list: RefCell<Option<DisplayList>>,
@@ -155,14 +187,42 @@ impl RenderDocument {
     }
 
     pub fn prepare(body: &[u8], scripts_allowed: bool) -> Result<Self, String> {
+        Self::prepare_in(body, scripts_allowed, &SecurityContext::default())
+    }
+
+    /// Parses `body` as the document described by `context`. `scripts_allowed` says whether
+    /// the document may run scripts at all (it is false for a sandbox without `allow-scripts`);
+    /// the Content-Security-Policy then decides, script by script, which of them do.
+    pub fn prepare_in(
+        body: &[u8],
+        scripts_allowed: bool,
+        context: &SecurityContext,
+    ) -> Result<Self, String> {
         let started = Instant::now();
-        let document = dom::Document::parse(body)?;
+        let mut document = dom::Document::parse(body)?;
         let has_meta_csp = document.has_meta_csp();
-        let pending_scripts = if scripts_allowed && !has_meta_csp {
-            document.scripts()
+        let mut policies = csp::Policies::from_header(&context.csp, &context.url);
+        for (position, content) in document.meta_csp_policies() {
+            policies.add_meta(&content, position);
+        }
+        let document_url = url::Url::parse(&context.url);
+        let base = document_url.as_ref().map(|document_url| {
+            document
+                .base_href()
+                .and_then(|href| document_url.resolve(href))
+                .unwrap_or_else(|| document_url.clone())
+        });
+        let plan = if scripts_allowed {
+            loader::plan(document.script_elements(true), &policies, base.as_ref())
         } else {
-            Vec::new()
+            // With scripting off a <noscript> fallback is content, not an inert element.
+            document.show_noscript();
+            loader::Plan {
+                scripts: Vec::new(),
+                errors: Vec::new(),
+            }
         };
+        let (pending_scripts, script_meta) = plan.scripts.into_iter().unzip();
         let stylesheets = if document.meta_csp_allows_stylesheets() {
             document
                 .external_stylesheets()
@@ -182,6 +242,10 @@ impl RenderDocument {
             script_errors: Vec::new(),
             script_state: None,
             pending_scripts,
+            script_meta,
+            policy_errors: plan.errors,
+            policies,
+            script_bytes: 0,
             stylesheets,
             modules: ModuleGraph::default(),
             display_list: RefCell::new(None),
@@ -227,14 +291,48 @@ impl RenderDocument {
             })
     }
 
+    /// Like [`Self::external_scripts`], with the CORS mode each fetch needs.
+    pub fn external_script_fetches(&self) -> impl Iterator<Item = ScriptFetch<'_>> {
+        self.pending_scripts
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, script)| {
+                if let dom::PageScript::External { src, .. } = script {
+                    Some(ScriptFetch {
+                        slot,
+                        url: src.as_str(),
+                        cors: self.script_meta.get(slot).and_then(|meta| meta.crossorigin),
+                    })
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Supplies the bytes of the external script in `slot`. A script over the size budget or
+    /// whose `integrity` attribute does not match its bytes is dropped and reported.
     pub fn provide_script(&mut self, slot: usize, fetched: &str) {
-        if fetched.len() <= 256 * 1024 {
-            if let Some(dom::PageScript::External { source, .. }) =
-                self.pending_scripts.get_mut(slot)
-            {
-                *source = Some(fetched.to_owned());
+        let Some(dom::PageScript::External { source, src, .. }) =
+            self.pending_scripts.get_mut(slot)
+        else {
+            return;
+        };
+        if fetched.len() > MAX_SCRIPT_BYTES
+            || fetched.len() > MAX_SCRIPT_TOTAL_BYTES.saturating_sub(self.script_bytes)
+        {
+            self.policy_errors
+                .push(format!("Script '{src}' exceeds the renderer's size budget"));
+            return;
+        }
+        if let Some(meta) = self.script_meta.get(slot) {
+            if !meta.integrity.matches(fetched.as_bytes()) {
+                self.policy_errors
+                    .push(loader::integrity_error(src, fetched.as_bytes()));
+                return;
             }
         }
+        self.script_bytes += fetched.len();
+        *source = Some(fetched.to_owned());
     }
 
     pub fn provide_script_url(&mut self, slot: usize, url: &str) {
@@ -286,24 +384,65 @@ impl RenderDocument {
     pub fn run_scripts(&mut self) {
         if !self.pending_scripts.is_empty() {
             let started = Instant::now();
-            let mut scripts = std::mem::take(&mut self.pending_scripts);
-            scripts.sort_by_key(|script| {
-                matches!(
-                    script,
-                    dom::PageScript::External { deferred: true, .. }
-                        | dom::PageScript::Module { .. }
-                )
-            });
-            let (state, errors) = script::run_with_modules(
+            let pending = std::mem::take(&mut self.pending_scripts);
+            let metas = std::mem::take(&mut self.script_meta);
+            let mut ordered: Vec<_> = pending.into_iter().zip(metas).collect();
+            // Parser-blocking scripts, then deferred and module scripts, then async scripts,
+            // each group in document order (the sort is stable).
+            ordered.sort_by_key(|(_, meta)| meta.phase);
+            let mut scripts = Vec::with_capacity(ordered.len());
+            let mut errors = std::mem::take(&mut self.policy_errors);
+            for (script, meta) in ordered {
+                if let Some(error) = self.redirect_violation(&script, &meta) {
+                    errors.push(error);
+                    continue;
+                }
+                scripts.push(script);
+            }
+            let (state, run_errors) = script::run_with_modules(
                 &mut self.document,
                 scripts,
                 std::mem::take(&mut self.modules),
+                self.policies.clone(),
             );
+            errors.extend(run_errors);
             self.script_state = Some(state);
             self.script_errors = errors;
             self.script = started.elapsed();
             self.display_list.get_mut().take();
         }
+    }
+
+    /// A script whose request was redirected must still be allowed where it ended up.
+    fn redirect_violation(
+        &self,
+        script: &dom::PageScript,
+        meta: &loader::ScriptMeta,
+    ) -> Option<String> {
+        let dom::PageScript::External {
+            resolved_url: Some(resolved),
+            source: Some(_),
+            ..
+        } = script
+        else {
+            return None;
+        };
+        let original = meta.url.as_ref()?;
+        let landed = url::Url::parse(resolved)?;
+        if &landed == original {
+            return None;
+        }
+        let request = csp::ScriptRequest {
+            url: &landed,
+            nonce: meta.nonce.as_deref(),
+            integrity: &meta.integrity,
+            parser_inserted: true,
+            after_redirect: true,
+        };
+        self.policies
+            .check_script_request(&request, Some(meta.position))
+            .err()
+            .map(|violation| format!("{violation} (redirected to {resolved})"))
     }
 
     pub fn click(&mut self, node: dom::NodeId, trusted: bool) -> bool {
@@ -1988,20 +2127,179 @@ mod tests {
         let mut doc = RenderDocument::prepare(page, true).unwrap();
         assert_eq!(
             doc.external_scripts().collect::<Vec<_>>(),
-            [(0, "first.js"), (1, "blocking.js"), (3, "second.js")]
+            [
+                (0, "first.js"),
+                (1, "blocking.js"),
+                (3, "second.js"),
+                (4, "async.js"),
+                (5, "integrity.js")
+            ]
         );
 
-        doc.provide_script(3, "document.body.textContent = trace + 'second';");
+        doc.provide_script(4, "document.body.textContent = trace + 'async';");
+        doc.provide_script(5, "trace += 'integrity ';");
+        doc.provide_script(3, "trace += 'second ';");
         doc.provide_script(1, "let trace = 'blocking ';");
         doc.provide_script(0, "trace += 'first ';");
         doc.run_scripts();
 
         assert!(doc.script_errors().is_empty(), "{:?}", doc.script_errors());
         let result = doc.document.by_id("result").unwrap();
+        // Parser-blocking scripts, then deferred ones in order, then async scripts.
         assert_eq!(
             doc.document.text_content(result).as_deref(),
-            Some("blocking inline first second")
+            Some("blocking inline first second integrity async")
         );
+    }
+
+    #[test]
+    fn integrity_mismatches_drop_the_script_and_report_it() {
+        let good = sri::base64_encode(&sri::Algorithm::Sha256.digest(b"window.ran = 'good';"));
+        let other = sri::base64_encode(&sri::Algorithm::Sha256.digest(b"something else"));
+        let page = format!(
+            "<script src='good.js' integrity='sha256-{good}'></script>\
+             <script src='bad.js' integrity='sha256-{other}'></script>\
+             <body id='result'></body>"
+        );
+        let mut doc = RenderDocument::prepare(page.as_bytes(), true).unwrap();
+        doc.provide_script(0, "window.ran = 'good';");
+        doc.provide_script(1, "window.ran = 'bad';");
+        doc.run_scripts();
+        assert_eq!(doc.script_errors().len(), 1, "{:?}", doc.script_errors());
+        assert!(
+            doc.script_errors()[0].contains("bad.js"),
+            "{:?}",
+            doc.script_errors()
+        );
+        assert!(doc.script_errors()[0].contains("integrity"));
+    }
+
+    fn secure(csp: &str) -> SecurityContext {
+        SecurityContext {
+            url: "https://m.example.com/watch?v=1".into(),
+            csp: csp.into(),
+        }
+    }
+
+    fn run_in(page: &str, csp: &str) -> RenderDocument {
+        let mut doc = RenderDocument::prepare_in(page.as_bytes(), true, &secure(csp)).unwrap();
+        let slots: Vec<_> = doc.external_scripts().map(|(slot, _)| slot).collect();
+        for slot in slots {
+            doc.provide_script(slot, "document.body.textContent += '[ext]';");
+        }
+        doc.run_scripts();
+        doc
+    }
+
+    fn body_text(doc: &RenderDocument) -> String {
+        let body = doc.document.body().unwrap();
+        doc.document.text_content(body).unwrap_or_default()
+    }
+
+    #[test]
+    fn script_src_nonce_and_strict_dynamic_gate_inline_and_external_scripts() {
+        let page = "<body></body>\
+            <script nonce='abc'>document.body.textContent += '[nonced]';</script>\
+            <script>document.body.textContent += '[plain]';</script>\
+            <script nonce='abc' src='/ok.js'></script>\
+            <script src='https://evil.example/x.js'></script>";
+        let doc = run_in(page, "script-src 'nonce-abc' 'strict-dynamic'");
+        assert_eq!(body_text(&doc), "[nonced][ext]");
+        assert_eq!(doc.script_errors().len(), 2, "{:?}", doc.script_errors());
+        assert!(doc.script_errors()[0].contains("Content Security Policy"));
+        let prepared = RenderDocument::prepare_in(
+            page.as_bytes(),
+            true,
+            &secure("script-src 'nonce-abc' 'strict-dynamic'"),
+        )
+        .unwrap();
+        let urls: Vec<_> = prepared
+            .external_scripts()
+            .map(|(_, url)| url.to_owned())
+            .collect();
+        assert_eq!(urls, ["https://m.example.com/ok.js"]);
+    }
+
+    #[test]
+    fn script_src_self_allows_same_origin_and_blocks_inline_and_eval() {
+        let page = "<body></body><script src='/app.js'></script>\
+            <script>document.body.textContent += '[inline]';</script>\
+            <script src='https://cdn.example/x.js'></script>";
+        let doc = run_in(page, "script-src 'self'");
+        assert_eq!(body_text(&doc), "[ext]");
+        assert_eq!(doc.script_errors().len(), 2, "{:?}", doc.script_errors());
+
+        let page = "<body></body><script>\
+            try { eval('1'); } catch (e) { document.body.textContent += e.name; }\
+            try { new Function('return 1'); } catch (e) { document.body.textContent += e.name; }\
+            </script>";
+        let blocked = run_in(page, "script-src 'unsafe-inline'");
+        assert_eq!(body_text(&blocked), "EvalErrorEvalError");
+        let allowed = run_in(page, "script-src 'unsafe-inline' 'unsafe-eval'");
+        assert_eq!(body_text(&allowed), "");
+    }
+
+    #[test]
+    fn report_only_policy_headers_are_not_part_of_the_context() {
+        // The browser never passes Content-Security-Policy-Report-Only: an empty policy allows.
+        let page = "<body></body><script>document.body.textContent += '[inline]';</script>";
+        assert_eq!(body_text(&run_in(page, "")), "[inline]");
+    }
+
+    #[test]
+    fn meta_policies_apply_only_to_later_scripts() {
+        let page = "<head><script>document.body.textContent += '[before]';</script>\
+            <meta http-equiv='Content-Security-Policy' content=\"script-src 'none'\">\
+            <script>document.body.textContent += '[after]';</script></head><body></body>";
+        let doc = run_in(page, "");
+        assert_eq!(body_text(&doc), "[before]");
+        assert_eq!(doc.script_errors().len(), 1);
+    }
+
+    #[test]
+    fn noscript_contents_are_not_scripts_when_scripting_is_on() {
+        let page = "<body></body><noscript><script>document.body.textContent += '[ns]';</script></noscript>\
+            <script>document.body.textContent += '[js]';</script>";
+        let doc = run_in(page, "");
+        assert_eq!(body_text(&doc), "[js]");
+    }
+
+    #[test]
+    fn external_scripts_are_budgeted_at_sixty_four_and_cross_origin_integrity_needs_cors() {
+        let many: String = (0..80)
+            .map(|i| format!("<script src='/s{i}.js'></script>"))
+            .collect();
+        let doc = RenderDocument::prepare_in(many.as_bytes(), true, &secure("")).unwrap();
+        assert_eq!(doc.external_scripts().count(), 64);
+
+        let digest = sri::base64_encode(&sri::Algorithm::Sha256.digest(b"x"));
+        let page = format!(
+            "<script src='https://cdn.example/a.js' integrity='sha256-{digest}'></script>\
+             <script src='https://cdn.example/b.js' integrity='sha256-{digest}' crossorigin></script>"
+        );
+        let doc = RenderDocument::prepare_in(page.as_bytes(), true, &secure("")).unwrap();
+        let fetches: Vec<_> = doc.external_script_fetches().collect();
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0].url, "https://cdn.example/b.js");
+        assert_eq!(fetches[0].cors, Some(CrossOrigin::Anonymous));
+        assert_eq!(doc.script_errors().len(), 0);
+    }
+
+    #[test]
+    fn trusted_types_policy_creation_follows_the_document_policy() {
+        let page = "<body></body><script>\
+            try { trustedTypes.createPolicy('good', {}); document.body.textContent += 'a'; }\
+            catch (e) { document.body.textContent += 'A'; }\
+            try { trustedTypes.createPolicy('bad', {}); document.body.textContent += 'b'; }\
+            catch (e) { document.body.textContent += 'B'; }\
+            try { document.body.innerHTML = '<i>x</i>'; document.body.textContent += 'c'; }\
+            catch (e) { document.body.textContent += 'C'; }\
+            </script>";
+        let doc = run_in(
+            page,
+            "script-src 'unsafe-inline'; require-trusted-types-for 'script'; trusted-types good",
+        );
+        assert_eq!(body_text(&doc), "aBC");
     }
 
     #[test]
@@ -2070,7 +2368,6 @@ mod tests {
                 if allowed { 2 } else { 0 },
                 "{policy}"
             );
-            assert_eq!(doc.external_scripts().count(), 0);
             assert!(doc.media_restricted);
         }
     }

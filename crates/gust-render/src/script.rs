@@ -144,17 +144,25 @@ struct HostState {
     sockets: websocket::Sockets,
     mse: mse::Sources,
     video_playback: HashMap<NodeId, VideoPlaybackState>,
+    /// The document's Content-Security-Policy: `eval`, Trusted Types policy names.
+    csp: crate::csp::Policies,
 }
 
 #[cfg(test)]
 fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, Vec<String>) {
-    run_with_modules(document, sources, super::ModuleGraph::default())
+    run_with_modules(
+        document,
+        sources,
+        super::ModuleGraph::default(),
+        crate::csp::Policies::default(),
+    )
 }
 
 pub(super) fn run_with_modules(
     document: &mut Document,
     sources: Vec<PageScript>,
     modules: super::ModuleGraph,
+    csp: crate::csp::Policies,
 ) -> (ScriptState, Vec<String>) {
     let mut state = ScriptState {
         realm: Realm::new(),
@@ -179,6 +187,7 @@ pub(super) fn run_with_modules(
             sockets: websocket::Sockets::default(),
             mse: mse::Sources::default(),
             video_playback: HashMap::new(),
+            csp,
         },
     };
     let mut host = DocumentHost {
@@ -540,6 +549,21 @@ fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut
 }
 
 impl Host for DocumentHost<'_> {
+    fn require_trusted_types(&self) -> bool {
+        self.state.csp.requires_trusted_types()
+    }
+
+    fn allow_trusted_type_policy(&self, name: &str, duplicate: bool) -> bool {
+        self.state.csp.allows_trusted_policy(name, duplicate)
+    }
+
+    fn allow_string_compilation(&self) -> Result<(), String> {
+        self.state
+            .csp
+            .check_eval()
+            .map_err(|violation| violation.to_string())
+    }
+
     fn trusted_property_sink(&self, object: u64, name: &str) -> Option<gust_js::TrustedType> {
         use gust_js::TrustedType;
         if object >= CHILDREN {

@@ -3021,6 +3021,9 @@ impl<'a> Evaluator<'a> {
 
     /// Evaluates source text as a global script, reporting syntax errors as exceptions.
     pub(super) fn eval_global(&mut self, source: &str) -> Result<Value, Error> {
+        self.host
+            .allow_string_compilation()
+            .map_err(|message| Error::runtime("EvalError", message))?;
         if source.len() > MAX_SOURCE_BYTES {
             return Err(Error::limit("source size"));
         }
@@ -3791,7 +3794,16 @@ impl<'a> Evaluator<'a> {
                     parameters.push(self.coerce_text(value)?);
                 }
                 let body = match args.last() {
-                    Some(value) => self.coerce_text(value)?,
+                    // With Trusted Types required, the body must be a TrustedScript or be
+                    // accepted by the default policy.
+                    Some(value) => {
+                        let checked = self.trusted_sink_value(
+                            value.clone(),
+                            TrustedType::Script,
+                            "Function",
+                        )?;
+                        self.coerce_text(&checked)?
+                    }
                     None => String::new(),
                 };
                 let source = format!(
