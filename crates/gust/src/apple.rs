@@ -946,7 +946,7 @@ fn report_error(
 }
 
 #[cfg(test)]
-#[path = "../tests/support/ffi.rs"]
+#[path = "tests/ffi.rs"]
 mod ffi_tests;
 
 #[cfg(test)]

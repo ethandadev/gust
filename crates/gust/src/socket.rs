@@ -188,5 +188,5 @@ impl Drop for Socket {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/socket_tests.rs"]
+#[path = "tests/socket.rs"]
 mod tests;

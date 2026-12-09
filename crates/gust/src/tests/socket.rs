@@ -22,7 +22,8 @@ struct Fixture {
 
 impl Fixture {
     fn start() -> Self {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/socket_fixture.py");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/support/socket_fixture.py");
         let mut process = FixtureProcess(
             Command::new("python3")
                 .env("PYTHONDONTWRITEBYTECODE", "1")

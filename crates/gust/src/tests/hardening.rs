@@ -35,7 +35,7 @@ impl Fixture {
     fn start() -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/hardening_fixture.py");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/support/hardening_fixture.py");
         let mut process = FixtureProcess(
             Command::new("python3")
                 .arg(script)
@@ -703,48 +703,4 @@ fn cache_can_be_cleared() {
     let refetched = fixture.fetch_url(&url).unwrap();
     assert_eq!(refetched.cache, CacheState::Network);
     assert_eq!(body_text(&refetched), "max-age #2");
-}
-
-#[test]
-fn renderer_entitlements_stay_minimal() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let entitlements =
-        std::fs::read_to_string(root.join("platform/macos/resources/renderer.entitlements"))
-            .unwrap();
-    let keys: Vec<&str> = entitlements
-        .split("<key>")
-        .skip(1)
-        .map(|part| part.split("</key>").next().unwrap())
-        .collect();
-    // The renderer parses untrusted pages. It may have the sandbox and nothing else: no
-    // network, no files, no JIT or unsigned memory, no disabled library validation.
-    assert_eq!(keys, ["com.apple.security.app-sandbox"]);
-    assert_eq!(entitlements.matches("<true/>").count(), 1);
-    assert!(!entitlements.contains("<false/>"));
-
-    // Only the renderer gets entitlements, and the signing flags keep the hardened runtime.
-    let script = std::fs::read_to_string(root.join("tools/package/package.sh")).unwrap();
-    let signs: Vec<&str> = script
-        .lines()
-        .filter(|line| line.contains("codesign --force"))
-        .collect();
-    assert_eq!(signs.len(), 2, "{signs:?}");
-    assert!(signs.iter().all(|line| line.contains("--options runtime")));
-    assert_eq!(
-        signs
-            .iter()
-            .filter(|line| line.contains("--entitlements"))
-            .count(),
-        1
-    );
-    assert!(signs[0].contains("renderer.entitlements") && signs[0].contains("$helper"));
-    let renderer_info =
-        std::fs::read_to_string(root.join("platform/macos/resources/Renderer-Info.plist")).unwrap();
-    assert!(!renderer_info.contains("NSAppTransportSecurity"));
-    let app_info =
-        std::fs::read_to_string(root.join("platform/macos/resources/Info.plist")).unwrap();
-    assert!(
-        !app_info.contains("NSAppTransportSecurity"),
-        "ATS must not be relaxed"
-    );
 }

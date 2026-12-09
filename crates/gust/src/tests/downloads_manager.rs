@@ -1,5 +1,5 @@
 //! Integration tests: the native manager against a local HTTPS fixture
-//! (tests/support/download_fixture.py).
+//! (tests/support/download_fixture.py at the repository root).
 
 use super::*;
 use std::ffi::c_void;
@@ -31,7 +31,7 @@ struct Fixture {
 impl Fixture {
     fn start() -> Self {
         let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/download_fixture.py");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/support/download_fixture.py");
         let mut process = FixtureProcess(
             Command::new("python3")
                 .arg(script)

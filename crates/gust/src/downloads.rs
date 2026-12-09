@@ -541,9 +541,9 @@ pub fn should_handle_response(content_type: &str, content_disposition: &str) -> 
 }
 
 #[cfg(test)]
-#[path = "../tests/support/downloads.rs"]
+#[path = "tests/downloads.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "../tests/support/downloads_manager.rs"]
+#[path = "tests/downloads_manager.rs"]
 mod manager_tests;

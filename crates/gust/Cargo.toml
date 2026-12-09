@@ -1,0 +1,11 @@
+[package]
+name = "gust"
+description = "Gust browser: command-line tools, AppKit window and sandboxed renderer process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

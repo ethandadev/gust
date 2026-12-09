@@ -497,5 +497,5 @@ fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/net.rs"]
+#[path = "tests/net.rs"]
 mod tests;
