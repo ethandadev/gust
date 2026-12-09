@@ -231,17 +231,26 @@ pub(super) struct Insets {
 impl Layout<'_> {
     pub(super) fn insets(&self, index: usize, basis: f64) -> Insets {
         let style = self.styles[index];
+        let total = self.insets_of(&style, basis);
+        Insets {
+            total,
+            border: style.border_widths(),
+        }
+    }
+
+    /// Padding plus border on each side for a style.
+    pub(super) fn insets_of(&self, style: &Style, basis: f64) -> [f64; 4] {
+        let style = *style;
         let border = style.border_widths();
         let padding = style
             .padding
             .map(|v| self.length(v, basis, style).unwrap_or(0.0).max(0.0));
-        let total = [
+        [
             padding[0] + border[0],
             padding[1] + border[1],
             padding[2] + border[2],
             padding[3] + border[3],
-        ];
-        Insets { total, border }
+        ]
     }
 }
 

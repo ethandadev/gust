@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
+use boxes::Decor;
 use css::{Display, Length, Style, TextAlign, TextStyle, VerticalAlign};
 use forms::{input_kind, InputKind};
 use html::{Kind, Node};
@@ -824,8 +825,18 @@ impl Flow {
     }
 }
 
+/// Background, border and padding of an inline element, painted behind the
+/// text between its two spacer atoms.
+struct Deco {
+    first: usize,
+    last: usize,
+    style: Style,
+    margin: (f64, f64),
+}
+
 #[derive(Default)]
 struct Inline {
+    decos: Vec<Deco>,
     runs: Vec<Run>,
     space: Option<(TextStyle, Option<usize>, Option<usize>)>,
 }
@@ -1085,10 +1096,71 @@ impl<'a> Layout<'a> {
             return Ok(());
         }
         let link = self.href_for(index, link);
+        let open = self.open_decoration(index, flow, link);
         for &child in &node.children {
             self.flow(child, flow, link)?;
         }
+        if let Some((first, margin)) = open {
+            self.close_decoration(index, flow, link, first, margin);
+        }
         Ok(())
+    }
+
+    fn spacer(flow: &mut Flow, width: f64, style: TextStyle, link: Option<usize>) {
+        let atom = Atom {
+            width: width.max(0.0),
+            ascent: 0.0,
+            descent: 0.0,
+            fragment: flex::Fragment {
+                paint: Vec::new(),
+                links: Vec::new(),
+            },
+        };
+        flow.inline.push_atom(atom, style, link, None);
+    }
+
+    /// Reserves the left margin, border and padding of an inline element that
+    /// paints a box or has horizontal spacing. Returns the spacer's run index.
+    fn open_decoration(
+        &mut self,
+        index: usize,
+        flow: &mut Flow,
+        link: Option<usize>,
+    ) -> Option<(usize, (f64, f64))> {
+        let style = self.styles[index];
+        let insets = self.insets(index, flow.width).total;
+        let margin = (
+            self.length(style.margin[3], flow.width, style)
+                .unwrap_or(0.0),
+            self.length(style.margin[1], flow.width, style)
+                .unwrap_or(0.0),
+        );
+        let paints = Decor::new(&style, 0.0, 0.0, 1.0, self.viewport).visible();
+        if !paints && insets[1] == 0.0 && insets[3] == 0.0 && margin == (0.0, 0.0) {
+            return None;
+        }
+        Self::spacer(flow, margin.0 + insets[3], style.text, link);
+        Some((flow.inline.runs.len() - 1, margin))
+    }
+
+    fn close_decoration(
+        &mut self,
+        index: usize,
+        flow: &mut Flow,
+        link: Option<usize>,
+        first: usize,
+        margin: (f64, f64),
+    ) {
+        let style = self.styles[index];
+        let insets = self.insets(index, flow.width).total;
+        Self::spacer(flow, margin.1 + insets[1], style.text, link);
+        let last = flow.inline.runs.len() - 1;
+        flow.inline.decos.push(Deco {
+            first,
+            last,
+            style,
+            margin,
+        });
     }
 
     /// May the margins of this box's first and last in-flow children collapse
@@ -1260,9 +1332,11 @@ impl<'a> Layout<'a> {
         }
         flow.advance_margin();
         let mut runs = std::mem::take(&mut flow.inline.runs);
+        let decos = std::mem::take(&mut flow.inline.decos);
         if flow.width <= 0.0 {
             return Ok(());
         }
+        let starts = run_starts(&runs);
         let atoms = atom_offsets(&runs);
         let mut atom_cursor = 0;
         let strut = font_metrics(flow.text.size, flow.text.flags);
@@ -1338,7 +1412,37 @@ impl<'a> Layout<'a> {
                     element_index += 1;
                 }
             }
+            let line_start = start;
             start = metrics.next;
+            for deco in &decos {
+                let (from, to) = (starts[deco.first], starts[deco.last] + 1);
+                if from >= metrics.next || to <= line_start {
+                    continue;
+                }
+                let left = x
+                    + line.offset(from.max(line_start))
+                    + if from >= line_start { deco.margin.0 } else { 0.0 };
+                let right = x + line.offset(to.min(metrics.next))
+                    - if to <= metrics.next {
+                        deco.margin.1
+                    } else {
+                        0.0
+                    };
+                let insets = self.insets_of(&deco.style, flow.width);
+                let (font_ascent, font_descent) =
+                    font_metrics(deco.style.text.size, deco.style.text.flags);
+                let mut decor = Decor::new(
+                    &deco.style,
+                    left,
+                    baseline - font_ascent - insets[0],
+                    right - left,
+                    self.viewport,
+                );
+                decor.set_height(font_ascent + font_descent + insets[0] + insets[2]);
+                if decor.visible() && self.paint.len() < MAX_PAINT_ITEMS {
+                    self.paint.push(Paint::Box(decor));
+                }
+            }
             let places: Vec<(f64, usize)> = atoms[first_atom..atom_cursor]
                 .iter()
                 .map(|&(offset, run)| (line.offset(offset), run))
@@ -1439,6 +1543,22 @@ fn is_replaced(name: &str) -> bool {
         name,
         "svg" | "canvas" | "video" | "button" | "input" | "select" | "textarea" | "img"
     )
+}
+
+/// UTF-16 offset at which each run starts.
+fn run_starts(runs: &[Run]) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(runs.len() + 1);
+    let mut start = 0;
+    for run in runs {
+        starts.push(start);
+        start += if run.text.is_ascii() {
+            run.text.len()
+        } else {
+            run.text.encode_utf16().count()
+        };
+    }
+    starts.push(start);
+    starts
 }
 
 fn atom_offsets(runs: &[Run]) -> Vec<(usize, usize)> {
@@ -2262,5 +2382,85 @@ mod margin_tests {
             .position(|y| frame.pixels[(y * 40 + 20) * 4..][..4] == BLUE)
             .unwrap();
         assert_eq!(row, 21);
+    }
+}
+
+#[cfg(test)]
+mod inline_decoration_tests {
+    use super::*;
+
+    // Frame pixels are BGRA.
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+
+    fn frame(body: &str) -> Frame {
+        let html = format!("<body style='margin:0;font:16px/24px Helvetica'>{body}");
+        render(html.as_bytes(), 200, 60, 1.0).unwrap()
+    }
+
+    fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
+        frame.pixels[(y * 200 + x) * 4..][..4].try_into().unwrap()
+    }
+
+    fn extent(frame: &Frame, color: [u8; 4]) -> (usize, usize, usize, usize) {
+        let mut found = (usize::MAX, usize::MAX, 0, 0);
+        for y in 0..60 {
+            for x in 0..200 {
+                if pixel(frame, x, y) == color {
+                    found = (
+                        found.0.min(x),
+                        found.1.min(y),
+                        found.2.max(x),
+                        found.3.max(y),
+                    );
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn inline_backgrounds_cover_the_text_and_its_padding() {
+        let plain = frame("<span>ab</span>");
+        let padded = frame("<span style='background:red;padding:0 10px'>ab</span>");
+        let (left, top, right, bottom) = extent(&padded, RED);
+        // Content area of the font, not the 24px line box.
+        assert!((16..=20).contains(&(bottom - top + 1)), "{top} {bottom}");
+        assert!(top >= 2, "{top}");
+        // Ten pixels of padding on each side widen the painted box.
+        assert!(left < 2 && right >= 20 + 10, "{left} {right}");
+        assert_eq!(extent(&plain, RED).2, 0);
+    }
+
+    #[test]
+    fn inline_padding_and_margin_push_neighbouring_text_aside() {
+        let a = frame("x<b style='margin:0 7px;padding:0 5px'>y</b>z");
+        let b = frame("x<b>y</b>z");
+        let text_right = |f: &Frame| {
+            (0..200)
+                .rev()
+                .find(|&x| (0..60).any(|y| pixel(f, x, y) != WHITE))
+                .unwrap()
+        };
+        assert!((text_right(&a) as i32 - text_right(&b) as i32 - 24).abs() <= 1);
+    }
+
+    #[test]
+    fn inline_borders_and_radius_paint_around_the_text() {
+        let f =
+            frame("<span style='border:2px solid red;border-radius:6px;padding:1px 4px'>hi</span>");
+        let (left, top, right, bottom) = extent(&f, RED);
+        assert!(right > left + 10 && bottom > top + 10);
+        // The rounded corner leaves the very corner pixel unpainted.
+        assert_ne!(pixel(&f, left, top), RED);
+    }
+
+    #[test]
+    fn inline_boxes_split_across_lines_paint_on_each_line() {
+        let f = frame(
+            "<span style='background:red'>aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj</span>",
+        );
+        let (_, top, _, bottom) = extent(&f, RED);
+        assert!(bottom - top > 24, "{top} {bottom}");
     }
 }
