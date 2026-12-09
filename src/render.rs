@@ -780,7 +780,7 @@ enum Paint {
         color: u32,
     },
     /// Background, gradient, borders and shadows of one CSS box.
-    Box(boxes::Decor),
+    Box(Box<boxes::Decor>),
     ClipPush {
         x: f64,
         y: f64,
@@ -1596,7 +1596,7 @@ impl<'a> Layout<'a> {
                 );
                 decor.set_height(font_ascent + font_descent + insets[0] + insets[2]);
                 if decor.visible() && self.paint.len() < MAX_PAINT_ITEMS {
-                    self.paint.push(Paint::Box(decor));
+                    self.paint.push(Paint::Box(Box::new(decor)));
                 }
             }
             let places: Vec<(f64, usize)> = atoms[first_atom..atom_cursor]

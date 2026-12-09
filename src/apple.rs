@@ -966,7 +966,7 @@ mod png_tests {
         let mut pixels = Vec::with_capacity((width * height * 4) as usize);
         for index in 0..(width * height) as usize {
             // Flat runs with occasional noise exercise both filter and match paths.
-            let noisy = index % 7 == 0 || (index / width as usize) % 5 == 0;
+            let noisy = index.is_multiple_of(7) || (index / width as usize).is_multiple_of(5);
             let a = alpha(index);
             let channel = |value: u8| (u16::from(value) * u16::from(a) / 255) as u8;
             let (b, g, r) = if noisy {

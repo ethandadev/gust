@@ -278,10 +278,10 @@ impl Layout<'_> {
                 natural[cell.row] = natural[cell.row].max(end);
             }
         }
-        for row in 0..row_count {
-            let row_style = self.styles[structure.rows[row].node];
+        for (size, row) in natural.iter_mut().zip(&structure.rows).take(row_count) {
+            let row_style = self.styles[row.node];
             if let Some(h) = self.definite(row_style.height, height, row_style) {
-                natural[row] = natural[row].max(h);
+                *size = size.max(h);
             }
         }
         for (cell, measured) in structure.cells.iter().zip(&fragments) {
@@ -326,7 +326,7 @@ impl Layout<'_> {
         }
         for decor in backdrops {
             if decor.visible() && self.paint.len() < MAX_PAINT_ITEMS {
-                self.paint.push(Paint::Box(decor));
+                self.paint.push(Paint::Box(Box::new(decor)));
             }
         }
 
@@ -392,9 +392,8 @@ impl Layout<'_> {
 
     /// Width of the longest unbreakable word under `index`.
     pub(super) fn intrinsic_min_width(&self, index: usize) -> Result<f64, String> {
-        let mut inline = super::Inline::default();
         let mut words = Vec::new();
-        self.collect_words(index, &mut inline, &mut words, 0);
+        self.collect_words(index, &mut words, 0);
         let mut widest: f64 = 0.0;
         for (word, style) in words.into_iter().take(512) {
             let mut single = super::Inline::default();
@@ -407,7 +406,6 @@ impl Layout<'_> {
     fn collect_words(
         &self,
         index: usize,
-        inline: &mut super::Inline,
         words: &mut Vec<(String, super::css::TextStyle)>,
         depth: usize,
     ) {
@@ -423,7 +421,7 @@ impl Layout<'_> {
             return;
         }
         for &child in &node.children {
-            self.collect_words(child, inline, words, depth + 1);
+            self.collect_words(child, words, depth + 1);
         }
     }
 }

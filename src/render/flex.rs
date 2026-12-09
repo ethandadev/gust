@@ -220,7 +220,7 @@ impl Layout<'_> {
         );
         let decor = decor.visible().then(|| {
             let index = self.paint.len();
-            self.paint.push(Paint::Box(decor));
+            self.paint.push(Paint::Box(Box::new(decor)));
             index
         });
         let clip = style.clip.then(|| {
@@ -577,7 +577,7 @@ impl Layout<'_> {
                 self.viewport,
             );
             decor.set_height(size);
-            self.paint.push(Paint::Box(decor));
+            self.paint.push(Paint::Box(Box::new(decor)));
             return Ok(());
         }
         let mut style = self.styles[index].text;

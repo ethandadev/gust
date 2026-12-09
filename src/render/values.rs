@@ -98,14 +98,11 @@ fn split_on(input: &str, separator: impl Fn(char) -> bool) -> Vec<&str> {
     let mut quote: Option<char> = None;
     let mut start = 0;
     for (index, c) in input.char_indices() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-                continue;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
             }
-            None => {}
+            continue;
         }
         match c {
             '"' | '\'' => quote = Some(c),
@@ -1098,10 +1095,7 @@ fn media_feature(feature: &str, viewport: (f64, f64), dark_scheme: bool) -> bool
         }
     }
     let Some((name, value)) = feature.split_once(':') else {
-        return match feature.trim() {
-            "color" | "hover" | "any-hover" => true,
-            _ => false,
-        };
+        return matches!(feature.trim(), "color" | "hover" | "any-hover");
     };
     let (name, value) = (name.trim(), value.trim());
     let measure = |axis: f64| media_length(value).map(|n| (axis, n));

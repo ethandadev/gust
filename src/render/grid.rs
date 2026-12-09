@@ -162,13 +162,11 @@ impl Layout<'_> {
             while occupied.len() < row + item.row_span {
                 occupied.push(Vec::new());
             }
-            for r in row..row + item.row_span {
-                if occupied[r].len() < column + span {
-                    occupied[r].resize(column + span, false);
+            for occupied_row in &mut occupied[row..row + item.row_span] {
+                if occupied_row.len() < column + span {
+                    occupied_row.resize(column + span, false);
                 }
-                for c in column..column + span {
-                    occupied[r][c] = true;
-                }
+                occupied_row[column..column + span].fill(true);
             }
             cursor_row = row;
             cursor_column = column + span;
@@ -340,9 +338,10 @@ impl Layout<'_> {
                     .sum::<f64>()
                     + row_gap * row_count.saturating_sub(1) as f64;
                 let free = (h - used).max(0.0);
-                for r in 0..row_count {
-                    if let Some(Track::Fr(f)) = row_definitions.get(r) {
-                        row_sizes[r] = row_sizes[r].max(free * f / fr_total);
+                for (size, definition) in row_sizes.iter_mut().zip(&row_definitions).take(row_count)
+                {
+                    if let Track::Fr(f) = definition {
+                        *size = size.max(free * f / fr_total);
                     }
                 }
             }
