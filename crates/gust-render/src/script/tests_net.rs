@@ -220,3 +220,27 @@ fn readable_streams_pull_and_tee() {
 }
 
 use super::library_tests::{eval, eval_timers};
+
+#[test]
+fn image_src_loads_through_the_request_queue_and_fires_load_or_error() {
+    let out = eval_net(
+        "var good = new Image(); good.onload = function () { __log.push('good:load'); }; \
+         good.onerror = function () { __log.push('good:error'); }; good.src = '/ok.png'; \
+         var bad = new Image(); bad.addEventListener('error', function () { __log.push('bad:error'); }); \
+         bad.src = 'http://a.test/missing.png'; \
+         var data = new Image(); data.onload = function () { __log.push('data:load'); }; \
+         data.src = 'data:image/gif;base64,R0lGOD'; \
+         __log.push(good.getAttribute('src') + ',' + good.src);",
+        |request| {
+            if request.url.ends_with("/ok.png") {
+                ok("png", "image/png")
+            } else {
+                Err("not found".into())
+            }
+        },
+    );
+    assert!(out.starts_with("/ok.png,http://a.test/ok.png"), "{out}");
+    assert!(out.contains("good:load"), "{out}");
+    assert!(out.contains("bad:error"), "{out}");
+    assert!(out.contains("data:load"), "{out}");
+}

@@ -189,6 +189,8 @@ struct HostState {
     /// Shadow root stand-ins by host element.
     shadow_roots: HashMap<NodeId, NodeId>,
     next_list: usize,
+    /// The fragment holding a `<template>` element's content.
+    template_content: HashMap<NodeId, NodeId>,
     /// The cascade of the whole document, by (revision, viewport width, dark).
     computed: Option<((u64, u64, bool), Vec<crate::css::Style>)>,
 }
@@ -358,6 +360,7 @@ pub(super) fn run_with_modules(
                 .collect(),
             shadow_roots: HashMap::new(),
             next_list: 0,
+            template_content: HashMap::new(),
             computed: None,
         },
     };
@@ -736,11 +739,20 @@ fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut
         ) {
             worked = true;
             for (object, name, value) in sets {
-                let owner = if object == 0 { "document" } else { "window" };
+                let owner = match object {
+                    0 => "document",
+                    WINDOW => "window",
+                    _ => "node",
+                };
                 if let Err(error) = realm.call(
                     entry.clone(),
                     Value::Undefined,
-                    &[Value::String(owner.into()), Value::String(name), value],
+                    &[
+                        Value::String(owner.into()),
+                        Value::String(name),
+                        value,
+                        Value::Number(object as f64),
+                    ],
                     host,
                 ) {
                     errors.push(error.to_string());

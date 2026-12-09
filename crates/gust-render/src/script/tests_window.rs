@@ -115,10 +115,10 @@ fn navigator_screen_and_performance_report_plausible_values() {
             "return [typeof navigator.userAgent, navigator.userAgent.indexOf('Mozilla') === 0, \
              navigator.platform, navigator.cookieEnabled, navigator.onLine, \
              typeof navigator.sendBeacon, typeof navigator.mediaCapabilities.decodingInfo, \
-             typeof navigator.connection.effectiveType, navigator.serviceWorker === undefined, \
+             typeof navigator.connection.effectiveType, typeof navigator.serviceWorker.register, \
              typeof navigator.permissions.query, typeof navigator.userAgentData.brands].join()"
         ),
-        "string,true,MacIntel,true,true,function,function,string,true,function,object"
+        "string,true,MacIntel,true,true,function,function,string,function,function,object"
     );
     assert_eq!(
         eval(

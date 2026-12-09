@@ -804,6 +804,16 @@ const navigatorProperties = {
     },
     clearWatch() {},
   },
+  serviceWorker: {
+    controller: null,
+    ready: new Promise(() => {}),
+    register: rejected('SecurityError', 'Service workers are not supported.'),
+    getRegistration: resolved(undefined),
+    getRegistrations: resolved([]),
+    startMessages() {},
+    addEventListener() {},
+    removeEventListener() {},
+  },
   getBattery: resolved({ charging: true, chargingTime: 0, dischargingTime: Infinity, level: 1, addEventListener() {}, removeEventListener() {} }),
   requestMediaKeySystemAccess: rejected('NotSupportedError', 'Key system is not supported'),
   getGamepads: () => [],
@@ -1294,7 +1304,28 @@ N.entry('colorScheme', function (dark) {
   colorSchemeDark = !!dark;
   for (const list of mediaQueryLists.slice()) list._refresh();
 });
-N.entry('accessorSet', function (owner, name, value) {
+function loadResource(node, url) {
+  let target;
+  try {
+    target = new URL(url, currentUrl).href;
+  } catch (_) {
+    hostSetTimeout(() => node.dispatchEvent(new Event('error')), 0);
+    return;
+  }
+  if (/^data:/i.test(target)) {
+    hostSetTimeout(() => node.dispatchEvent(new Event('load')), 0);
+    return;
+  }
+  global.fetch(target, { mode: 'no-cors' }).then(
+    (response) => node.dispatchEvent(new Event(response.ok || response.type === 'opaque' ? 'load' : 'error')),
+    () => node.dispatchEvent(new Event('error'))
+  );
+}
+N.entry('accessorSet', function (owner, name, value, id) {
+  if (owner === 'node') {
+    if (name === 'src' && String(value) !== '') loadResource(N.dom('node', String(id)), String(value));
+    return;
+  }
   if (name === 'location') navigate(String(value));
 });
 publishAll({

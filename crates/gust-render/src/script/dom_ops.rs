@@ -139,6 +139,46 @@ fn is_event_handler(name: &str) -> bool {
     EVENT_HANDLERS.contains(&name)
 }
 
+/// The content attribute a DOM property reflects, and whether it is a boolean one.
+fn reflected(tag: &str, name: &str) -> Option<(&'static str, bool)> {
+    let media = matches!(tag, "video" | "audio");
+    Some(match name {
+        "alt" => ("alt", false),
+        "rel" => ("rel", false),
+        "target" => ("target", false),
+        "placeholder" => ("placeholder", false),
+        "download" => ("download", false),
+        "srcset" => ("srcset", false),
+        "sizes" => ("sizes", false),
+        "media" => ("media", false),
+        "loading" => ("loading", false),
+        "crossOrigin" => ("crossorigin", false),
+        "referrerPolicy" => ("referrerpolicy", false),
+        "htmlFor" => ("for", false),
+        "content" if tag == "meta" => ("content", false),
+        "httpEquiv" => ("http-equiv", false),
+        "href" => ("href", false),
+        "src" if !matches!(tag, "video" | "script") => ("src", false),
+        "action" => ("action", false),
+        "poster" => ("poster", false),
+        "type" if !matches!(tag, "input" | "script") => ("type", false),
+        "disabled" => ("disabled", true),
+        "required" => ("required", true),
+        "readOnly" => ("readonly", true),
+        "multiple" => ("multiple", true),
+        "open" => ("open", true),
+        "defer" => ("defer", true),
+        "async" => ("async", true),
+        "noValidate" => ("novalidate", true),
+        "inert" => ("inert", true),
+        "playsInline" => ("playsinline", true),
+        "loop" if !media => ("loop", true),
+        "autoplay" if !media => ("autoplay", true),
+        "controls" if !media => ("controls", true),
+        _ => return None,
+    })
+}
+
 fn is_special(name: &str) -> bool {
     name == COMMENT || name == FRAGMENT
 }
@@ -350,12 +390,37 @@ impl DocumentHost<'_> {
             "classList" if is_element => Value::HostObject(CLASS_LIST + id as u64),
             "dataset" if is_element => Value::HostObject(DATASET + id as u64),
             "attributes" if is_element => Value::HostObject(ATTRS + id as u64),
-            "href" | "src" | "action" | "poster" if is_element => {
+            "href" | "src" | "action" | "poster"
+                if is_element && reflected(&tag, name).is_some() =>
+            {
                 match self.document.nodes[id].attribute(name) {
-                    Some(raw) if tag != "video" || name != "src" => {
-                        string(&self.resolve_reference(raw))
+                    Some(raw) => string(&self.resolve_reference(raw)),
+                    None => string(""),
+                }
+            }
+            "content" if tag == "template" => {
+                let fragment = match self.state.template_content.get(&id) {
+                    Some(&fragment) => fragment,
+                    None => {
+                        let fragment = self.document.create_special(FRAGMENT, String::new())?;
+                        self.state.template_content.insert(id, fragment);
+                        fragment
                     }
-                    _ => return Ok(None),
+                };
+                for child in std::mem::take(&mut self.document.nodes[id].children) {
+                    self.document.nodes[child].parent = None;
+                    self.document.insert_child(fragment, child, false)?;
+                }
+                host_node(fragment)
+            }
+            "assignedSlot" if is_element => Value::Null,
+            other if is_element && reflected(&tag, other).is_some() => {
+                let (attribute, boolean) = reflected(&tag, other).expect("checked above");
+                let value = self.document.nodes[id].attribute(attribute);
+                if boolean {
+                    Value::Bool(value.is_some())
+                } else {
+                    string(value.unwrap_or(""))
                 }
             }
             "offsetWidth" | "clientWidth" | "scrollWidth" if is_element => {
@@ -564,6 +629,34 @@ impl DocumentHost<'_> {
             "contentEditable" if is_element => {
                 self.document
                     .set_attribute(id, "contenteditable", as_text(value))?;
+                Ok(true)
+            }
+            other if is_element && reflected(&tag, other).is_some() => {
+                let (attribute, boolean) = reflected(&tag, other).expect("checked above");
+                if boolean {
+                    if matches!(
+                        value,
+                        Value::Bool(false) | Value::Null | Value::Undefined | Value::Number(0.0)
+                    ) || matches!(value, Value::String(s) if s.is_empty())
+                    {
+                        self.document.remove_attribute(id, attribute);
+                    } else {
+                        self.document.set_attribute(id, attribute, String::new())?;
+                    }
+                } else {
+                    self.document.set_attribute(id, attribute, as_text(value))?;
+                    if other == "src"
+                        && matches!(
+                            tag.as_str(),
+                            "img" | "audio" | "source" | "iframe" | "track"
+                        )
+                        && self.state.deferred_sets.len() < 64
+                    {
+                        self.state
+                            .deferred_sets
+                            .push((object, "src".to_owned(), value.clone()));
+                    }
+                }
                 Ok(true)
             }
             "scrollTop" | "scrollLeft" | "classList" | "dataset" | "attributes" | "isConnected"

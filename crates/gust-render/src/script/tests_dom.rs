@@ -218,3 +218,23 @@ fn custom_elements_registry_and_constructors_exist() {
         "function,SyntaxError,function,function,function,function,function,function,function,function,function,function,function,defined"
     );
 }
+
+#[test]
+fn reflected_properties_template_content_and_slots() {
+    assert_eq!(
+        eval(
+            "var box = document.createElement('div'); document.body.appendChild(box); \
+             box.innerHTML = '<a id=\"l\" href=\"/x/y?q=1\" rel=\"nofollow\">a</a>\
+             <template id=\"t\"><b>in</b><i>two</i></template><input id=\"i\" disabled>'; \
+             var a = document.getElementById('l'); var t = document.getElementById('t'); \
+             var i = document.getElementById('i'); \
+             var out = [a.href, a.rel, a.target === '', i.disabled, a.assignedSlot, \
+             t.content.childNodes.length, t.content.querySelector('i').textContent, t.childNodes.length]; \
+             i.disabled = false; a.target = '_blank'; a.setAttribute('download', ''); \
+             out.push(i.hasAttribute('disabled'), a.getAttribute('target'), a.download === '', \
+             document.importNode(t.content, true).childNodes.length); \
+             return out.join('|')"
+        ),
+        "http://a.test/x/y?q=1|nofollow|true|true||2|two|0|false|_blank|true|2"
+    );
+}

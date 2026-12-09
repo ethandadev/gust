@@ -651,6 +651,15 @@ const documentMethods = {
   writeln(...parts) {
     this.write(parts.join('') + '\n');
   },
+  append(...nodes) {
+    throw new DOMException("Failed to execute 'append' on 'Document': Only one element on document allowed.", 'HierarchyRequestError');
+  },
+  prepend(...nodes) {
+    throw new DOMException("Failed to execute 'prepend' on 'Document': Only one element on document allowed.", 'HierarchyRequestError');
+  },
+  replaceChildren(...nodes) {
+    if (nodes.length) throw new DOMException("Failed to execute 'replaceChildren' on 'Document': Only one element on document allowed.", 'HierarchyRequestError');
+  },
   exitFullscreen() {
     return Promise.resolve();
   },
