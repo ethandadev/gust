@@ -245,6 +245,8 @@ impl Layout<'_> {
                 self.link(x, x + area.width, y, height, link);
             }
             height
+        } else if matches!(style.display, Display::Grid | Display::InlineGrid) {
+            self.grid(index, x, y, area.width, height, link)?
         } else if matches!(style.display, Display::Flex | Display::InlineFlex) {
             self.flex(index, x, y, area.width, height, link)?
         } else {
