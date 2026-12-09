@@ -3,6 +3,11 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #include <stdbool.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dispatch/dispatch.h>
+#include <zlib.h>
 
 typedef struct {
     const uint8_t *text;
@@ -213,7 +218,7 @@ void gust_line_drop(void *line) {
     CFRelease(line);
 }
 
-bool gust_write_png(const char *path, const uint8_t *pixels, size_t width, size_t height) {
+static bool write_png_imageio(const char *path, const uint8_t *pixels, size_t width, size_t height) {
     @autoreleasepool {
         NSString *filePath = [NSString stringWithUTF8String:path];
         if (filePath.length == 0 || width == 0 || height == 0) {
@@ -253,4 +258,260 @@ bool gust_write_png(const char *path, const uint8_t *pixels, size_t width, size_
         CGImageRelease(image);
         return success;
     }
+}
+
+// Direct PNG encoder. ImageIO spends several milliseconds on its encoder
+// start-up and default compression for what is usually a mostly flat frame, so
+// the common case is encoded here with zlib at its fastest level and the Up
+// filter. Large frames are split into horizontal bands that deflate in
+// parallel; each band ends on a byte-aligned flush point, so the concatenated
+// raw deflate data is one valid stream whose Adler-32 is combined afterwards.
+// Anything unexpected falls back to ImageIO.
+static void png_put32(uint8_t *out, uint32_t value) {
+    out[0] = (uint8_t)(value >> 24);
+    out[1] = (uint8_t)(value >> 16);
+    out[2] = (uint8_t)(value >> 8);
+    out[3] = (uint8_t)value;
+}
+
+static bool png_chunk(FILE *file, const char type[4], const uint8_t *data, uint32_t length) {
+    uint8_t header[8];
+    png_put32(header, length);
+    memcpy(header + 4, type, 4);
+    uLong crc = crc32(0, (const Bytef *)type, 4);
+    if (length) {
+        crc = crc32(crc, data, length);
+    }
+    uint8_t trailer[4];
+    png_put32(trailer, (uint32_t)crc);
+    return fwrite(header, 1, 8, file) == 8
+        && (length == 0 || fwrite(data, 1, length, file) == length)
+        && fwrite(trailer, 1, 4, file) == 4;
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t used;
+    uLong adler;
+    size_t input;
+    bool ok;
+} PngBand;
+
+// Writes one pixel row as RGB or RGBA, un-premultiplying when alpha is present.
+static void png_row(const uint8_t *source, uint8_t *raw, size_t width, bool opaque) {
+    if (opaque) {
+        for (size_t x = 0; x < width; ++x) {
+            raw[x * 3] = source[x * 4 + 2];
+            raw[x * 3 + 1] = source[x * 4 + 1];
+            raw[x * 3 + 2] = source[x * 4];
+        }
+        return;
+    }
+    for (size_t x = 0; x < width; ++x) {
+        unsigned b = source[x * 4], g = source[x * 4 + 1], r = source[x * 4 + 2], a = source[x * 4 + 3];
+        if (a != 0 && a != 255) {
+            r = (r * 255u + a / 2) / a;
+            g = (g * 255u + a / 2) / a;
+            b = (b * 255u + a / 2) / a;
+            r = r > 255 ? 255 : r;
+            g = g > 255 ? 255 : g;
+            b = b > 255 ? 255 : b;
+        }
+        raw[x * 4] = (uint8_t)r;
+        raw[x * 4 + 1] = (uint8_t)g;
+        raw[x * 4 + 2] = (uint8_t)b;
+        raw[x * 4 + 3] = (uint8_t)a;
+    }
+}
+
+static void png_encode_band(PngBand *band, const uint8_t *pixels, size_t width, size_t first,
+                            size_t end, size_t height, bool opaque) {
+    size_t channels = opaque ? 3 : 4;
+    size_t row_bytes = width * channels;
+    uint8_t *rows = malloc(row_bytes * 2 + 1);
+    // Start small; most frames compress to a tiny fraction of their raw size.
+    size_t reserved = 64 * 1024;
+    band->data = malloc(reserved);
+    band->used = 0;
+    band->adler = adler32(0, Z_NULL, 0);
+    band->input = 0;
+    band->ok = false;
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    if (!rows || !band->data || deflateInit2(&stream, 1, Z_DEFLATED, -15, 9, Z_DEFAULT_STRATEGY) != Z_OK) {
+        free(rows);
+        free(band->data);
+        band->data = NULL;
+        return;
+    }
+    // rows holds one filter byte and the current raw row, followed by the previous raw row.
+    uint8_t *raw = rows + 1;
+    uint8_t *previous = rows + 1 + row_bytes;
+    if (first > 0) {
+        png_row(pixels + (first - 1) * width * 4, previous, width, opaque);
+    } else {
+        memset(previous, 0, row_bytes);
+    }
+    // Filtered output is built in place over a scratch row.
+    uint8_t *filtered = malloc(row_bytes + 1);
+    if (!filtered) {
+        deflateEnd(&stream);
+        free(rows);
+        free(band->data);
+        band->data = NULL;
+        return;
+    }
+    bool ok = true;
+    for (size_t y = first; y < end && ok; ++y) {
+        png_row(pixels + y * width * 4, raw, width, opaque);
+        filtered[0] = 2;
+        for (size_t i = 0; i < row_bytes; ++i) {
+            filtered[i + 1] = (uint8_t)(raw[i] - previous[i]);
+        }
+        memcpy(previous, raw, row_bytes);
+        band->adler = adler32(band->adler, filtered, (uInt)(row_bytes + 1));
+        band->input += row_bytes + 1;
+        stream.next_in = filtered;
+        stream.avail_in = (uInt)(row_bytes + 1);
+        int flush = (y + 1 == end) ? (end == height ? Z_FINISH : Z_FULL_FLUSH) : Z_NO_FLUSH;
+        int status;
+        do {
+            if (reserved - band->used < 16384) {
+                uint8_t *bigger = realloc(band->data, reserved * 2);
+                if (!bigger) {
+                    ok = false;
+                    break;
+                }
+                band->data = bigger;
+                reserved *= 2;
+            }
+            stream.next_out = band->data + band->used;
+            stream.avail_out = (uInt)(reserved - band->used);
+            status = deflate(&stream, flush);
+            if (status == Z_STREAM_ERROR) {
+                ok = false;
+                break;
+            }
+            band->used = reserved - stream.avail_out;
+        } while (stream.avail_in > 0 || stream.avail_out == 0
+                 || (flush == Z_FINISH && status != Z_STREAM_END));
+    }
+    deflateEnd(&stream);
+    free(filtered);
+    free(rows);
+    band->ok = ok;
+    if (!ok) {
+        free(band->data);
+        band->data = NULL;
+    }
+}
+
+static bool write_png_direct(const char *path, const uint8_t *pixels, size_t width, size_t height) {
+    if (width > 0x7fffffffu / 8 || height > 0x7fffffffu) {
+        return false;
+    }
+    size_t count = width * height;
+    bool opaque = true;
+    for (size_t i = 0; i < count; ++i) {
+        if (pixels[i * 4 + 3] != 255) {
+            opaque = false;
+            break;
+        }
+    }
+    size_t channels = opaque ? 3 : 4;
+    size_t bands = count >= 160000 ? 4 : 1;
+    if (height < bands * 16) {
+        bands = 1;
+    }
+    PngBand parts[4];
+    memset(parts, 0, sizeof(parts));
+    size_t step = (height + bands - 1) / bands;
+    PngBand *slots = parts;
+    if (bands == 1) {
+        png_encode_band(&parts[0], pixels, width, 0, height, height, opaque);
+    } else {
+        dispatch_apply(bands, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t index) {
+            size_t first = index * step;
+            size_t end = first + step < height ? first + step : height;
+            png_encode_band(&slots[index], pixels, width, first, end, height, opaque);
+        });
+    }
+    bool ok = true;
+    size_t total = 6;  // zlib header and Adler-32 trailer.
+    uLong adler = adler32(0, Z_NULL, 0);
+    for (size_t i = 0; i < bands; ++i) {
+        ok = ok && parts[i].ok;
+        total += parts[i].used;
+        adler = i == 0 ? parts[i].adler : adler32_combine(adler, parts[i].adler, (z_off_t)parts[i].input);
+    }
+    if (!ok || total > 0x7fffffffu) {
+        for (size_t i = 0; i < bands; ++i) {
+            free(parts[i].data);
+        }
+        return false;
+    }
+    uint8_t *packed = malloc(total);
+    if (!packed) {
+        for (size_t i = 0; i < bands; ++i) {
+            free(parts[i].data);
+        }
+        return false;
+    }
+    size_t used = 0;
+    packed[used++] = 0x78;  // 32 KiB window, fastest-compression hint.
+    packed[used++] = 0x01;
+    for (size_t i = 0; i < bands; ++i) {
+        memcpy(packed + used, parts[i].data, parts[i].used);
+        used += parts[i].used;
+        free(parts[i].data);
+    }
+    png_put32(packed + used, (uint32_t)adler);
+    used += 4;
+
+    // Stage the file so a failed write leaves an existing screenshot intact.
+    size_t path_length = strlen(path);
+    char *staging = malloc(path_length + 32);
+    if (!staging) {
+        free(packed);
+        return false;
+    }
+    snprintf(staging, path_length + 32, "%s.gust-tmp-%d", path, (int)getpid());
+    FILE *file = fopen(staging, "wb");
+    bool written = false;
+    if (file) {
+        static const uint8_t signature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+        uint8_t header[13];
+        png_put32(header, (uint32_t)width);
+        png_put32(header + 4, (uint32_t)height);
+        header[8] = 8;
+        header[9] = opaque ? 2 : 6;
+        header[10] = header[11] = header[12] = 0;
+        uint8_t srgb = 0;
+        written = fwrite(signature, 1, 8, file) == 8
+            && png_chunk(file, "IHDR", header, 13)
+            && png_chunk(file, "sRGB", &srgb, 1)
+            && png_chunk(file, "IDAT", packed, (uint32_t)used)
+            && png_chunk(file, "IEND", NULL, 0);
+        written = (fclose(file) == 0) && written;
+        if (written) {
+            written = rename(staging, path) == 0;
+        }
+        if (!written) {
+            unlink(staging);
+        }
+    }
+    (void)channels;
+    free(staging);
+    free(packed);
+    return written;
+}
+
+bool gust_write_png(const char *path, const uint8_t *pixels, size_t width, size_t height) {
+    if (!path || !path[0] || width == 0 || height == 0) {
+        return false;
+    }
+    if (write_png_direct(path, pixels, width, height)) {
+        return true;
+    }
+    return write_png_imageio(path, pixels, width, height);
 }
