@@ -1280,6 +1280,10 @@ impl<'a> Layout<'a> {
         let insets = self.insets(index, flow.width).total;
         Self::spacer(flow, margin.1 + insets[1], style.text, link);
         let last = flow.inline.runs.len() - 1;
+        // A block inside the inline element flushed the runs the opening spacer belonged to.
+        if first >= last {
+            return;
+        }
         flow.inline.decos.push(Deco {
             first,
             last,
@@ -1471,6 +1475,16 @@ impl<'a> Layout<'a> {
         let mut start = 0;
         let mut link_index = 0;
         let mut element_index = 0;
+        // Decorations by the UTF-16 range they cover. `entering` lists them by start so each line
+        // only looks at the ones that overlap it, not every decoration of the paragraph.
+        let ranges: Vec<(usize, usize)> = decos
+            .iter()
+            .map(|deco| (starts[deco.first], starts[deco.last] + 1))
+            .collect();
+        let mut entering: Vec<usize> = (0..decos.len()).collect();
+        entering.sort_by_key(|&index| ranges[index].0);
+        let mut next_entering = 0;
+        let mut active: Vec<usize> = Vec::new();
         while start < length {
             if self.paint.len() >= MAX_PAINT_ITEMS {
                 return Err("Document contains too many painted items".into());
@@ -1546,11 +1560,16 @@ impl<'a> Layout<'a> {
             }
             let line_start = start;
             start = metrics.next;
-            for deco in &decos {
-                let (from, to) = (starts[deco.first], starts[deco.last] + 1);
-                if from >= metrics.next || to <= line_start {
-                    continue;
-                }
+            while next_entering < entering.len() && ranges[entering[next_entering]].0 < metrics.next {
+                active.push(entering[next_entering]);
+                next_entering += 1;
+            }
+            active.retain(|&index| ranges[index].1 > line_start);
+            // Paint in document (closing) order, as before.
+            active.sort_unstable();
+            for &deco_index in &active {
+                let deco = &decos[deco_index];
+                let (from, to) = ranges[deco_index];
                 let left = x
                     + line.offset(from.max(line_start))
                     + if from >= line_start {
@@ -2566,6 +2585,20 @@ mod inline_decoration_tests {
         // Ten pixels of padding on each side widen the painted box.
         assert!(left < 2 && right >= 20 + 10, "{left} {right}");
         assert_eq!(extent(&plain, RED).2, 0);
+    }
+
+    #[test]
+    fn a_block_inside_a_decorated_inline_does_not_leave_a_dangling_decoration() {
+        // Found by fuzzing: the block flushed the runs that held the inline's opening spacer.
+        let f = frame("<span style='background:red;padding:0 4px'>a<div>b</div>c</span>d");
+        assert_eq!(f.pixels.len(), 200 * 60 * 4);
+    }
+
+    #[test]
+    fn many_decorated_inlines_in_one_paragraph_each_paint() {
+        let body = "<span style='background:red;padding:0 2px'>ab</span> ".repeat(200);
+        let f = frame(&body);
+        assert!(extent(&f, RED).2 > 0);
     }
 
     #[test]
