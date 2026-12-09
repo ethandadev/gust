@@ -948,6 +948,10 @@ static BOOL ReduceMotionPreferred(void) {
 @property(strong) NSXPCConnection *renderer;
 @property(strong) GustMetalPresenter *metal;
 @property BOOL prefersMetal;
+// A presenter whose drawables are never shown while the window is visible (no GPU presentation in this
+// session) is dropped after the first failure: it keeps ~125 MiB of Metal state alive and every frame would be presented twice.
+@property BOOL metalEverPresented;
+@property NSUInteger metalFailures;
 @property uint64_t launchStart;
 @property uint64_t navigationStart;
 @property uint64_t navigation;
@@ -2618,9 +2622,20 @@ static NSRect inlineVideoRect(NSArray *entry) {
                     return;
                 }
                 if (presented) {
+                    browser.metalEverPresented = YES;
+                    browser.metalFailures = 0;
                     [browser didPresentOnMetal:displayTime queued:queued];
                 } else {
                     [browser presentOnCPU:data width:width height:height scale:scale];
+                    BOOL visible = browser.window.occlusionState & NSWindowOcclusionStateVisible;
+                    if (!browser.metalEverPresented && visible && ++browser.metalFailures >= 1) {
+                        [CATransaction begin];
+                        [CATransaction setDisableActions:YES];
+                        [browser.metal.layer removeFromSuperlayer];
+                        [CATransaction commit];
+                        browser.metal = nil;
+                        browser.prefersMetal = NO;
+                    }
                 }
             }];
         if (accepted) {
@@ -2727,8 +2742,11 @@ void gust_run_browser(const char *url, uint64_t setupNS) {
             gust_set_test_fixture_root(fixtureRoot.bytes, fixtureRoot.length);
             [GustDownloadManager sharedManager].fixtureRootCertificate = fixtureRoot;
         }
+        // Core Animation presents the renderer's CPU frame directly (see GustCanvas). The Metal blit path
+        // adds a ~110 MiB transient, shows no latency benefit (scroll frames use the CPU path), and its
+        // drawables were never presented in the sessions measured, so it is opt-in: GUST_RENDERER=metal.
         browser.prefersMetal = !browser.snapshotPath.length &&
-            ![environment[@"GUST_RENDERER"] isEqualToString:@"cpu"];
+            [environment[@"GUST_RENDERER"] isEqualToString:@"metal"];
         NSApp.delegate = browser;
         [NSApp run];
         (void)browser;

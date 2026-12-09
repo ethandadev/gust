@@ -98,6 +98,7 @@ def main():
     p.add_argument("--paragraphs", type=int, default=600)
     p.add_argument("--scrolls", type=int, default=40)
     p.add_argument("--key", default="down", help="key to repeat: down or pagedown")
+    p.add_argument("--keep-log", type=Path, default=None, help="copy the app's stderr here")
     p.add_argument("--output-dir", type=Path, default=ROOT / "target/perf-scroll")
     args = p.parse_args()
     binary = args.app / "Contents/MacOS/Gust"
@@ -173,6 +174,8 @@ def main():
                 "raster_ms_median": med(ras),
             }
             print(json.dumps(summary, indent=2))
+            if args.keep_log:
+                args.keep_log.write_text(Path(log).read_text(errors="replace"))
         finally:
             try:
                 helper.close()
