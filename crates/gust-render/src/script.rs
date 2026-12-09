@@ -1324,6 +1324,19 @@ impl Host for DocumentHost<'_> {
         object == LANGUAGES
     }
 
+    /// `Object.keys`, `for-in`, spread and `Object.assign` over the array-like and map-like
+    /// host objects: `dataset`, `classList`, `attributes` and node collections.
+    fn own_keys(&mut self, object: u64) -> Result<Option<Vec<String>>, String> {
+        if let Some(keys) = self.view_keys(object) {
+            return Ok(Some(keys));
+        }
+        if (CHILDREN..=LAST_COLLECTION).contains(&object) {
+            let count = self.collection_iter(object)?.count();
+            return Ok(Some((0..count).map(|index| index.to_string()).collect()));
+        }
+        Ok(None)
+    }
+
     fn has_property(&mut self, object: u64, name: &str) -> Result<bool, String> {
         if self.state.expandos.contains_key(&(object, name.to_owned())) {
             return Ok(true);

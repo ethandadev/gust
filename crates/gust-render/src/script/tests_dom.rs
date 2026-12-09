@@ -238,3 +238,20 @@ fn reflected_properties_template_content_and_slots() {
         "http://a.test/x/y?q=1|nofollow|true|true||2|two|0|false|_blank|true|2"
     );
 }
+
+#[test]
+fn dom_view_and_collection_objects_enumerate_like_the_platform() {
+    let (_, text) = super::library_tests::eval_page(
+        "<div id=a data-foo-bar=1 data-x=2 class='k l'><i></i><b></b></div>",
+        "const a = document.getElementById('a'); \
+         const keys = []; for (const k in a.dataset) keys.push(k); \
+         return [Object.keys(a.dataset).join('+'), keys.join('+'), JSON.stringify(Object.assign({}, a.dataset)), \
+         Object.keys(a.classList).join(''), Object.keys(a.attributes).join(''), \
+         Object.keys(a.children).join(''), Object.keys(a.childNodes).length, \
+         Object.keys({ ...a.dataset }).length].join('|')",
+    );
+    assert_eq!(
+        text,
+        "fooBar+x|fooBar+x|{\"fooBar\":\"1\",\"x\":\"2\"}|01|0123|01|2|2"
+    );
+}

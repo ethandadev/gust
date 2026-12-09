@@ -47,6 +47,24 @@ fn camel_to_data(name: &str) -> String {
     out
 }
 
+/// The `dataset` key of a `data-*` attribute name: `data-foo-bar` is `fooBar`.
+fn data_to_camel(attribute: &str) -> Option<String> {
+    let rest = attribute.strip_prefix("data-")?;
+    let mut out = String::new();
+    let mut upper = false;
+    for c in rest.chars() {
+        if c == '-' {
+            upper = true;
+        } else if upper {
+            out.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 const EVENT_HANDLERS: &[&str] = &[
     "onabort",
     "onanimationend",
@@ -504,6 +522,32 @@ impl DocumentHost<'_> {
             _ => property_index(name)
                 .and_then(|i| tokens.get(i))
                 .map(|t| string(t)),
+        })
+    }
+
+    /// The own enumerable keys of an `attributes`, `classList` or `dataset` object: indices
+    /// for the first two, camel-cased `data-*` names for `dataset`.
+    pub(super) fn view_keys(&self, object: u64) -> Option<Vec<String>> {
+        let id = self.owner_of(object)?;
+        let node = self.document.node(id)?;
+        Some(match view_kind(object)? {
+            View::Attributes => (0..self.document.attribute_names(id).len())
+                .map(|index| index.to_string())
+                .collect(),
+            View::ClassList => (0..node
+                .attribute("class")
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .count())
+                .map(|index| index.to_string())
+                .collect(),
+            View::Dataset => match &node.kind {
+                Kind::Element { attributes, .. } => attributes
+                    .iter()
+                    .filter_map(|(key, _)| data_to_camel(key))
+                    .collect(),
+                _ => Vec::new(),
+            },
         })
     }
 
