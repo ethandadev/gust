@@ -379,11 +379,11 @@ work: 89 present, 426 missing).
 | Group | Before | After |
 |-------|--------|-------|
 | window | 34 / 241 | 233 / 241 |
-| document | 3 / 68 | 65 / 68 |
-| element | 11 / 114 | 113 / 114 |
-| navigator | 3 / 30 | 29 / 30 |
+| document | 3 / 68 | 68 / 68 |
+| element | 11 / 114 | 114 / 114 |
+| navigator | 3 / 30 | 30 / 30 |
 | location, history, screen, performance, console | 0 / 63 | 63 / 63 |
-| **Total** | **89 / 515** | **502 / 515** |
+| **Total** | **89 / 515** | **507 / 515** |
 
 Per blocker:
 
@@ -405,10 +405,10 @@ Per blocker:
 | B30 | Unchanged. Collections are now a 1024-slot ring instead of a hard cap. |
 | B31 | Not investigated: the engine and pipeline prerequisites (B02-B11, B29) have not landed on `main` (still `e7b5e84`), so the app cannot boot far enough to stall. The platform pieces the earlier trace listed as candidate awaiters (`MessageChannel`, `rAF`, `matchMedia` change events, `ResizeObserver` callbacks, `fetch`) now exist. |
 
-Still missing from the probe: `Intl`, `WebAssembly`, `BigInt`, `DataView`, `Uint32Array`, `Int32Array`,
-`Float64Array`, `Uint8ClampedArray` (engine), `document.append/prepend/replaceChildren` (a
-document has one child, so these throw `HierarchyRequestError` instead), `Element.assignedSlot`
-(returns `null`, counted as present).
+Still missing from the probe (all engine work): `Intl`, `WebAssembly`, `BigInt`, `DataView`,
+`Uint32Array`, `Int32Array`, `Float64Array`, `Uint8ClampedArray`. `document.append/prepend/replaceChildren`
+exist but throw `HierarchyRequestError` for non-empty input (a document has one child), and
+`Element.assignedSlot` returns `null`.
 
 Known approximations a reader of a failing page should check first:
 
