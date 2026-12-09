@@ -191,6 +191,7 @@ def sample_chrome(chrome, url, settle, timeout):
                 "processes": len(members),
                 "steady_rss_mib": sum(v[1] for v in members.values()) / 1024,
                 "steady_footprint_mib": sum(footprint_mib(pid) or 0 for pid in members),
+                "peak_footprint_mib": sum(peak_footprint_mib(pid) or 0 for pid in members),
             }
         finally:
             process.terminate()
@@ -269,11 +270,12 @@ def main():
         if chrome is None:
             p.error("Chrome not found; pass --chrome PATH")
         chrome_rows = [sample_chrome(chrome, args.url, args.settle, args.timeout) for _ in range(max(1, args.samples // 2))]
-        chrome_summary = {k: median(chrome_rows, k) for k in ("processes", "steady_rss_mib", "steady_footprint_mib")}
+        chrome_summary = {k: median(chrome_rows, k) for k in ("processes", "steady_rss_mib", "steady_footprint_mib", "peak_footprint_mib")}
         report["chrome"] = chrome_summary
         print(f"\nChrome (headed), median of {len(chrome_rows)}: {chrome_summary['processes']:.0f} processes, "
-              f"RSS {chrome_summary['steady_rss_mib']:.1f} MiB, footprint {chrome_summary['steady_footprint_mib']:.1f} MiB")
-        for metric in ("steady_rss_mib", "steady_footprint_mib"):
+              f"RSS {chrome_summary['steady_rss_mib']:.1f} MiB, footprint {chrome_summary['steady_footprint_mib']:.1f} MiB "
+              f"(peak {chrome_summary['peak_footprint_mib']:.1f})")
+        for metric in ("steady_rss_mib", "steady_footprint_mib", "peak_footprint_mib"):
             print(f"  gust/chrome {metric:22} {summary[metric] / chrome_summary[metric]:.2f}")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
