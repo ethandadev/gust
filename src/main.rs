@@ -1,4 +1,5 @@
 mod apple;
+mod downloads;
 mod gl_buffer;
 mod gl_program;
 mod js;

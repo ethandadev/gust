@@ -23,6 +23,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/metal.h");
     for source in [
         "native/net.m",
+        "native/downloads.m",
         "native/regex.m",
         "native/text.m",
         "native/vector.m",
