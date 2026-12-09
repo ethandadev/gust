@@ -1745,3 +1745,29 @@ out.join('|')
         Value::String("5|5|1|2|3|7|m1|SyntaxError|SyntaxError|SyntaxError|9|3|4".into())
     );
 }
+
+#[test]
+fn private_names_are_checked_for_duplicates_references_and_delete() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+function bad(src) { try { new Function(src); return 'ok'; } catch (e) { return e.name; } }
+out.push(bad('class C { #x; m() { delete this.#x; } }'));
+out.push(bad('class C { #x; m() { delete (this.#x); } }'));
+out.push(bad('class C { #x; m() { delete this.#x.y; } }'));
+out.push(bad('class C { #x; #x; }'));
+out.push(bad('class C { get #x() {} set #x(v) {} }'));
+out.push(bad('class C { get #x() {} static set #x(v) {} }'));
+out.push(bad('class C { #constructor; }'));
+out.push(bad('class C { m() { this.#y; } }'));
+out.push(bad('class C { #y; m() { class D { n(o) { return o.#y; } } } }'));
+out.push(bad('class C extends (o.#x) { #x }'));
+out.push(bad('function f() { return this.#x; }'));
+out.push(bad('class C { #x; static has(o) { return #x in o; } }'));
+out.join('|')
+"#
+        ),
+        Value::String("SyntaxError|SyntaxError|ok|SyntaxError|ok|SyntaxError|SyntaxError|SyntaxError|ok|SyntaxError|SyntaxError|ok".into())
+    );
+}

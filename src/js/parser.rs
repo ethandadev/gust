@@ -368,6 +368,15 @@ struct Parser<'a> {
     params_extra: ParamExtras,
     this_in_derived: bool,
     saw_super: bool,
+    private_scopes: Vec<PrivateScope>,
+}
+
+/// Private names declared by one class body and the references made inside it.
+#[derive(Default)]
+struct PrivateScope {
+    /// name -> (is_static, kind bits: 1 getter, 2 setter, 4 anything else)
+    declared: Vec<(String, bool, u8)>,
+    references: Vec<String>,
 }
 
 #[derive(Default)]
@@ -414,7 +423,64 @@ impl<'a> Parser<'a> {
             params_extra: ParamExtras::default(),
             this_in_derived: false,
             saw_super: false,
+            private_scopes: Vec::new(),
         })
+    }
+
+    /// Records a `#name` reference to be resolved when its enclosing class closes.
+    fn private_reference(&mut self, name: &str) -> Result<(), Error> {
+        match self.private_scopes.last_mut() {
+            Some(scope) => {
+                scope.references.push(name.to_owned());
+                Ok(())
+            }
+            None => Err(self.syntax(format_args!("private name {name} is not defined"))),
+        }
+    }
+
+    fn declare_private(&mut self, name: &str, is_static: bool, kind: u8) -> Result<(), Error> {
+        if name == "\0#constructor" {
+            return Err(self.syntax("a class may not declare #constructor"));
+        }
+        let scope = self.private_scopes.last_mut().expect("class scope");
+        let clash = scope.declared.iter().any(|(existing, existing_static, bits)| {
+            existing == name
+                && !(*existing_static == is_static
+                    && matches!((*bits, kind), (1, 2) | (2, 1)))
+        });
+        if clash {
+            return Err(self.syntax(format_args!("duplicate private name {}", &name[1..])));
+        }
+        scope.declared.push((name.to_owned(), is_static, kind));
+        Ok(())
+    }
+
+    /// Closes a class's private scope; names it does not declare belong to an outer class.
+    fn close_private_scope(&mut self) -> Result<(), Error> {
+        let scope = self.private_scopes.pop().expect("class scope");
+        for name in scope.references {
+            if scope.declared.iter().any(|(declared, _, _)| *declared == name) {
+                continue;
+            }
+            match self.private_scopes.last_mut() {
+                Some(outer) => outer.references.push(name),
+                None => {
+                    return Err(self.syntax(format_args!("private name {} is not defined", &name[1..])));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ends_in_private_member(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Chain(inner) => Self::ends_in_private_member(inner),
+            ExprKind::Member(_, key) | ExprKind::OptionalMember(_, key) => matches!(
+                &key.kind,
+                ExprKind::Literal(Value::String(name)) if name.starts_with('\0')
+            ),
+            _ => false,
+        }
     }
 
     fn module(&mut self) -> Result<Module, Error> {
@@ -1638,6 +1704,9 @@ impl<'a> Parser<'a> {
         {
             return Err(self.syntax("cannot delete an unqualified module identifier"));
         }
+        if matches!(op, Unary::Delete) && Self::ends_in_private_member(&operand) {
+            return Err(self.syntax("private fields cannot be deleted"));
+        }
         let height = operand.height;
         Expr::enclosing(ExprKind::Unary(op, Box::new(operand)), height)
     }
@@ -1686,6 +1755,7 @@ impl<'a> Parser<'a> {
                             key
                         } else if self.peek() == Tag::PrivateName {
                             let name = self.take_text();
+                            self.private_reference(&format!("\0{name}"))?;
                             Expr::leaf(ExprKind::Literal(Value::String(format!("\0{name}"))))
                         } else {
                             Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
@@ -1710,6 +1780,7 @@ impl<'a> Parser<'a> {
                     let key = if self.eat(Tag::Dot) {
                         if self.peek() == Tag::PrivateName {
                             let name = self.take_text();
+                            self.private_reference(&format!("\0{name}"))?;
                             Expr::leaf(ExprKind::Literal(Value::String(format!("\0{name}"))))
                         } else {
                             Expr::leaf(ExprKind::Literal(Value::String(self.property_name()?)))
@@ -1835,6 +1906,7 @@ impl<'a> Parser<'a> {
             }
             Tag::PrivateName if self.peek_offset(1) == Tag::In => {
                 let name = self.take_text();
+                self.private_reference(&format!("\0{name}"))?;
                 ExprKind::Literal(Value::String(format!("\0{name}")))
             }
             Tag::Reserved if self.word_is_reserved("class") => {
@@ -2242,6 +2314,22 @@ strict: true,
         };
         let derived = superclass.is_some();
         self.expect(Tag::LeftBrace)?;
+        self.private_scopes.push(PrivateScope::default());
+        let result = self.class_body(name, superclass, derived);
+        if result.is_ok() {
+            self.close_private_scope()?;
+        } else {
+            self.private_scopes.pop();
+        }
+        result
+    }
+
+    fn class_body(
+        &mut self,
+        name: Option<String>,
+        superclass: Option<Expr>,
+        derived: bool,
+    ) -> Result<Rc<Class>, Error> {
         let mut constructor = None;
         let mut members = Vec::new();
         while self.peek() != Tag::RightBrace {
@@ -2300,6 +2388,16 @@ strict: true,
             }
             let generator = accessor.is_none() && self.eat(Tag::Star);
             let key = self.class_member_key()?;
+            if let PropKey::Name(private) = &key {
+                if private.starts_with('\0') {
+                    let kind = match accessor {
+                        Some(true) => 1,
+                        Some(false) => 2,
+                        None => 4,
+                    };
+                    self.declare_private(private, is_static, kind)?;
+                }
+            }
             let is_constructor = !is_static
                 && accessor.is_none()
                 && !asynchronous
