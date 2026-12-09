@@ -3,6 +3,8 @@ mod css;
 mod dom;
 mod flex;
 mod forms;
+mod gl_buffer;
+mod gl_program;
 mod grid;
 mod html;
 mod mse;
@@ -13,6 +15,7 @@ mod svg;
 mod table;
 mod values;
 mod video;
+mod webgl;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -95,9 +98,9 @@ pub struct RenderDocument {
 }
 
 #[derive(Default)]
-pub(super) struct ModuleGraph {
-    pub(super) sources: HashMap<String, String>,
-    pub(super) edges: HashMap<String, HashMap<String, String>>,
+pub struct ModuleGraph {
+    pub sources: HashMap<String, String>,
+    pub edges: HashMap<String, HashMap<String, String>>,
 }
 
 impl ModuleGraph {
@@ -360,7 +363,7 @@ impl RenderDocument {
             .map_or_else(Vec::new, script::ScriptState::drain_websocket_commands)
     }
 
-    pub fn drain_module_imports(&mut self) -> Vec<crate::js::DynamicImportRequest> {
+    pub fn drain_module_imports(&mut self) -> Vec<gust_js::DynamicImportRequest> {
         self.script_state
             .as_mut()
             .map_or_else(Vec::new, script::ScriptState::take_dynamic_imports)

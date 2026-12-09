@@ -2051,7 +2051,7 @@ fn apply(value: Value, style: &mut Style, viewport: (f64, f64)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::html::parse;
+    use crate::html::parse;
 
     fn style_of(page: &str, tag: &str) -> Style {
         let nodes = parse(page).unwrap();

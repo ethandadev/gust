@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 gust-js = { path = "../gust-js" }
+gust-render = { path = "../gust-render" }
 
 [lints]
 workspace = true

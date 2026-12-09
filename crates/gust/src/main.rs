@@ -1,16 +1,13 @@
 mod apple;
 mod downloads;
 mod ext;
-mod gl_buffer;
-mod gl_program;
 
 mod net;
 
-mod render;
 mod socket;
-mod webgl;
 
 use gust_js as js;
+use gust_render as render;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::Path;

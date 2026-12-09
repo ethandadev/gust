@@ -1,4 +1,4 @@
-use crate::js::Value;
+use gust_js::Value;
 
 pub(super) const CONTEXT: u64 = 1 << 39;
 pub(super) const FILL_RECT: u64 = 59;

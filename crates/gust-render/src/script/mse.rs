@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::render::mse::{ReadyState, SourceBuffer, SourceBufferError};
+use crate::mse::{ReadyState, SourceBuffer, SourceBufferError};
 
 pub(super) const CONSTRUCTOR: u64 = 70;
 pub(super) const BUFFER_CONSTRUCTOR: u64 = 71;

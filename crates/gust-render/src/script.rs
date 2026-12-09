@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::dom::{Document, NodeId, PageScript};
 use super::html::Kind;
-use crate::js::{Host, Realm, Value};
+use gust_js::{Host, Realm, Value};
 
 const WEBGL: u64 = 1 << 40;
 const GL_OBJECT: u64 = 1 << 48;
@@ -242,7 +242,7 @@ pub(super) fn run_with_modules(
 }
 
 impl ScriptState {
-    pub fn take_dynamic_imports(&mut self) -> Vec<crate::js::DynamicImportRequest> {
+    pub fn take_dynamic_imports(&mut self) -> Vec<gust_js::DynamicImportRequest> {
         self.realm.take_dynamic_import_requests()
     }
 
@@ -540,8 +540,8 @@ fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut
 }
 
 impl Host for DocumentHost<'_> {
-    fn trusted_property_sink(&self, object: u64, name: &str) -> Option<crate::js::TrustedType> {
-        use crate::js::TrustedType;
+    fn trusted_property_sink(&self, object: u64, name: &str) -> Option<gust_js::TrustedType> {
+        use gust_js::TrustedType;
         if object >= CHILDREN {
             return None;
         }
@@ -559,8 +559,8 @@ impl Host for DocumentHost<'_> {
         function: u64,
         receiver: &Value,
         args: &[Value],
-    ) -> Option<(usize, crate::js::TrustedType)> {
-        use crate::js::TrustedType;
+    ) -> Option<(usize, gust_js::TrustedType)> {
+        use gust_js::TrustedType;
         let Value::HostObject(object) = receiver else {
             return None;
         };

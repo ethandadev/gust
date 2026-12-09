@@ -777,7 +777,7 @@ impl Compound<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::html::parse;
+    use crate::html::parse;
 
     #[test]
     fn combinators_follow_element_and_document_order() {

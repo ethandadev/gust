@@ -299,7 +299,7 @@ mod tests {
     fn fixed_boxes_stay_in_the_viewport_while_the_page_scrolls() {
         let html = "<body style='margin:0'><div style='height:900px'></div>\
                     <div style='position:fixed;right:0;bottom:0;width:20px;height:20px;background:red'></div>";
-        let document = crate::render::RenderDocument::new(html.as_bytes(), false).unwrap();
+        let document = crate::RenderDocument::new(html.as_bytes(), false).unwrap();
         for scroll in [0.0, 300.0] {
             let frame = document.paint_at(200, 200, 1.0, scroll).unwrap();
             assert_eq!(pixel(&frame, 190, 190), RED, "scroll {scroll}");

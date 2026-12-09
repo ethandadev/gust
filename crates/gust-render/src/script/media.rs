@@ -1,4 +1,4 @@
-use crate::js::Value;
+use gust_js::Value;
 
 pub(super) const MEDIA_CTOR: u64 = 61;
 pub(super) const VIDEO_CTOR: u64 = 62;

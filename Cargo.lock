@@ -7,8 +7,16 @@ name = "gust"
 version = "0.1.0"
 dependencies = [
  "gust-js",
+ "gust-render",
 ]
 
 [[package]]
 name = "gust-js"
 version = "0.1.0"
+
+[[package]]
+name = "gust-render"
+version = "0.1.0"
+dependencies = [
+ "gust-js",
+]
