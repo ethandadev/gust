@@ -102,6 +102,7 @@ pub struct RenderDocument {
     display_list: RefCell<Option<DisplayList>>,
     media_restricted: bool,
     dark: Cell<bool>,
+    page: script::PageInfo,
 }
 
 #[derive(Default)]
@@ -181,7 +182,25 @@ impl RenderDocument {
             display_list: RefCell::new(None),
             media_restricted: has_meta_csp,
             dark: Cell::new(false),
+            page: script::PageInfo::default(),
         })
+    }
+
+    /// Tells scripts where the document came from (`location`, `document.URL`, relative URL
+    /// resolution). Call before `run_scripts`; defaults to `about:blank`.
+    pub fn set_document_url(&mut self, url: &str) {
+        self.page.url = url.to_owned();
+    }
+
+    /// The `navigator.userAgent` string scripts see.
+    pub fn set_user_agent(&mut self, user_agent: &str) {
+        self.page.user_agent = user_agent.to_owned();
+    }
+
+    /// The viewport size in CSS pixels and the device pixel ratio scripts see.
+    pub fn set_script_viewport(&mut self, width: f64, height: f64, scale: f64) {
+        self.page.viewport = (width, height);
+        self.page.scale = scale;
     }
 
     pub fn external_stylesheets(&self) -> impl Iterator<Item = (usize, &str)> {
@@ -292,6 +311,7 @@ impl RenderDocument {
                 &mut self.document,
                 scripts,
                 std::mem::take(&mut self.modules),
+                self.page.clone(),
             );
             self.script_state = Some(state);
             self.script_errors = errors;

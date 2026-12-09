@@ -1,16 +1,20 @@
 mod canvas2d;
+mod classes;
 mod media;
 mod mse;
+mod native;
+mod prelude;
 mod websocket;
 
 pub use media::{VideoPlaybackEvent, VideoPlaybackState};
 pub use websocket::{WebSocketCommand, WebSocketEvent};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::dom::{Document, NodeId, PageScript};
 use super::html::Kind;
+use classes::class_name;
 use gust_js::{Host, Realm, Value};
 
 const WEBGL: u64 = 1 << 40;
@@ -20,6 +24,10 @@ const CONSOLE: u64 = WINDOW + 1;
 const NAVIGATOR: u64 = WINDOW + 2;
 const LANGUAGES: u64 = WINDOW + 3;
 const MEDIA_PROTOTYPE: u64 = WINDOW + 4;
+/// The `__gust` object the page-facing JavaScript library uses to reach the host.
+const NATIVE: u64 = WINDOW + 5;
+/// Function ids of the natives behind `NATIVE`, one per entry of `native::NATIVES`.
+const NATIVE_FN: u64 = 1 << 41;
 const EVENT_START: u64 = WINDOW + 4096;
 const CHILDREN: u64 = 1 << 32;
 const CHILD_NODES: u64 = 1 << 33;
@@ -85,12 +93,12 @@ const DOCUMENT_CTOR: u64 = 54;
 const TEXT_CTOR: u64 = 55;
 
 const MAX_RETAINED_NODES: usize = 100_000;
-const MAX_EXPANDOS: usize = 4096;
+const MAX_EXPANDOS: usize = 16_384;
 const MAX_CLICK_EVENTS: usize = 4096;
 const MAX_MEDIA_EVENTS: usize = 4096;
 const MAX_MEDIA_TIME_UPDATES: usize = 65_536;
 const MAX_LISTENERS: usize = 4096;
-const MAX_TIMERS: usize = 1024;
+const MAX_TIMERS: usize = 8192;
 
 pub struct ScriptState {
     realm: Realm,
@@ -144,17 +152,57 @@ struct HostState {
     sockets: websocket::Sockets,
     mse: mse::Sources,
     video_playback: HashMap<NodeId, VideoPlaybackState>,
+    /// JavaScript implementations of host methods, by member name and host class.
+    js_methods: HashMap<String, Vec<(&'static str, Value)>>,
+    /// JavaScript functions Rust calls back into, by name.
+    entries: HashMap<String, Value>,
+    /// True while the page-facing library may still use the `__gust` object.
+    native_open: bool,
+    /// Event types some listener was registered for.
+    listener_types: HashSet<String>,
+    console: Vec<(String, String)>,
+    pending_errors: Vec<String>,
+    time_origin: Instant,
+    /// JavaScript prototype objects of host classes, as `Class.prototype`.
+    protos: HashMap<&'static str, Value>,
+    page: PageInfo,
+}
+
+/// What the embedder tells scripts about the page they run in.
+#[derive(Clone, Debug)]
+pub struct PageInfo {
+    pub url: String,
+    pub user_agent: String,
+    pub viewport: (f64, f64),
+    pub scale: f64,
+}
+
+impl Default for PageInfo {
+    fn default() -> Self {
+        Self {
+            url: "about:blank".to_owned(),
+            user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Gust/0.1 Safari/605.1.15".to_owned(),
+            viewport: (1280.0, 800.0),
+            scale: 1.0,
+        }
+    }
 }
 
 #[cfg(test)]
 fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, Vec<String>) {
-    run_with_modules(document, sources, super::ModuleGraph::default())
+    run_with_modules(
+        document,
+        sources,
+        super::ModuleGraph::default(),
+        PageInfo::default(),
+    )
 }
 
 pub(super) fn run_with_modules(
     document: &mut Document,
     sources: Vec<PageScript>,
     modules: super::ModuleGraph,
+    page: PageInfo,
 ) -> (ScriptState, Vec<String>) {
     let mut state = ScriptState {
         realm: Realm::new(),
@@ -179,6 +227,15 @@ pub(super) fn run_with_modules(
             sockets: websocket::Sockets::default(),
             mse: mse::Sources::default(),
             video_playback: HashMap::new(),
+            js_methods: HashMap::new(),
+            entries: HashMap::new(),
+            native_open: true,
+            listener_types: HashSet::new(),
+            console: Vec::new(),
+            pending_errors: Vec::new(),
+            time_origin: Instant::now(),
+            protos: HashMap::new(),
+            page,
         },
     };
     let mut host = DocumentHost {
@@ -186,6 +243,9 @@ pub(super) fn run_with_modules(
         state: &mut state.host,
     };
     let mut errors = Vec::new();
+    if !sources.is_empty() {
+        prelude::load(&mut state.realm, &mut host, &mut errors);
+    }
     for (index, script) in sources.into_iter().enumerate() {
         let result = match script {
             PageScript::Inline(source) => state.realm.eval(&source, &mut host).map(|_| ()),
@@ -327,10 +387,7 @@ impl ScriptState {
     }
 
     pub fn has_click_handlers(&self) -> bool {
-        self.host
-            .listeners
-            .iter()
-            .any(|listener| listener.name == "click")
+        self.host.listener_types.contains("click")
             || self.host.expandos.iter().any(|((_, name), value)| {
                 name == "onclick" && matches!(value, Value::Object(_) | Value::HostFunction(_))
             })
@@ -355,11 +412,7 @@ impl ScriptState {
         if let Some(event) = event {
             let name = event.name();
             let handler = format!("on{name}");
-            if self
-                .host
-                .listeners
-                .iter()
-                .any(|listener| listener.name == name)
+            if self.host.listener_types.contains(name)
                 || self.host.expandos.contains_key(&(target as u64, handler))
             {
                 return (true, self.dispatch_event(document, target, name, true).1);
@@ -392,69 +445,37 @@ impl ScriptState {
             "timeupdate" => (&mut self.host.media_time_updates, MAX_MEDIA_TIME_UPDATES),
             _ => (&mut self.host.media_events, MAX_MEDIA_EVENTS),
         };
-        // JavaScript can retain event handles beyond the callback.
         // Time updates have their own budget so playback and click events stay available.
         if *count >= limit {
             return (false, Vec::new());
         }
         *count += 1;
-        let target = target as u64;
-        let mut ancestors = Vec::new();
-        let mut parent = document.node(target as NodeId).and_then(|node| node.parent);
-        while let Some(id) = parent {
-            ancestors.push(id as u64);
-            parent = document.node(id).and_then(|node| node.parent);
-        }
-        if ancestors.last() == Some(&0) {
-            ancestors.push(WINDOW);
-        }
-        let index = self.host.events.len();
-        self.host.events.push(Event {
-            name,
-            target,
-            current: None,
-            phase: 0,
-            trusted,
-            cancelled: false,
-            stopped: false,
-            immediate: false,
-        });
+        let Some(entry) = self.host.entries.get("dispatch").cloned() else {
+            return (false, Vec::new());
+        };
         let mut host = DocumentHost {
             document,
             state: &mut self.host,
         };
-        let mut dispatch = DomDispatch {
-            index,
-            runtime: &mut self.realm,
-            errors: Vec::new(),
+        let mut errors = Vec::new();
+        let cancelled = match self.realm.call(
+            entry,
+            Value::Undefined,
+            &[
+                Value::HostObject(target as u64),
+                Value::String(name.into()),
+                Value::Bool(trusted),
+            ],
+            &mut host,
+        ) {
+            Ok(value) => value == Value::Bool(true),
+            Err(error) => {
+                errors.push(error.to_string());
+                false
+            }
         };
-
-        for &ancestor in ancestors.iter().rev() {
-            dispatch.invoke(&mut host, ancestor, 1, true);
-            if host.state.events[index].stopped {
-                break;
-            }
-        }
-        if !host.state.events[index].stopped {
-            dispatch.invoke(&mut host, target, 2, true);
-            if !host.state.events[index].immediate {
-                dispatch.invoke(&mut host, target, 2, false);
-            }
-        }
-        if name == "click" && !host.state.events[index].stopped {
-            for ancestor in ancestors {
-                dispatch.invoke(&mut host, ancestor, 3, false);
-                if host.state.events[index].stopped {
-                    break;
-                }
-            }
-        }
-        let event = &mut host.state.events[index];
-        event.phase = 0;
-        event.current = None;
-        let cancelled = event.cancelled;
-        flush_microtasks(dispatch.runtime, &mut host, &mut dispatch.errors);
-        (cancelled, dispatch.errors)
+        flush_microtasks(&mut self.realm, &mut host, &mut errors);
+        (cancelled, errors)
     }
 }
 
@@ -537,6 +558,7 @@ fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut
             .map(|error| error.to_string()),
     );
     mse::checkpoint(realm, host, errors);
+    errors.append(&mut host.state.pending_errors);
 }
 
 impl Host for DocumentHost<'_> {
@@ -600,7 +622,27 @@ impl Host for DocumentHost<'_> {
             websocket::CONSTRUCTOR => websocket::constant(name),
             media::MEDIA_CTOR if name == "prototype" => Value::HostObject(MEDIA_PROTOTYPE),
             media::MEDIA_CTOR..=media::AUDIO_CTOR => media::constant(name),
-            _ => mse::get_function(function, name),
+            NODE_CTOR if name != "prototype" => node_constant(name),
+            _ => {
+                let class = match function {
+                    NODE_CTOR => Some("Node"),
+                    ELEMENT_CTOR => Some("Element"),
+                    HTML_ELEMENT_CTOR => Some("HTMLElement"),
+                    IFRAME_CTOR => Some("HTMLIFrameElement"),
+                    DOCUMENT_CTOR => Some("Document"),
+                    TEXT_CTOR => Some("Text"),
+                    other => classes::constructor_class(other),
+                };
+                match class.zip((name == "prototype").then_some(())) {
+                    Some((class, ())) => self
+                        .state
+                        .protos
+                        .get(class)
+                        .cloned()
+                        .unwrap_or(Value::Undefined),
+                    None => mse::get_function(function, name),
+                }
+            }
         })
     }
 
@@ -613,29 +655,37 @@ impl Host for DocumentHost<'_> {
                 matches!(value, Value::HostObject(id) if self.state.sockets.id(*id).is_some()),
             ));
         }
-        if !(NODE_CTOR..=TEXT_CTOR).contains(&constructor)
-            && !(media::MEDIA_CTOR..=media::AUDIO_CTOR).contains(&constructor)
-        {
-            return Ok(None);
-        }
+        let class = match constructor {
+            NODE_CTOR => "Node",
+            ELEMENT_CTOR => "Element",
+            HTML_ELEMENT_CTOR => "HTMLElement",
+            IFRAME_CTOR => "HTMLIFrameElement",
+            DOCUMENT_CTOR => "Document",
+            TEXT_CTOR => "Text",
+            media::MEDIA_CTOR => "HTMLMediaElement",
+            media::VIDEO_CTOR => "HTMLVideoElement",
+            media::AUDIO_CTOR => "HTMLAudioElement",
+            other => match classes::constructor_class(other) {
+                Some(class) => class,
+                None => return Ok(None),
+            },
+        };
         let node = match value {
             Value::HostObject(id) if *id < CHILDREN => self.document.node(*id as NodeId),
             _ => None,
         };
-        Ok(Some(node.is_some_and(|node| match constructor {
-            NODE_CTOR => true,
-            ELEMENT_CTOR | HTML_ELEMENT_CTOR => matches!(node.kind, Kind::Element { .. }),
-            IFRAME_CTOR => node.name() == "iframe",
-            media::MEDIA_CTOR => media::is_media_element(node.name()),
-            media::VIDEO_CTOR => node.name() == "video",
-            media::AUDIO_CTOR => node.name() == "audio",
-            DOCUMENT_CTOR => matches!(node.kind, Kind::Root),
-            TEXT_CTOR => matches!(node.kind, Kind::Text(_)),
-            _ => false,
+        Ok(Some(node.is_some_and(|node| {
+            classes::node_is(&node.kind, node.name(), class)
         })))
     }
 
     fn get_global(&mut self, name: &str) -> Result<Option<Value>, String> {
+        if name == "__gust" {
+            return Ok(self.state.native_open.then_some(Value::HostObject(NATIVE)));
+        }
+        if let Some(value) = self.state.expandos.get(&(WINDOW, name.to_owned())) {
+            return Ok(Some(value.clone()));
+        }
         if let Some(constructor) = dom_constructor(name) {
             return Ok(Some(Value::HostFunction(constructor)));
         }
@@ -659,6 +709,12 @@ impl Host for DocumentHost<'_> {
     fn get(&mut self, object: u64, name: &str) -> Result<Value, String> {
         if let Some(value) = self.state.expandos.get(&(object, name.to_owned())) {
             return Ok(value.clone());
+        }
+        if object == NATIVE {
+            return native::lookup(name).ok_or_else(|| format!("Unknown native function {name}"));
+        }
+        if let Some(method) = self.js_method(object, name) {
+            return Ok(method);
         }
         if object == WINDOW {
             if let Some(constructor) = dom_constructor(name) {
@@ -1010,11 +1066,15 @@ impl Host for DocumentHost<'_> {
     }
 
     fn call(&mut self, method: u64, receiver: Value, args: &[Value]) -> Result<Value, String> {
+        if (NATIVE_FN..NATIVE_FN + native::NATIVES.len() as u64).contains(&method) {
+            return native::call(self, method, args);
+        }
         if mse::handles_method(method) {
             return self.state.mse.call(method, receiver, args);
         }
         if (NODE_CTOR..=TEXT_CTOR).contains(&method)
             || (media::MEDIA_CTOR..=media::AUDIO_CTOR).contains(&method)
+            || classes::constructor_class(method).is_some()
             || method == websocket::CONSTRUCTOR
         {
             return Err("Illegal constructor".into());
@@ -1310,6 +1370,34 @@ impl Host for DocumentHost<'_> {
 }
 
 impl DocumentHost<'_> {
+    /// Classes of a host object, most specific first, ending with empty strings.
+    fn host_classes(&self, object: u64) -> [&'static str; 6] {
+        if object == WINDOW {
+            return ["Window", "EventTarget", "", "", "", ""];
+        }
+        if object < CHILDREN {
+            if let Some(node) = self.document.node(object as NodeId) {
+                return classes::chain(&node.kind, node.name());
+            }
+        }
+        [""; 6]
+    }
+
+    /// A method written in JavaScript for this host object, if the library registered one.
+    fn js_method(&self, object: u64, name: &str) -> Option<Value> {
+        let candidates = self.state.js_methods.get(name)?;
+        let classes = self.host_classes(object);
+        classes
+            .iter()
+            .take_while(|class| !class.is_empty())
+            .find_map(|class| {
+                candidates
+                    .iter()
+                    .find(|(candidate, _)| candidate == class)
+                    .map(|(_, function)| function.clone())
+            })
+    }
+
     fn call_buffer(&mut self, method: u64, receiver: u64, args: &[Value]) -> Result<Value, String> {
         let context = receiver
             .checked_sub(WEBGL)
@@ -1825,6 +1913,28 @@ impl DocumentHost<'_> {
     }
 }
 
+fn node_constant(name: &str) -> Value {
+    let number = match name {
+        "ELEMENT_NODE" => 1.0,
+        "ATTRIBUTE_NODE" => 2.0,
+        "TEXT_NODE" => 3.0,
+        "CDATA_SECTION_NODE" => 4.0,
+        "PROCESSING_INSTRUCTION_NODE" => 7.0,
+        "COMMENT_NODE" => 8.0,
+        "DOCUMENT_NODE" => 9.0,
+        "DOCUMENT_TYPE_NODE" => 10.0,
+        "DOCUMENT_FRAGMENT_NODE" => 11.0,
+        "DOCUMENT_POSITION_DISCONNECTED" => 1.0,
+        "DOCUMENT_POSITION_PRECEDING" => 2.0,
+        "DOCUMENT_POSITION_FOLLOWING" => 4.0,
+        "DOCUMENT_POSITION_CONTAINS" => 8.0,
+        "DOCUMENT_POSITION_CONTAINED_BY" => 16.0,
+        "DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC" => 32.0,
+        _ => return Value::Undefined,
+    };
+    Value::Number(number)
+}
+
 fn dom_constructor(name: &str) -> Option<u64> {
     match name {
         "Node" => Some(NODE_CTOR),
@@ -1840,8 +1950,17 @@ fn dom_constructor(name: &str) -> Option<u64> {
         "MediaSource" => Some(mse::CONSTRUCTOR),
         "SourceBuffer" => Some(mse::BUFFER_CONSTRUCTOR),
         "URL" => Some(mse::URL),
-        _ => None,
+        _ => classes::constructor(name),
     }
+}
+
+/// Fills `bytes` from the operating system's random number generator.
+fn fill_random(bytes: &mut [u8]) {
+    unsafe extern "C" {
+        fn arc4random_buf(buffer: *mut std::ffi::c_void, length: usize);
+    }
+    // SAFETY: the pointer and length describe the live, writable slice `bytes`.
+    unsafe { arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
 }
 
 fn style_property(name: &str) -> Option<String> {
@@ -1980,6 +2099,13 @@ fn canvas_dimension(node: &super::html::Node, name: &str, default: u32) -> u32 {
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(default)
 }
+
+#[cfg(test)]
+mod library_tests;
+#[cfg(test)]
+mod tests_blob;
+#[cfg(test)]
+mod tests_url;
 
 #[cfg(test)]
 mod tests {
