@@ -193,7 +193,27 @@ pub(super) const NATIVES: &[(&str, NativeFn)] = &[
     ("noteListener", note_listener),
     ("classNames", class_names),
     ("pageInfo", page_info),
+    ("netSend", super::net::send),
+    ("netSendBytes", needs_buffer),
+    ("netAbort", super::net::abort),
+    ("netBody", super::net::body),
+    ("netBodySize", super::net::body_size),
+    ("netRelease", super::net::release),
 ];
+
+/// Placeholder for natives whose first argument must be a buffer: the interpreter routes
+/// those calls through `call_with_buffer_source`, so reaching this means it was not one.
+fn needs_buffer(_: &mut DocumentHost<'_>, _: &[Value]) -> Result<Value, String> {
+    Err("TypeError: expected an ArrayBuffer or typed array".into())
+}
+
+/// The function id of a native by name.
+pub(super) fn function(name: &str) -> u64 {
+    NATIVES
+        .iter()
+        .position(|(candidate, _)| *candidate == name)
+        .map_or(0, |index| NATIVE_FN + index as u64)
+}
 
 pub(super) fn lookup(name: &str) -> Option<Value> {
     // The media-source URL object: `URL.createObjectURL` for MediaSource objects stays native.

@@ -3,10 +3,12 @@ mod classes;
 mod media;
 mod mse;
 mod native;
+mod net;
 mod prelude;
 mod websocket;
 
 pub use media::{VideoPlaybackEvent, VideoPlaybackState};
+pub use net::{NetRequest, NetResponse};
 pub use websocket::{WebSocketCommand, WebSocketEvent};
 
 use std::collections::{HashMap, HashSet};
@@ -166,6 +168,7 @@ struct HostState {
     /// JavaScript prototype objects of host classes, as `Class.prototype`.
     protos: HashMap<&'static str, Value>,
     page: PageInfo,
+    net: net::NetState,
 }
 
 /// What the embedder tells scripts about the page they run in.
@@ -236,6 +239,7 @@ pub(super) fn run_with_modules(
             time_origin: Instant::now(),
             protos: HashMap::new(),
             page,
+            net: net::NetState::default(),
         },
     };
     let mut host = DocumentHost {
@@ -548,6 +552,32 @@ impl DomDispatch<'_> {
 struct DocumentHost<'a> {
     document: &'a mut Document,
     state: &'a mut HostState,
+}
+
+/// Calls a library entry point (`__gust.entry`) and settles the microtasks it started.
+fn call_entry(
+    state: &mut ScriptState,
+    document: &mut Document,
+    name: &str,
+    args: &[Value],
+) -> (Value, Vec<String>) {
+    let Some(entry) = state.host.entries.get(name).cloned() else {
+        return (Value::Undefined, Vec::new());
+    };
+    let mut host = DocumentHost {
+        document,
+        state: &mut state.host,
+    };
+    let mut errors = Vec::new();
+    let value = match state.realm.call(entry, Value::Undefined, args, &mut host) {
+        Ok(value) => value,
+        Err(error) => {
+            errors.push(error.to_string());
+            Value::Undefined
+        }
+    };
+    flush_microtasks(&mut state.realm, &mut host, &mut errors);
+    (value, errors)
 }
 
 fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut Vec<String>) {
@@ -1049,18 +1079,21 @@ impl Host for DocumentHost<'_> {
     }
 
     fn buffer_source_argument(&self, method: u64) -> Option<usize> {
-        (method == mse::APPEND_BUFFER).then_some(0)
+        (method == mse::APPEND_BUFFER || method == native::function("netSendBytes")).then_some(0)
     }
 
     fn call_with_buffer_source(
         &mut self,
         method: u64,
         receiver: Value,
-        _args: &[Value],
+        args: &[Value],
         bytes: Vec<u8>,
     ) -> Result<Value, String> {
         if method == mse::APPEND_BUFFER {
             return self.state.mse.append(receiver, &bytes);
+        }
+        if method == native::function("netSendBytes") {
+            return net::send_with_body(self, args, bytes);
         }
         Err("Invalid buffer source method".into())
     }
@@ -2104,6 +2137,8 @@ fn canvas_dimension(node: &super::html::Node, name: &str, default: u32) -> u32 {
 mod library_tests;
 #[cfg(test)]
 mod tests_blob;
+#[cfg(test)]
+mod tests_net;
 #[cfg(test)]
 mod tests_url;
 

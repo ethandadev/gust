@@ -36,7 +36,10 @@ use forms::{input_kind, InputKind};
 use html::{Kind, Node};
 
 pub use forms::{FormMethod, FormSubmission};
-pub use script::{VideoPlaybackEvent, VideoPlaybackState, WebSocketCommand, WebSocketEvent};
+pub use script::{
+    NetRequest, NetResponse, VideoPlaybackEvent, VideoPlaybackState, WebSocketCommand,
+    WebSocketEvent,
+};
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_PAINT_ITEMS: usize = 100_000;
@@ -388,6 +391,41 @@ impl RenderDocument {
         self.script_state
             .as_mut()
             .map_or_else(Vec::new, script::ScriptState::drain_websocket_commands)
+    }
+
+    /// Network requests the page started (`fetch`, `XMLHttpRequest`, beacons) since the last
+    /// call. Answer each with [`RenderDocument::complete_net_request`].
+    pub fn take_net_requests(&mut self) -> Vec<NetRequest> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_net_requests)
+    }
+
+    /// Ids of requests the page abandoned (abort, timeout) after they were taken.
+    pub fn take_net_aborts(&mut self) -> Vec<u32> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_net_aborts)
+    }
+
+    /// Delivers a request's outcome (a response, or a network error message) to the page.
+    pub fn complete_net_request(&mut self, id: u32, outcome: Result<NetResponse, String>) {
+        if let Some(state) = &mut self.script_state {
+            for error in state.complete_net_request(&mut self.document, id, outcome) {
+                eprintln!("page request: {error}");
+            }
+            self.display_list.get_mut().take();
+        }
+    }
+
+    /// Reports download progress of a request still in flight.
+    pub fn progress_net_request(&mut self, id: u32, loaded: u64, total: u64) {
+        if let Some(state) = &mut self.script_state {
+            for error in state.progress_net_request(&mut self.document, id, loaded, total) {
+                eprintln!("page request: {error}");
+            }
+            self.display_list.get_mut().take();
+        }
     }
 
     pub fn drain_module_imports(&mut self) -> Vec<gust_js::DynamicImportRequest> {
