@@ -2666,6 +2666,24 @@ strict: true,
 
     fn number(&self, token: &Token) -> Result<f64, Error> {
         let text = &self.source[token.start..token.end];
+        let cleaned;
+        let text = if text.contains('_') {
+            cleaned = text.replace('_', "");
+            cleaned.as_str()
+        } else {
+            text
+        };
+        let bytes = text.as_bytes();
+        if bytes.len() > 1 && bytes[0] == b'0' && bytes[1].is_ascii_digit() {
+            if self.strict {
+                return Err(Error::syntax(token.start, "legacy numeric literals are not allowed in strict mode"));
+            }
+            if bytes.iter().all(|b| *b < b'8') {
+                return Ok(text.chars().fold(0.0, |result, ch| {
+                    result * 8.0 + f64::from(ch.to_digit(8).expect("octal digit"))
+                }));
+            }
+        }
         let radix = match text.as_bytes().get(..2) {
             Some(b"0x" | b"0X") => Some(16),
             Some(b"0b" | b"0B") => Some(2),

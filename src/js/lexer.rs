@@ -486,25 +486,46 @@ impl Lexer<'_> {
         };
         if let Some(radix) = radix {
             self.cursor += 2;
-            let digits = self.cursor;
-            self.consume_while(|ch| ch.is_digit(radix));
-            if self.cursor == digits {
+            if self.digits(start, radix)? == 0 {
                 return Err(Error::syntax(start, "expected digits after numeric prefix"));
             }
         } else {
-            self.consume_while(|ch| ch.is_ascii_digit());
+            let bytes = self.source.as_bytes();
+            let legacy = bytes.get(start) == Some(&b'0')
+                && bytes.get(start + 1).is_some_and(u8::is_ascii_digit);
+            if legacy {
+                // Legacy octal (`017`) and non-octal decimal (`089`) literals: no separators.
+                self.consume_while(|ch| ch.is_ascii_digit());
+                if self.peek() == Some('_') {
+                    return Err(Error::syntax(start, "numeric separator in a legacy literal"));
+                }
+                if self.source[start..self.cursor].bytes().all(|b| b < b'8') {
+                    if matches!(self.peek(), Some('.' | 'e' | 'E')) {
+                        return Err(Error::syntax(start, "invalid legacy octal literal"));
+                    }
+                    if self.peek().is_some_and(identifier_part) {
+                        return Err(Error::syntax(start, "invalid numeric literal"));
+                    }
+                    return Ok(());
+                }
+            } else if bytes.get(start) == Some(&b'0') && bytes.get(start + 1) == Some(&b'_') {
+                return Err(Error::syntax(start, "invalid numeric separator"));
+            } else {
+                self.digits(start, 10)?;
+            }
             if self.peek() == Some('.') {
                 self.advance();
-                self.consume_while(|ch| ch.is_ascii_digit());
+                if self.peek() == Some('_') {
+                    return Err(Error::syntax(start, "invalid numeric separator"));
+                }
+                self.digits(start, 10)?;
             }
             if matches!(self.peek(), Some('e' | 'E')) {
                 self.advance();
                 if matches!(self.peek(), Some('+' | '-')) {
                     self.advance();
                 }
-                let digits = self.cursor;
-                self.consume_while(|ch| ch.is_ascii_digit());
-                if self.cursor == digits {
+                if self.digits(start, 10)? == 0 {
                     return Err(Error::syntax(start, "expected exponent digits"));
                 }
             }
@@ -514,6 +535,28 @@ impl Lexer<'_> {
             return Err(Error::syntax(start, "invalid numeric literal"));
         }
         Ok(())
+    }
+
+    /// Consumes digits with `_` separators allowed only between two digits;
+    /// returns how many digits were read.
+    fn digits(&mut self, start: usize, radix: u32) -> Result<usize, Error> {
+        let mut count = 0;
+        loop {
+            match self.peek() {
+                Some(ch) if ch.is_digit(radix) => {
+                    self.advance();
+                    count += 1;
+                }
+                Some('_') => {
+                    let after = self.source[self.cursor + 1..].chars().next();
+                    if count == 0 || !after.is_some_and(|ch| ch.is_digit(radix)) {
+                        return Err(Error::syntax(start, "invalid numeric separator"));
+                    }
+                    self.advance();
+                }
+                _ => return Ok(count),
+            }
+        }
     }
 
     fn punctuation(&mut self, start: usize) -> Result<Tag, Error> {

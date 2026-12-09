@@ -1804,3 +1804,19 @@ out.join('|')
         Value::String("SyntaxError|SyntaxError|SyntaxError|SyntaxError|ok|ok|SyntaxError|SyntaxError|ok|SyntaxError|SyntaxError|SyntaxError|SyntaxError|ok|SyntaxError|ok|SyntaxError|SyntaxError|ok".into())
     );
 }
+
+#[test]
+fn numeric_literals_support_separators_and_legacy_octal() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+function t(src) { try { return String(new Function('return ' + src)()); } catch (e) { return e.name; } }
+out.push(1_000, 0xF_F, 0b1_0, 0o1_7, 1_0.5_5, 1e1_0, .5_5);
+['1_', '1__0', '0_1', '0x_1', '1._5', '1_.5', '1e_1', '1_e1', '0b1_', '017', '019', '08.5', '"use strict"; 017', '010 + 1', '09e1', '07.5', '0.5_1'].forEach(function (s) { out.push(t(s)); });
+out.join('|')
+"#
+        ),
+        Value::String("1000|255|2|15|10.55|10000000000|0.55|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|15|19|8.5|use strict|9|90|SyntaxError|0.51".into())
+    );
+}
