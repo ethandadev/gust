@@ -184,17 +184,25 @@ struct Rule<'a> {
     declarations: Vec<(bool, Value)>,
 }
 
-pub fn compute(nodes: &[Node], viewport: (f64, f64)) -> Vec<Style> {
+pub fn compute<'a>(
+    nodes: &[Node],
+    viewport: (f64, f64),
+    linked_stylesheet: impl Fn(usize) -> Option<&'a str>,
+) -> Vec<Style> {
     let mut rules = Vec::new();
     let mut sheets = Vec::new();
-    for node in preorder(nodes, 0)
-        .map(|id| &nodes[id])
-        .filter(|node| node.name() == "style")
-    {
-        for &child in &node.children {
-            if let Kind::Text(text) = &nodes[child].kind {
-                sheets.push(strip_comments(text));
+    for id in preorder(nodes, 0) {
+        let node = &nodes[id];
+        match node.name() {
+            "style" => {
+                for &child in &node.children {
+                    if let Kind::Text(text) = &nodes[child].kind {
+                        sheets.push(strip_comments(text));
+                    }
+                }
             }
+            "link" => sheets.extend(linked_stylesheet(id).map(strip_comments)),
+            _ => {}
         }
     }
     for sheet in &sheets {
@@ -213,6 +221,9 @@ pub fn compute(nodes: &[Node], viewport: (f64, f64)) -> Vec<Style> {
             ..Style::default()
         };
         if matches!(node.kind, Kind::Text(_)) {
+            if super::input_kind(node) == Some(super::InputKind::Hidden) {
+                style.display = Display::None;
+            }
             styles[index] = style;
             continue;
         }
@@ -256,6 +267,9 @@ pub fn compute(nodes: &[Node], viewport: (f64, f64)) -> Vec<Style> {
         for &value in values() {
             apply(value, &mut style, viewport);
         }
+        if super::input_kind(node) == Some(super::InputKind::Hidden) {
+            style.display = Display::None;
+        }
         styles[index] = style;
     }
     styles
@@ -284,6 +298,22 @@ fn defaults(node: &Node, style: &mut Style) {
             style.text.flags |= 1;
             style.margin[0] = Length::Em(margin);
             style.margin[2] = Length::Em(margin);
+        }
+        "input" | "button" => {
+            style.background = Some(if node.name() == "button" {
+                0xf2f2f2ff
+            } else {
+                0xffffffff
+            });
+            style.padding = [
+                Length::Px(4.0),
+                Length::Px(8.0),
+                Length::Px(4.0),
+                Length::Px(8.0),
+            ];
+            if node.name() == "button" {
+                style.text.align = TextAlign::Center;
+            }
         }
         "p" => {
             style.display = Display::Block;
@@ -542,6 +572,9 @@ fn font(input: &str, result: &mut Vec<Value>) {
             .split_once('/')
             .map_or((part, None), |(size, height)| (size, Some(height)));
         if let Some(size) = size(font_size) {
+            // The font shorthand resets omitted font-style and font-weight.
+            result.push(Value::Bold(false));
+            result.push(Value::Italic(false));
             result.extend(style);
             result.push(Value::Size(size));
             result.push(Value::LineHeight(line_height.and_then(|height| {
@@ -799,12 +832,20 @@ mod tests {
     fn important_declarations_override_normal_inline_styles() {
         let nodes = parse("<style>#target { color: red !important; margin: 3px !important } div { color: blue }</style><div id='target' style='color: blue; margin-left: 9px'></div>").unwrap();
         let index = nodes.iter().position(|n| n.name() == "div").unwrap();
-        let style = compute(&nodes, (800.0, 600.0))[index];
+        let style = compute(&nodes, (800.0, 600.0), |_| None)[index];
         assert_eq!(style.text.color, 0xff0000ff);
         assert_eq!(
             style.margin[3].resolve(0.0, 16.0, (800.0, 600.0)),
             Some(3.0)
         );
+    }
+
+    #[test]
+    fn font_shorthand_resets_inherited_style_and_weight() {
+        let nodes = parse("<div style='font-weight:bold; font-style:italic'><span style='font: 16px sans-serif'>text</span></div>").unwrap();
+        let index = nodes.iter().position(|node| node.name() == "span").unwrap();
+        let style = compute(&nodes, (800.0, 600.0), |_| None)[index];
+        assert_eq!(style.text.flags & 3, 0);
     }
 
     #[test]

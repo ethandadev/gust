@@ -169,6 +169,36 @@ fn nullish_coalescing_short_circuits_and_requires_grouping() {
 }
 
 #[test]
+fn logical_assignment_short_circuits_and_reuses_its_reference() {
+    assert_eq!(
+        evaluate("const zero = 0; const one = 1; (zero &&= absent) === 0 && (one ||= absent) === 1 && (zero ??= absent) === 0"),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate(
+            "let reads = 0; let writes = 0; let keys = 0; let value = null;
+             let object = {};
+             Object.defineProperty(object, 'x', {
+                 get: function () { reads++; return value; },
+                 set: function (next) { writes++; value = next; }
+             });
+             let key = () => { keys++; return 'x'; };
+             let first = (object[key()] ??= 3);
+             let second = (object[key()] &&= false);
+             let third = (object[key()] ||= 7);
+             let fourth = (object[key()] ||= absent);
+             first === 3 && second === false && third === 7 && fourth === 7 &&
+                 value === 7 && reads === 4 && writes === 3 && keys === 4"
+        ),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate("let first = null; let second = 0; first ??= second ||= 5; first + second"),
+        Value::Number(10.0)
+    );
+}
+
+#[test]
 fn evaluates_primitives_conditions_and_updates() {
     assert_eq!(
         evaluate(
@@ -904,4 +934,215 @@ fn string_index_of_and_array_pop() {
 #[test]
 fn string_trim_uses_ecmascript_whitespace() {
     assert_eq!(evaluate("' \\n\\ufeffhello\\u00a0 '.trim() === 'hello' && '\\u0085x\\u0085'.trim() === '\\u0085x\\u0085'"), Value::Bool(true));
+}
+
+#[test]
+fn modules_have_live_bindings_and_share_one_dependency_instance() {
+    let mut realm = Realm::new();
+    realm
+        .eval("let log = ''; let read; let namespace;", &mut ())
+        .unwrap();
+    let mut resolve = |_: &str, name: &str| {
+        let source = match name {
+            "./dep.js" => "log += 'd'; export let counter = 0; export function bump() { counter++; } export default 3;",
+            "./forward.js" => "export {default as value} from './dep.js'; export * from './dep.js';",
+            _ => return Err(format!("missing module {name}")),
+        };
+        Ok((name.into(), source.into()))
+    };
+    realm
+        .evaluate_module(
+            "one",
+            r#"
+        import value, * as dep from './dep.js';
+        import {bump, counter, value as forwarded} from './forward.js';
+        var privateValue = 7;
+        bump();
+        if (this !== undefined || forwarded !== value || dep.counter !== counter) throw 'binding';
+        let assignmentFailed = false;
+        try { counter = 9; } catch (e) { assignmentFailed = true; }
+        if (!assignmentFailed) throw 'writable import';
+        namespace = dep;
+        read = () => counter + privateValue;
+        log += '1';
+    "#,
+            &mut (),
+            &mut resolve,
+        )
+        .unwrap();
+    realm
+        .evaluate_module(
+            "two",
+            r#"
+        import * as dep from './dep.js';
+        import './forward.js';
+        if (dep !== namespace || dep.counter !== 1) throw 'namespace identity';
+        dep.bump();
+        log += '2';
+    "#,
+            &mut (),
+            &mut resolve,
+        )
+        .unwrap();
+    assert_eq!(
+        realm
+            .eval("log + read() + typeof privateValue", &mut ())
+            .unwrap(),
+        Value::String("d129undefined".into())
+    );
+}
+
+#[test]
+fn modules_link_before_side_effects_and_preserve_live_cyclic_exports() {
+    let mut realm = Realm::new();
+    realm.eval("let result = '';", &mut ()).unwrap();
+    let mut resolve = |_: &str, name: &str| {
+        let source = match name {
+            "side" => "result += 'side';",
+            "peer" => "import {make} from 'entry'; export const answer = make();",
+            "entry" => "",
+            "left" => "export const shared = 1;",
+            "right" => "export const shared = 2;",
+            "ambiguous" => "export * from 'left'; export * from 'right';",
+            _ => return Err(format!("no module {name}")),
+        };
+        Ok((name.into(), source.into()))
+    };
+    let error = realm
+        .evaluate_module(
+            "bad",
+            "import 'side'; import {missing} from 'side';",
+            &mut (),
+            &mut resolve,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("does not export missing"));
+    let error = realm
+        .evaluate_module(
+            "bad",
+            "import {shared} from 'ambiguous';",
+            &mut (),
+            &mut resolve,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("ambiguous export shared"));
+    realm.evaluate_module("entry", "import {answer} from 'peer'; export function make() { return 'cycle'; } result += answer;", &mut (), &mut resolve).unwrap();
+    assert_eq!(
+        realm.eval("result", &mut ()).unwrap(),
+        Value::String("cycle".into())
+    );
+}
+
+#[test]
+fn module_cycle_failure_is_cached_for_each_member() {
+    let mut realm = Realm::new();
+    realm.eval("let runs = 0;", &mut ()).unwrap();
+    let mut resolve = |_: &str, name: &str| {
+        let source = if name == "peer" {
+            "import 'entry'; runs++;"
+        } else {
+            ""
+        };
+        Ok((name.into(), source.into()))
+    };
+    let entry = realm
+        .evaluate_module(
+            "entry",
+            "import 'peer'; throw 'cycle failed';",
+            &mut (),
+            &mut resolve,
+        )
+        .unwrap_err();
+    let peer = realm
+        .evaluate_module("peer", "", &mut (), &mut resolve)
+        .unwrap_err();
+    assert_eq!(entry.to_string(), peer.to_string());
+    assert_eq!(realm.eval("runs", &mut ()).unwrap(), Value::Number(1.0));
+}
+
+#[test]
+fn import_meta_uses_the_module_url_and_has_stable_identity() {
+    let mut realm = Realm::new();
+    assert!(realm.eval("import.meta.url", &mut ()).is_err());
+    assert!(super::module_dependencies("import.other").is_err());
+    assert_eq!(
+        super::module_dependencies("import.meta.url; import './dependency.js';").unwrap(),
+        ["./dependency.js"],
+    );
+
+    realm
+        .evaluate_module_with_url(
+            "inline-module:0",
+            "https://example.test/page",
+            r#"
+                import {meta as dependency} from './dependency.js';
+                import.meta.url;
+                const own = import.meta;
+                function readMeta() { return import.meta; }
+                if (own.url !== 'https://example.test/page') throw 'inline URL';
+                if (dependency.url !== 'https://example.test/assets/dependency.js') throw 'dependency URL';
+                if (dependency === own || readMeta() !== own) throw 'metadata identity';
+                if (Object.getPrototypeOf(own) !== null) throw 'metadata prototype';
+                own.url = 'changed';
+                if (readMeta().url !== 'changed') throw 'writable metadata URL';
+                if (!delete own.url || 'url' in own) throw 'configurable metadata URL';
+            "#,
+            &mut (),
+            &mut |importer, specifier| {
+                assert_eq!(importer, "inline-module:0");
+                assert_eq!(specifier, "./dependency.js");
+                Ok((
+                    "https://example.test/assets/dependency.js".into(),
+                    "export const meta = import.meta;".into(),
+                ))
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn module_dependency_discovery_uses_syntax_and_module_evaluation_errors_are_cached() {
+    assert_eq!(
+        super::module_dependencies(r#"/* import 'ignored' */ import {} from './x.js'; export {default} from "./y.js"; const text = "import 'ignored'";"#).unwrap(),
+        ["./x.js", "./y.js"],
+    );
+    assert!(super::module_dependencies("function nested() { import './x.js'; }").is_err());
+    assert!(Realm::new().eval("export let value = 1;", &mut ()).is_err());
+    let mut realm = Realm::new();
+    realm.eval("let count = 0", &mut ()).unwrap();
+    for _ in 0..2 {
+        assert!(realm
+            .evaluate_module(
+                "fail",
+                "count++; throw 'error';",
+                &mut (),
+                &mut |_, _| unreachable!()
+            )
+            .is_err());
+    }
+    assert_eq!(realm.eval("count", &mut ()).unwrap(), Value::Number(1.0));
+}
+
+#[test]
+fn object_method_shorthand_keeps_its_receiver_and_is_not_constructible() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let compute = 3;
+            let object = {
+                base: 4,
+                compute(value) { return this.base + arguments[0] + compute; },
+                'quoted'() { return this; },
+                5() { return this; },
+                default() { return this; }
+            };
+            let threw = false;
+            try { new object.compute(2); } catch (error) { threw = error.name === 'TypeError'; }
+            object.compute(2) === 9 && object.compute.name === 'compute' &&
+                object.compute.prototype === undefined && object.quoted() === object &&
+                object[5]() === object && object.default() === object && threw
+            "#,
+        ),
+        Value::Bool(true)
+    );
 }

@@ -285,6 +285,8 @@ fn parse(kind: ShaderKind, source: &str) -> Result<Compiled, &'static str> {
             }
             let name = t[2];
             if name.starts_with("gl_")
+                || name.starts_with("webgl_")
+                || name.starts_with("_webgl_")
                 || matches!(
                     name,
                     "attribute"
@@ -476,6 +478,26 @@ mod tests {
         s.link_program(p);
         assert_eq!(s.current_executable().unwrap().color, [0., 1., 0., 1.]);
     }
+    #[test]
+    fn rejects_reserved_webgl_attribute_prefixes() {
+        let mut state = ProgramState::default();
+        let vertex = state.create_shader(ShaderKind::Vertex).unwrap();
+        for (name, expected) in [
+            ("webgl_position", false),
+            ("_webgl_position", false),
+            ("position_webgl_", true),
+        ] {
+            let source = format!("attribute vec4 {name}; void main(){{gl_Position={name};}}");
+            assert!(state.shader_source(vertex, &source));
+            assert!(state.compile_shader(vertex));
+            assert_eq!(
+                state.shader_compile_status(vertex),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_unsupported_and_failed_links() {
         let mut s = ProgramState::default();

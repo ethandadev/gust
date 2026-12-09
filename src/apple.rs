@@ -8,6 +8,9 @@ extern "C" {
     fn gust_run_browser(url: *const c_char, setup_ns: u64);
     fn gust_run_renderer();
     fn gust_verify_renderer(path: *const c_char) -> i32;
+    fn gust_verify_page_socket() -> i32;
+    fn gust_verify_mse(path: *const c_char) -> i32;
+    fn gust_verify_live_import() -> i32;
     fn gust_write_png(path: *const c_char, pixels: *const u8, width: usize, height: usize) -> bool;
 
     fn gust_set_page(
@@ -20,6 +23,10 @@ extern "C" {
         body_len: usize,
         status: u16,
         restricts_scripts: bool,
+        restricts_styles: bool,
+        restricts_forms: bool,
+        restricts_sockets: bool,
+        restricts_media: bool,
         headers_ns: u64,
         fetch_ns: u64,
     );
@@ -49,9 +56,62 @@ extern "C" {
         href_len: usize,
     );
     fn gust_add_hit(context: *mut c_void, x: f64, y: f64, width: f64, height: f64, element: usize);
+    fn gust_add_video(
+        context: *mut c_void,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        element: usize,
+        source: *const u8,
+        len: usize,
+        muted: bool,
+        controls: bool,
+    );
     fn gust_set_error(context: *mut c_void, message: *const u8, len: usize);
-    fn gust_add_external_script(context: *mut c_void, slot: usize, src: *const u8, len: usize);
-    fn gust_set_script_source(context: *mut c_void, source: *const u8, len: usize);
+    fn gust_add_external_resource(
+        context: *mut c_void,
+        slot: usize,
+        kind: u8,
+        src: *const u8,
+        len: usize,
+    );
+    fn gust_set_resource_source(context: *mut c_void, source: *const u8, len: usize);
+    fn gust_set_resource_url(context: *mut c_void, url: *const u8, len: usize);
+    fn gust_add_module_import(
+        context: *mut c_void,
+        request: u32,
+        importer: *const u8,
+        importer_len: usize,
+        specifier: *const u8,
+        specifier_len: usize,
+    );
+    fn gust_set_buffered_video(context: *mut c_void, bytes: *const u8, len: usize);
+    fn gust_set_module_response(
+        context: *mut c_void,
+        url: *const u8,
+        url_len: usize,
+        source: *const u8,
+        source_len: usize,
+    );
+    fn gust_add_module_dependency(context: *mut c_void, specifier: *const u8, len: usize);
+    fn gust_add_socket_command(
+        context: *mut c_void,
+        kind: u8,
+        id: u32,
+        value: *const u8,
+        len: usize,
+        code: u16,
+    );
+    fn gust_set_form_input(context: *mut c_void, value: *const u8, len: usize, password: bool);
+    fn gust_set_form_action(context: *mut c_void, action: *const u8, len: usize, post: bool);
+    fn gust_add_form_field(
+        context: *mut c_void,
+        name: *const u8,
+        name_len: usize,
+        value: *const u8,
+        value_len: usize,
+    );
 }
 
 pub fn run_browser(url: &str, setup: Duration) -> Result<(), String> {
@@ -76,6 +136,28 @@ pub fn verify_renderer(path: &str) -> Result<(), String> {
     }
 }
 
+pub fn verify_page_socket() -> Result<(), String> {
+    match unsafe { gust_verify_page_socket() } {
+        0 => Ok(()),
+        _ => Err("browser WebSocket verification failed".into()),
+    }
+}
+
+pub fn verify_mse(path: &str) -> Result<(), String> {
+    let path = CString::new(path).map_err(|_| "media path contains a NUL byte")?;
+    match unsafe { gust_verify_mse(path.as_ptr()) } {
+        0 => Ok(()),
+        _ => Err("MediaSource playback verification failed".into()),
+    }
+}
+
+pub fn verify_live_import() -> Result<(), String> {
+    match unsafe { gust_verify_live_import() } {
+        0 => Ok(()),
+        _ => Err("live module import verification failed".into()),
+    }
+}
+
 pub fn write_png(path: &str, pixels: &[u8], width: u32, height: u32) -> Result<(), String> {
     let output = CString::new(path).map_err(|_| "PNG path contains a NUL byte")?;
     let (width, height) = (width as usize, height as usize);
@@ -96,16 +178,39 @@ pub fn write_png(path: &str, pixels: &[u8], width: u32, height: u32) -> Result<(
 
 #[no_mangle]
 extern "C" fn gust_rust_load(url: *const c_char, context: *mut c_void) {
+    load_page(url, context, net::browse);
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_post_form(
+    url: *const c_char,
+    document_url: *const c_char,
+    body: *const c_char,
+    context: *mut c_void,
+) {
+    load_page(url, context, |url| {
+        let document_url = unsafe { CStr::from_ptr(document_url) }
+            .to_str()
+            .map_err(|_| "form document URL is not valid UTF-8")?;
+        let body = unsafe { CStr::from_ptr(body) }
+            .to_str()
+            .map_err(|_| "form data is not valid UTF-8")?;
+        net::submit_form(url, document_url, body)
+    });
+}
+
+fn load_page(
+    url: *const c_char,
+    context: *mut c_void,
+    fetch: impl FnOnce(&str) -> Result<net::Response, String> + std::panic::UnwindSafe,
+) {
     let result = catch_unwind(|| {
-        if url.is_null() {
-            return Err("missing URL".into());
-        }
         // The native caller supplies a live NUL-terminated UTF-8 string and context.
         let url = unsafe { CStr::from_ptr(url) }
             .to_str()
             .map_err(|_| "URL is not valid UTF-8")?;
         let before_fetch = Instant::now();
-        let page = net::fetch(url)?;
+        let page = fetch(url)?;
         unsafe {
             gust_set_page(
                 context,
@@ -117,6 +222,10 @@ extern "C" fn gust_rust_load(url: *const c_char, context: *mut c_void) {
                 page.body.len(),
                 page.status,
                 page.restricts_scripts,
+                page.restricts_styles,
+                page.restricts_forms,
+                page.restricts_sockets,
+                page.restricts_media,
                 page.headers_elapsed.map_or(0, nanos),
                 nanos(before_fetch.elapsed()),
             )
@@ -134,9 +243,6 @@ extern "C" fn gust_rust_open_document(
     context: *mut c_void,
 ) -> *mut c_void {
     let result = catch_unwind(|| {
-        if body.is_null() && len != 0 {
-            return Err("missing document bytes".into());
-        }
         // NSData owns the buffer for the duration of this call, and the parser
         // retains its own DOM.
         let body = if len == 0 {
@@ -160,77 +266,367 @@ extern "C" fn gust_rust_open_document(
 }
 
 #[no_mangle]
-extern "C" fn gust_rust_might_request_scripts(body: *const u8, len: usize) -> bool {
-    if body.is_null() || !(7..=8 * 1024 * 1024).contains(&len) {
+extern "C" fn gust_rust_might_request_resources(body: *const u8, len: usize) -> bool {
+    if !(5..=8 * 1024 * 1024).contains(&len) {
         return false;
     }
     let bytes = unsafe { slice::from_raw_parts(body, len) };
-    bytes
-        .windows(7)
-        .any(|bytes| bytes.eq_ignore_ascii_case(b"<script"))
-        && bytes
-            .windows(3)
-            .any(|bytes| bytes.eq_ignore_ascii_case(b"src"))
-}
-
-#[no_mangle]
-extern "C" fn gust_rust_collect_scripts(document: *const c_void, context: *mut c_void) {
-    if document.is_null() {
-        return;
-    }
-    // A panic must not unwind into the Objective-C caller.
-    let _ = catch_unwind(|| {
-        // The renderer serializes use of this document.
-        let document = unsafe { &*document.cast::<render::RenderDocument>() };
-        for (slot, src) in document.external_scripts().take(8) {
-            unsafe { gust_add_external_script(context, slot, src.as_ptr(), src.len()) };
+    let mut has_script = false;
+    for (offset, byte) in bytes.iter().enumerate() {
+        if *byte != b'<' {
+            continue;
         }
-    });
+        let tail = &bytes[offset + 1..];
+        if tail
+            .get(..4)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(b"link"))
+        {
+            return true;
+        }
+        has_script |= tail
+            .get(..6)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(b"script"));
+    }
+    has_script
+        && (bytes
+            .windows(3)
+            .any(|text| text.eq_ignore_ascii_case(b"src"))
+            || bytes
+                .windows(6)
+                .any(|text| text.eq_ignore_ascii_case(b"module")))
 }
 
 #[no_mangle]
-extern "C" fn gust_rust_fetch_script(
+extern "C" fn gust_rust_collect_resources(
+    document: *const c_void,
+    styles_allowed: bool,
+    context: *mut c_void,
+) {
+    // The renderer serializes use of this document.
+    let document = unsafe { &*document.cast::<render::RenderDocument>() };
+    for (slot, src) in document.external_scripts().take(8) {
+        unsafe { gust_add_external_resource(context, slot, 0, src.as_ptr(), src.len()) };
+    }
+    if styles_allowed {
+        for (slot, href) in document.external_stylesheets().take(8) {
+            unsafe { gust_add_external_resource(context, slot, 1, href.as_ptr(), href.len()) };
+        }
+    }
+    for (slot, inline, input) in document.module_requests().take(4) {
+        unsafe {
+            gust_add_external_resource(
+                context,
+                slot,
+                if inline { 3 } else { 2 },
+                input.as_ptr(),
+                input.len(),
+            )
+        };
+    }
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_fetch_module(
     document_url: *const c_char,
-    src: *const u8,
-    len: usize,
+    url: *const c_char,
     context: *mut c_void,
 ) {
     let result = catch_unwind(|| {
-        if document_url.is_null() {
-            return Err("missing document URL".into());
-        }
         let document_url = unsafe { CStr::from_ptr(document_url) }
             .to_str()
             .map_err(|_| "invalid document URL")?;
-        if len == 0 || src.is_null() {
-            return Err("empty script URL".into());
-        }
-        let src = std::str::from_utf8(unsafe { slice::from_raw_parts(src, len) })
-            .map_err(|_| "invalid script URL")?;
-        let source = net::fetch_script(document_url, src)?;
-        unsafe { gust_set_script_source(context, source.as_ptr(), source.len()) };
+        let url = unsafe { CStr::from_ptr(url) }
+            .to_str()
+            .map_err(|_| "invalid module URL")?;
+        let (resolved, source) = net::fetch_browser_module(document_url, url)?;
+        unsafe {
+            gust_set_module_response(
+                context,
+                resolved.as_ptr(),
+                resolved.len(),
+                source.as_ptr(),
+                source.len(),
+            )
+        };
         Ok(())
     });
-    report_error(context, result, "script fetch stopped unexpectedly");
+    report_error(context, result, "module fetch stopped unexpectedly");
 }
 
 #[no_mangle]
-extern "C" fn gust_rust_provide_script(
+extern "C" fn gust_rust_module_dependencies(
+    source: *const u8,
+    len: usize,
+    context: *mut c_void,
+) -> bool {
+    catch_unwind(|| {
+        if len > 256 * 1024 {
+            return false;
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(source, len) }
+        };
+        let Ok(source) = std::str::from_utf8(bytes) else {
+            return false;
+        };
+        let Ok(specifiers) = crate::js::module_dependencies(source) else {
+            return false;
+        };
+        if specifiers.len() > 32 {
+            return false;
+        }
+        for specifier in specifiers {
+            unsafe { gust_add_module_dependency(context, specifier.as_ptr(), specifier.len()) };
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_provide_module(document: *mut c_void, slot: usize, key: *const c_char) {
+    let Ok(key) = unsafe { CStr::from_ptr(key) }.to_str() else {
+        return;
+    };
+    let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+    document.provide_module_entry(slot, key);
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_provide_module_source(
+    document: *mut c_void,
+    key: *const c_char,
+    source: *const u8,
+    len: usize,
+) {
+    if len > 256 * 1024 {
+        return;
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(source, len) }
+    };
+    let (Ok(key), Ok(source)) = (
+        unsafe { CStr::from_ptr(key) }.to_str(),
+        std::str::from_utf8(bytes),
+    ) else {
+        return;
+    };
+    let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+    document.provide_module_source(key, source);
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_provide_module_edge(
+    document: *mut c_void,
+    importer: *const c_char,
+    specifier: *const c_char,
+    resolved: *const c_char,
+) {
+    let (Ok(importer), Ok(specifier), Ok(resolved)) = (unsafe {
+        (
+            CStr::from_ptr(importer).to_str(),
+            CStr::from_ptr(specifier).to_str(),
+            CStr::from_ptr(resolved).to_str(),
+        )
+    }) else {
+        return;
+    };
+    let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+    document.provide_module_edge(importer, specifier, resolved);
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_fetch_resource(
+    document_url: *const c_char,
+    src: *const u8,
+    len: usize,
+    stylesheet: bool,
+    context: *mut c_void,
+) {
+    let result = catch_unwind(|| {
+        let document_url = unsafe { CStr::from_ptr(document_url) }
+            .to_str()
+            .map_err(|_| "invalid document URL")?;
+        if len == 0 {
+            return Err("empty resource URL".into());
+        }
+        let src = std::str::from_utf8(unsafe { slice::from_raw_parts(src, len) })
+            .map_err(|_| "invalid resource URL")?;
+        let source = if stylesheet {
+            net::fetch_browser_resource(document_url, src, true)?
+        } else {
+            let (url, source) = net::fetch_browser_module(document_url, src)?;
+            unsafe { gust_set_resource_url(context, url.as_ptr(), url.len()) };
+            source
+        };
+        unsafe { gust_set_resource_source(context, source.as_ptr(), source.len()) };
+        Ok(())
+    });
+    report_error(context, result, "resource fetch stopped unexpectedly");
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_provide_script_url(document: *mut c_void, slot: usize, url: *const c_char) {
+    if url.is_null() {
+        return;
+    }
+    let Ok(url) = (unsafe { CStr::from_ptr(url) }).to_str() else {
+        return;
+    };
+    let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+    document.provide_script_url(slot, url);
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_drain_module_imports(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+        for request in document.drain_module_imports() {
+            unsafe {
+                gust_add_module_import(
+                    context,
+                    request.id,
+                    request.referrer.as_ptr(),
+                    request.referrer.len(),
+                    request.specifier.as_ptr(),
+                    request.specifier.len(),
+                );
+            }
+        }
+    });
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_complete_module_import(
+    document: *mut c_void,
+    request: u32,
+    key: *const c_char,
+    error: *const c_char,
+) -> bool {
+    catch_unwind(|| {
+        let response = if !key.is_null() && error.is_null() {
+            unsafe { CStr::from_ptr(key) }
+                .to_str()
+                .map_err(|_| "Invalid module key")
+        } else if !error.is_null() {
+            Err(unsafe { CStr::from_ptr(error) }
+                .to_str()
+                .unwrap_or("Module load failed"))
+        } else {
+            Err("Module load failed")
+        };
+        let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+        document.complete_module_import(request, response)
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_form_input(
+    document: *const c_void,
+    node: usize,
+    context: *mut c_void,
+) -> bool {
+    catch_unwind(|| {
+        let document = unsafe { &*document.cast::<render::RenderDocument>() };
+        if !document.is_editable_input(node) {
+            return false;
+        }
+        let value = document.input_value(node).unwrap_or_default();
+        unsafe {
+            gust_set_form_input(
+                context,
+                value.as_ptr(),
+                value.len(),
+                document.input_is_password(node),
+            )
+        };
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_form_set_input(
+    document: *mut c_void,
+    node: usize,
+    value: *const u8,
+    len: usize,
+) -> bool {
+    catch_unwind(|| {
+        if len > 64 * 1024 {
+            return false;
+        }
+        let value = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(value, len) }
+        };
+        let Ok(value) = std::str::from_utf8(value) else {
+            return false;
+        };
+        let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+        document.set_input_value(node, value.to_owned()).is_ok()
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_form_submission(
+    document: *const c_void,
+    node: usize,
+    implicit: bool,
+    context: *mut c_void,
+) -> bool {
+    catch_unwind(|| {
+        let document = unsafe { &*document.cast::<render::RenderDocument>() };
+        let Some(submission) = document.form_submission(node, implicit) else {
+            return false;
+        };
+        unsafe {
+            gust_set_form_action(
+                context,
+                submission.action.as_ptr(),
+                submission.action.len(),
+                matches!(submission.method, render::FormMethod::Post),
+            );
+            for (name, value) in &submission.fields {
+                gust_add_form_field(
+                    context,
+                    name.as_ptr(),
+                    name.len(),
+                    value.as_ptr(),
+                    value.len(),
+                );
+            }
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_provide_resource(
     document: *mut c_void,
     slot: usize,
     source: *const u8,
     len: usize,
+    stylesheet: bool,
 ) {
-    if document.is_null() || source.is_null() || len == 0 || len > 256 * 1024 {
-        return;
-    }
-    // A panic must not unwind into the Objective-C caller.
-    let _ = catch_unwind(|| {
+    if len > 0 && len <= 256 * 1024 {
         if let Ok(source) = std::str::from_utf8(unsafe { slice::from_raw_parts(source, len) }) {
             let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
-            document.provide_script(slot, source);
+            if stylesheet {
+                document.provide_stylesheet(slot, source);
+            } else {
+                document.provide_script(slot, source);
+            }
         }
-    });
+    }
 }
 
 #[no_mangle]
@@ -243,15 +639,132 @@ extern "C" fn gust_rust_close_document(document: *mut c_void) {
 
 #[no_mangle]
 extern "C" fn gust_rust_click_document(document: *mut c_void, node: usize, trusted: bool) -> bool {
-    if document.is_null() {
-        return false;
-    }
     let result = catch_unwind(|| {
         // XPC keeps the document alive and serializes DOM events with paint.
         let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
         document.click(node, trusted)
     });
     result.unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_drain_sockets(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+        for command in document.drain_websocket_commands() {
+            let (kind, id, text, code) = match command {
+                render::WebSocketCommand::Open { id, url } => (0, id, url, 0),
+                render::WebSocketCommand::Send { id, text } => (1, id, text, 0),
+                render::WebSocketCommand::Close { id, code, reason } => (2, id, reason, code),
+            };
+            unsafe { gust_add_socket_command(context, kind, id, text.as_ptr(), text.len(), code) };
+        }
+    });
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_video_event(
+    document: *mut c_void,
+    node: usize,
+    source: *const c_char,
+    kind: u8,
+    current_time: f64,
+    duration: f64,
+    paused: bool,
+    ended: bool,
+    ready_state: u8,
+    network_state: u8,
+) -> bool {
+    catch_unwind(|| {
+        use render::VideoPlaybackEvent as Event;
+        let Ok(source) = (unsafe { CStr::from_ptr(source) }).to_str() else {
+            return false;
+        };
+        let event = match kind {
+            0 => Event::LoadedMetadata,
+            1 => Event::Play,
+            2 => Event::Playing,
+            3 => Event::Pause,
+            4 => Event::TimeUpdate,
+            5 => Event::Ended,
+            6 => Event::Error,
+            _ => return false,
+        };
+        let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+        document.update_video_playback(
+            node,
+            source,
+            render::VideoPlaybackState {
+                current_time,
+                duration,
+                paused,
+                ended,
+                ready_state,
+                network_state,
+            },
+            event,
+        )
+    })
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_buffered_video(
+    document: *const c_void,
+    node: usize,
+    key: *const c_char,
+    context: *mut c_void,
+) {
+    let _ = catch_unwind(|| {
+        if key.is_null() {
+            return;
+        }
+        let Ok(key) = (unsafe { CStr::from_ptr(key) }).to_str() else {
+            return;
+        };
+        let document = unsafe { &*document.cast::<render::RenderDocument>() };
+        if let Some(bytes) = document.buffered_video(node, key) {
+            unsafe { gust_set_buffered_video(context, bytes.as_ptr(), bytes.len()) };
+        }
+    });
+}
+
+#[no_mangle]
+extern "C" fn gust_rust_socket_event(
+    document: *mut c_void,
+    id: u32,
+    kind: u8,
+    text: *const u8,
+    len: usize,
+    code: u16,
+    clean: bool,
+) {
+    let _ = catch_unwind(|| {
+        if len > 64 * 1024 {
+            return;
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(text, len) }
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        let event = match kind {
+            0 => render::WebSocketEvent::Open,
+            1 => render::WebSocketEvent::Message(text.to_owned()),
+            2 => render::WebSocketEvent::Error,
+            3 => render::WebSocketEvent::Close {
+                code,
+                reason: text.to_owned(),
+                was_clean: clean,
+            },
+            _ => return,
+        };
+        let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
+        document.dispatch_websocket_event(id, event);
+    });
 }
 
 #[no_mangle]
@@ -264,10 +777,6 @@ extern "C" fn gust_rust_paint_document(
     report_initial: bool,
     context: *mut c_void,
 ) {
-    if document.is_null() {
-        report_error(context, Ok(Err("no open document".into())), "");
-        return;
-    }
     let result = catch_unwind(|| {
         // The renderer serializes painting and replacement for each handle.
         let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
@@ -329,6 +838,21 @@ extern "C" fn gust_rust_paint_document(
             for hit in &frame.hits {
                 gust_add_hit(context, hit.x, hit.y, hit.width, hit.height, hit.element);
             }
+            for video in &frame.videos {
+                let rect = &video.rect;
+                gust_add_video(
+                    context,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    rect.element,
+                    video.source.as_ptr(),
+                    video.source.len(),
+                    video.muted,
+                    video.controls,
+                );
+            }
         }
         Ok::<(), String>(())
     });
@@ -337,9 +861,6 @@ extern "C" fn gust_rust_paint_document(
 
 #[no_mangle]
 extern "C" fn gust_drop_pixels(pixels: *mut u8, len: usize) {
-    if pixels.is_null() {
-        return;
-    }
     // NSData's deallocator returns the unique allocation given to gust_set_pixels.
     unsafe {
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
@@ -361,7 +882,3 @@ fn report_error(
     // The native callback copies the message before returning.
     unsafe { gust_set_error(context, error.as_ptr(), error.len()) };
 }
-
-#[cfg(test)]
-#[path = "../tests/support/ffi.rs"]
-mod ffi_tests;

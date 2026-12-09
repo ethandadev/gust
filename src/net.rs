@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 use std::fmt;
+use std::ptr::{self, NonNull};
 use std::slice;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Where a response body came from.
@@ -20,6 +22,10 @@ pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub restricts_scripts: bool,
+    pub restricts_styles: bool,
+    pub restricts_forms: bool,
+    pub restricts_sockets: bool,
+    pub restricts_media: bool,
     pub body: Vec<u8>,
     pub headers_elapsed: Option<Duration>,
     /// The protocol the system negotiated, such as `h2` or `http/1.1`. Empty when unknown.
@@ -160,6 +166,13 @@ impl fmt::Display for NetError {
 
 impl std::error::Error for NetError {}
 
+impl From<NetError> for String {
+    fn from(error: NetError) -> Self {
+        error.to_string()
+    }
+}
+
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NativeBytes {
@@ -180,7 +193,6 @@ impl NativeBytes {
     }
 }
 
-// Keep this layout identical to RustwebFetchResponse in native/net.m.
 #[repr(C)]
 #[derive(Default)]
 struct NativeResponse {
@@ -194,6 +206,10 @@ struct NativeResponse {
     status: u16,
     has_headers_elapsed: u8,
     restricts_scripts: u8,
+    restricts_styles: u8,
+    restricts_forms: u8,
+    restricts_sockets: u8,
+    restricts_media: u8,
     error_kind: u8,
     cache_state: u8,
 }
@@ -224,27 +240,59 @@ unsafe extern "C" {
         url: NativeBytes,
         document_url: NativeBytes,
         fixture_root: NativeBytes,
+        loads_stylesheet: u8,
+        browser_session: *const c_void,
+        form_body: NativeBytes,
+        is_form_post: u8,
         out: *mut NativeResponse,
     );
     fn rustweb_release_fetch_response(owner: *const c_void);
     fn rustweb_clear_cache();
+    fn gust_create_browser_session(fixture_root: NativeBytes) -> *mut c_void;
+    fn gust_release_browser_session(session: *const c_void);
+}
+
+struct BrowserSession(NonNull<c_void>);
+
+// The retained native handle points to immutable configuration and a thread-safe NSURLSession.
+unsafe impl Send for BrowserSession {}
+unsafe impl Sync for BrowserSession {}
+
+impl BrowserSession {
+    fn new(fixture_root: &[u8]) -> Option<Self> {
+        NonNull::new(unsafe { gust_create_browser_session(NativeBytes::borrowed(fixture_root)) })
+            .map(Self)
+    }
+}
+
+impl Drop for BrowserSession {
+    fn drop(&mut self) {
+        unsafe { gust_release_browser_session(self.0.as_ptr()) };
+    }
+}
+
+fn browser_session() -> Option<&'static BrowserSession> {
+    static SESSION: OnceLock<Option<BrowserSession>> = OnceLock::new();
+    SESSION.get_or_init(|| BrowserSession::new(&[])).as_ref()
+}
+
+#[derive(Default)]
+struct Request<'a> {
+    document_url: &'a str,
+    fixture_root: &'a [u8],
+    loads_stylesheet: bool,
+    browser: Option<&'a BrowserSession>,
+    form_body: Option<&'a str>,
 }
 
 pub fn fetch(url: &str) -> Result<Response, String> {
-    fetch_typed(url).map_err(|error| error.to_string())
+    Ok(fetch_inner(url, Request::default())?)
 }
 
 /// Like [`fetch`], but the error says what kind of failure it was.
+#[allow(dead_code)]
 pub fn fetch_typed(url: &str) -> Result<Response, NetError> {
-    fetch_inner(url, "", &[])
-}
-
-pub fn fetch_script(document_url: &str, src: &str) -> Result<String, String> {
-    fetch_script_typed(document_url, src).map_err(|error| error.to_string())
-}
-
-pub fn fetch_script_typed(document_url: &str, src: &str) -> Result<String, NetError> {
-    fetch_script_inner(document_url, src, &[])
+    fetch_inner(url, Request::default())
 }
 
 /// Forgets every cached response.
@@ -254,25 +302,104 @@ pub fn clear_cache() {
     unsafe { rustweb_clear_cache() };
 }
 
-fn fetch_script_inner(
+pub fn browse(url: &str) -> Result<Response, String> {
+    Ok(fetch_inner(
+        url,
+        Request {
+            browser: browser_session(),
+            ..Request::default()
+        },
+    )?)
+}
+
+pub fn submit_form(url: &str, document_url: &str, body: &str) -> Result<Response, String> {
+    let browser = browser_session().ok_or("form submission requires macOS 12 or newer")?;
+    Ok(fetch_inner(
+        url,
+        Request {
+            document_url,
+            browser: Some(browser),
+            form_body: Some(body),
+            ..Request::default()
+        },
+    )?)
+}
+
+pub fn fetch_browser_resource(
     document_url: &str,
-    src: &str,
-    fixture_root: &[u8],
-) -> Result<String, NetError> {
+    url: &str,
+    stylesheet: bool,
+) -> Result<String, String> {
+    Ok(fetch_subresource(
+        url,
+        Request {
+            document_url,
+            loads_stylesheet: stylesheet,
+            browser: browser_session(),
+            ..Request::default()
+        },
+    )?)
+}
+
+pub fn fetch_browser_module(document_url: &str, url: &str) -> Result<(String, String), String> {
     if document_url.is_empty() {
+        return Err("expected an absolute HTTPS document URL".into());
+    }
+    let response = fetch_inner(
+        url,
+        Request {
+            document_url,
+            browser: browser_session(),
+            ..Request::default()
+        },
+    )?;
+    let source =
+        String::from_utf8(response.body).map_err(|_| "module source is not valid UTF-8")?;
+    Ok((response.url, source))
+}
+
+fn fetch_subresource(url: &str, request: Request<'_>) -> Result<String, NetError> {
+    if request.document_url.is_empty() {
         return Err(NetError::new(
             ErrorKind::InvalidUrl,
             "expected an absolute HTTPS document URL",
         ));
     }
 
-    let response = fetch_inner(src, document_url, fixture_root)?;
-    String::from_utf8(response.body).map_err(|_| {
+    let resource = if request.loads_stylesheet {
+        "stylesheet"
+    } else {
+        "script"
+    };
+    String::from_utf8(fetch_inner(url, request)?.body).map_err(|_| {
         NetError::new(
             ErrorKind::BadResponse,
-            "script response is not valid UTF-8",
+            format!("{resource} response is not valid UTF-8"),
         )
     })
+}
+
+#[cfg(test)]
+fn fetch_script(document_url: &str, src: &str) -> Result<String, NetError> {
+    fetch_subresource(
+        src,
+        Request {
+            document_url,
+            ..Request::default()
+        },
+    )
+}
+
+#[cfg(test)]
+fn fetch_stylesheet(document_url: &str, href: &str) -> Result<String, NetError> {
+    fetch_subresource(
+        href,
+        Request {
+            document_url,
+            loads_stylesheet: true,
+            ..Request::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -284,7 +411,13 @@ pub(crate) fn fetch_with_fixture_root(url: &str, der: &[u8]) -> Result<Response,
         ));
     }
 
-    fetch_inner(url, "", der)
+    fetch_inner(
+        url,
+        Request {
+            fixture_root: der,
+            ..Request::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -300,18 +433,31 @@ pub(crate) fn fetch_script_with_fixture_root(
         ));
     }
 
-    fetch_script_inner(document_url, src, der)
+    fetch_subresource(
+        src,
+        Request {
+            document_url,
+            fixture_root: der,
+            ..Request::default()
+        },
+    )
 }
 
-fn fetch_inner(url: &str, document_url: &str, fixture_root: &[u8]) -> Result<Response, NetError> {
+fn fetch_inner(url: &str, request: Request<'_>) -> Result<Response, NetError> {
     let mut raw = NativeResponse::default();
     // SAFETY: The input slices stay alive through this synchronous call. The native side
     // initializes raw and retains the allocations needed to copy out the result.
     unsafe {
         rustweb_fetch(
             NativeBytes::borrowed(url.as_bytes()),
-            NativeBytes::borrowed(document_url.as_bytes()),
-            NativeBytes::borrowed(fixture_root),
+            NativeBytes::borrowed(request.document_url.as_bytes()),
+            NativeBytes::borrowed(request.fixture_root),
+            u8::from(request.loads_stylesheet),
+            request
+                .browser
+                .map_or(ptr::null(), |browser| browser.0.as_ptr()),
+            NativeBytes::borrowed(request.form_body.unwrap_or_default().as_bytes()),
+            u8::from(request.form_body.is_some()),
             &mut raw,
         );
     }
@@ -330,16 +476,16 @@ fn fetch_inner(url: &str, document_url: &str, fixture_root: &[u8]) -> Result<Res
         ));
     }
 
-    let content_type = String::from_utf8_lossy(raw.bytes(raw.content_type)).into_owned();
-    let body = raw.bytes(raw.body).to_vec();
-    let restricts_scripts =
-        raw.restricts_scripts != 0 || (is_html(&content_type) && declares_content_security_policy(&body));
     Ok(Response {
         url: String::from_utf8_lossy(raw.bytes(raw.url)).into_owned(),
         status: raw.status,
-        content_type,
-        restricts_scripts,
-        body,
+        content_type: String::from_utf8_lossy(raw.bytes(raw.content_type)).into_owned(),
+        restricts_scripts: raw.restricts_scripts != 0,
+        restricts_styles: raw.restricts_styles != 0,
+        restricts_forms: raw.restricts_forms != 0,
+        restricts_sockets: raw.restricts_sockets != 0,
+        restricts_media: raw.restricts_media != 0,
+        body: raw.bytes(raw.body).to_vec(),
         headers_elapsed: (raw.has_headers_elapsed != 0)
             .then(|| Duration::from_nanos(raw.headers_elapsed_nanos)),
         protocol: String::from_utf8_lossy(raw.bytes(raw.protocol)).into_owned(),
@@ -349,52 +495,6 @@ fn fetch_inner(url: &str, document_url: &str, fixture_root: &[u8]) -> Result<Res
             _ => CacheState::Network,
         },
     })
-}
-
-fn is_html(content_type: &str) -> bool {
-    let essence = content_type.split(';').next().unwrap_or("").trim();
-    essence.is_empty()
-        || essence.eq_ignore_ascii_case("text/html")
-        || essence.eq_ignore_ascii_case("application/xhtml+xml")
-}
-
-fn find_ignoring_case(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle))
-}
-
-/// Whether a `<meta http-equiv>` tag may set a Content-Security-Policy. The renderer
-/// does not evaluate a policy, so a page that declares one runs no scripts at all.
-/// This errs toward restricting: an `http-equiv` value with a character reference could
-/// spell the header name without containing it, so any such value counts.
-fn declares_content_security_policy(body: &[u8]) -> bool {
-    // The renderer refuses larger documents, so later bytes can never run.
-    let body = &body[..body.len().min(8 * 1024 * 1024)];
-    let mut offset = 0;
-    while let Some(start) = find_ignoring_case(&body[offset..], b"<meta").map(|at| at + offset) {
-        let mut quote = None;
-        let mut end = body.len().min(start + 4096);
-        for (index, &byte) in body[start..end].iter().enumerate() {
-            match (quote, byte) {
-                (None, b'"' | b'\'') => quote = Some(byte),
-                (Some(open), _) if open == byte => quote = None,
-                (None, b'>') => {
-                    end = start + index;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let tag = &body[start..end];
-        if find_ignoring_case(tag, b"content-security-policy").is_some()
-            || (find_ignoring_case(tag, b"http-equiv").is_some() && tag.contains(&b'&'))
-        {
-            return true;
-        }
-        offset = start + b"<meta".len();
-    }
-    false
 }
 
 #[cfg(test)]

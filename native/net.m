@@ -22,6 +22,10 @@ typedef struct {
     uint16_t status;
     uint8_t has_headers_elapsed;
     uint8_t restricts_scripts;
+    uint8_t restricts_styles;
+    uint8_t restricts_forms;
+    uint8_t restricts_sockets;
+    uint8_t restricts_media;
     uint8_t error_kind;
     uint8_t cache_state;
 } RustwebFetchResponse;
@@ -53,16 +57,16 @@ enum {
 };
 
 static const NSUInteger maxBodyBytes = 32 * 1024 * 1024;
-static const NSUInteger maxScriptBodyBytes = 256 * 1024;
+static const NSUInteger maxSubresourceBodyBytes = 256 * 1024;
 static const NSUInteger maxURLBytes = 32 * 1024;
 static const NSUInteger maxRedirects = 10;
 static const NSTimeInterval idleTimeout = 10;
-static const NSTimeInterval pageResourceTimeout = 30;
-// External scripts are small, and a page may request several in a row.
-static const NSTimeInterval scriptResourceTimeout = 10;
+static const NSTimeInterval resourceTimeout = 30;
+// Subresources are small, and a page may request several in a row.
+static const NSTimeInterval subresourceDeadline = 10;
 // Fixture requests exist only in tests, which exercise the timeouts on purpose.
 static const NSTimeInterval fixtureIdleTimeout = 3;
-static const NSTimeInterval fixtureResourceTimeout = 6;
+static const NSTimeInterval fixtureDeadline = 6;
 
 static BOOL IsValidPort(NSNumber *port) {
     return port == nil || (port.integerValue >= 1 && port.integerValue <= UINT16_MAX);
@@ -116,9 +120,9 @@ static BOOL SharesHTTPSOrigin(NSURL *url, NSURL *origin) {
     return [url.host caseInsensitiveCompare:origin.host] == NSOrderedSame;
 }
 
-static BOOL IsJavaScriptContentType(NSString *contentType) {
+static NSString *ContentTypeEssence(NSString *contentType) {
     if (contentType.length == 0) {
-        return NO;
+        return nil;
     }
 
     // A combined Content-Type field is ambiguous. Quoted parameter values can contain commas.
@@ -130,17 +134,20 @@ static BOOL IsJavaScriptContentType(NSString *contentType) {
         } else if (character == '"') {
             quoted = !quoted;
         } else if (!quoted && character == ',') {
-            return NO;
+            return nil;
         }
     }
     if (quoted) {
-        return NO;
+        return nil;
     }
     NSRange semicolon = [contentType rangeOfString:@";"];
     NSString *essence = semicolon.location == NSNotFound ? contentType : [contentType substringToIndex:semicolon.location];
-    essence = [[essence stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" \t"]] lowercaseString];
+    return [[essence stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" \t"]] lowercaseString];
+}
+
+static BOOL IsJavaScriptContentType(NSString *essence) {
     // JavaScript MIME type essences, https://mimesniff.spec.whatwg.org/#javascript-mime-type
-    return [@[
+    return essence != nil && [@[
         @"application/ecmascript", @"application/javascript", @"application/x-ecmascript", @"application/x-javascript",
         @"text/ecmascript", @"text/javascript", @"text/javascript1.0", @"text/javascript1.1",
         @"text/javascript1.2", @"text/javascript1.3", @"text/javascript1.4", @"text/javascript1.5",
@@ -512,6 +519,13 @@ static BOOL RefreshCacheEntry(RustwebCacheEntry *entry, NSHTTPURLResponse *notMo
     return YES;
 }
 
+static void CacheRemove(NSString *key) {
+    NSMutableDictionary *store = CacheStore();
+    @synchronized (store) {
+        [store removeObjectForKey:key];
+    }
+}
+
 void rustweb_clear_cache(void) {
     NSMutableDictionary *store = CacheStore();
     @synchronized (store) {
@@ -528,9 +542,12 @@ void rustweb_clear_cache(void) {
 @property(nonatomic, copy) NSString *failure;
 @property(nonatomic) uint8_t failureKind;
 @property(nonatomic, copy) NSData *fixtureRoot;
-@property(nonatomic, strong) NSURL *scriptOrigin;
+@property(nonatomic, strong) NSURL *origin;
+@property(nonatomic, strong) NSURL *formOrigin;
+@property(nonatomic) BOOL loadsStylesheet;
 @property(nonatomic, strong) RustwebCacheEntry *cached;
 @property(nonatomic, copy) NSString *cacheKey;
+@property(nonatomic) BOOL cacheable;
 @property(nonatomic) uint8_t cacheState;
 @property(nonatomic, copy) NSString *protocolName;
 @property(nonatomic) NSUInteger redirects;
@@ -539,6 +556,15 @@ void rustweb_clear_cache(void) {
 @end
 
 @implementation RustwebFetchDelegate
+- (NSString *)subresourceName {
+    return self.loadsStylesheet ? @"stylesheet" : @"script";
+}
+
+- (NSString *)bodyLimitError {
+    return self.origin == nil ? @"response body exceeds 32 MiB" :
+        [NSString stringWithFormat:@"%@ response body exceeds 256 KiB", self.subresourceName];
+}
+
 // The first failure wins, because later callbacks only report that the task was cancelled.
 - (void)fail:(uint8_t)kind message:(NSString *)message {
     if (self.failure == nil) {
@@ -550,25 +576,32 @@ void rustweb_clear_cache(void) {
 // Applies the response policy to a live or cached response. Returns NO and records a failure
 // when the response may not be used. `knownLength` is the decoded length of a cached body, or -1.
 - (BOOL)acceptResponse:(NSHTTPURLResponse *)http knownLength:(int64_t)knownLength {
-    if (self.scriptOrigin != nil) {
-        if (!SharesHTTPSOrigin(http.URL, self.scriptOrigin)) {
-            [self fail:RustwebErrorBlocked message:@"script response did not come from the document's HTTPS origin"];
+    if (self.origin != nil) {
+        NSString *essence = ContentTypeEssence([http valueForHTTPHeaderField:@"Content-Type"]);
+        BOOL validType = self.loadsStylesheet ? [essence isEqualToString:@"text/css"] : IsJavaScriptContentType(essence);
+        if (!SharesHTTPSOrigin(http.URL, self.origin)) {
+            [self fail:RustwebErrorBlocked
+               message:[NSString stringWithFormat:@"%@ response did not come from the document's HTTPS origin",
+                                                  self.subresourceName]];
         } else if (http.statusCode < 200 || http.statusCode >= 300) {
             [self fail:RustwebErrorBadResponse
-               message:[NSString stringWithFormat:@"script returned HTTP %ld", (long)http.statusCode]];
-        } else if (!IsJavaScriptContentType([http valueForHTTPHeaderField:@"Content-Type"])) {
-            [self fail:RustwebErrorBlocked message:@"script response must have a JavaScript Content-Type"];
-        } else if (knownLength > (int64_t)maxScriptBodyBytes) {
-            [self fail:RustwebErrorTooLarge message:@"script response body exceeds 256 KiB"];
+               message:[NSString stringWithFormat:@"%@ returned HTTP %ld", self.subresourceName,
+                                                  (long)http.statusCode]];
+        } else if (!validType) {
+            [self fail:RustwebErrorBlocked
+               message:self.loadsStylesheet ? @"stylesheet response must have a text/css Content-Type" :
+                                              @"script response must have a JavaScript Content-Type"];
+        } else if (knownLength > (int64_t)maxSubresourceBodyBytes) {
+            [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
         } else {
             NSString *encoding = [http valueForHTTPHeaderField:@"Content-Encoding"];
             BOOL identity = encoding.length == 0 || [encoding caseInsensitiveCompare:@"identity"] == NSOrderedSame;
-            if (identity && http.expectedContentLength > (int64_t)maxScriptBodyBytes) {
-                [self fail:RustwebErrorTooLarge message:@"script response body exceeds 256 KiB"];
+            if (identity && http.expectedContentLength > (int64_t)maxSubresourceBodyBytes) {
+                [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
             }
         }
     } else if (http.expectedContentLength > (int64_t)maxBodyBytes || knownLength > (int64_t)maxBodyBytes) {
-        [self fail:RustwebErrorTooLarge message:@"response body exceeds 32 MiB"];
+        [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
     }
     return self.failure == nil;
 }
@@ -581,8 +614,13 @@ void rustweb_clear_cache(void) {
     if (!IsHTTPSURL(request.URL)) {
         [self fail:RustwebErrorRedirectBlocked
            message:@"redirect does not point to an HTTPS URL without credentials"];
-    } else if (self.scriptOrigin != nil && !SharesHTTPSOrigin(request.URL, self.scriptOrigin)) {
-        [self fail:RustwebErrorBlocked message:@"script redirect must stay on the document's HTTPS origin"];
+    } else if (self.formOrigin != nil && ![request.HTTPMethod isEqualToString:@"GET"] &&
+               !SharesHTTPSOrigin(request.URL, self.formOrigin)) {
+        [self fail:RustwebErrorBlocked message:@"form redirect would send the request body to another origin"];
+    } else if (self.origin != nil && !SharesHTTPSOrigin(request.URL, self.origin)) {
+        [self fail:RustwebErrorBlocked
+           message:[NSString stringWithFormat:@"%@ redirect must stay on the document's HTTPS origin",
+                                              self.subresourceName]];
     } else if (self.fixtureRoot != nil && !IsLoopbackHost(request.URL.host)) {
         [self fail:RustwebErrorRedirectBlocked message:@"fixture requests may only redirect to a loopback host"];
     } else if (self.redirects >= maxRedirects) {
@@ -591,17 +629,16 @@ void rustweb_clear_cache(void) {
         self.redirects += 1;
     }
 
-    // Send a fresh request, so validators from the first URL do not follow a redirect elsewhere.
+    // Validators sent to the first URL are not for the redirect target.
     self.cached = nil;
-    NSURLRequest *next = nil;
-    if (self.failure == nil) {
-        NSMutableURLRequest *clean = [NSMutableURLRequest requestWithURL:request.URL];
-        clean.HTTPShouldHandleCookies = NO;
-        clean.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-        clean.timeoutInterval = request.timeoutInterval;
+    NSURLRequest *next = request;
+    if (self.failure == nil && [request valueForHTTPHeaderField:@"If-None-Match"] != nil) {
+        NSMutableURLRequest *clean = [request mutableCopy];
+        [clean setValue:nil forHTTPHeaderField:@"If-None-Match"];
+        [clean setValue:nil forHTTPHeaderField:@"If-Modified-Since"];
         next = clean;
     }
-    completionHandler(next);
+    completionHandler(self.failure == nil ? next : nil);
     if (self.failure != nil) {
         [task cancel];
     }
@@ -616,7 +653,7 @@ void rustweb_clear_cache(void) {
     }
 
     NSHTTPURLResponse *http = self.failure == nil ? (NSHTTPURLResponse *)response : nil;
-    if (http != nil && http.statusCode == 304 && self.cached != nil &&
+    if (http != nil && http.statusCode == 304 && self.cached != nil && self.redirects == 0 &&
         [CacheKey(http.URL, self.fixtureRoot != nil) isEqualToString:self.cacheKey]) {
         // The server confirmed the stored representation. Serve it with the updated headers.
         RustwebCacheEntry *entry = self.cached;
@@ -652,10 +689,9 @@ void rustweb_clear_cache(void) {
 
     // NSURLSession has already inflated gzip, deflate and brotli, so this also bounds a
     // decompression bomb by the size of the decoded body.
-    NSUInteger limit = self.scriptOrigin == nil ? maxBodyBytes : maxScriptBodyBytes;
+    NSUInteger limit = self.origin == nil ? maxBodyBytes : maxSubresourceBodyBytes;
     if (data.length > limit - self.body.length) {
-        [self fail:RustwebErrorTooLarge
-           message:self.scriptOrigin == nil ? @"response body exceeds 32 MiB" : @"script response body exceeds 256 KiB"];
+        [self fail:RustwebErrorTooLarge message:self.bodyLimitError];
         [task cancel];
         return;
     }
@@ -679,7 +715,7 @@ void rustweb_clear_cache(void) {
         [self fail:RustwebErrorBadResponse message:@"the request ended before receiving an HTTP response"];
     }
 
-    if (self.failure == nil && self.cacheState == RustwebCacheNetwork && self.redirects == 0 &&
+    if (self.failure == nil && self.cacheable && self.cacheState == RustwebCacheNetwork && self.redirects == 0 &&
         [CacheKey(self.response.URL, self.fixtureRoot != nil) isEqualToString:self.cacheKey]) {
         RustwebCacheEntry *entry = MakeCacheEntry(self.response, self.body);
         if (entry != nil) {
@@ -690,13 +726,24 @@ void rustweb_clear_cache(void) {
     dispatch_semaphore_signal(self.completed);
 }
 
+// Basic, Digest, NTLM, Negotiate (Kerberos) and client certificates would let any site use
+// the user's identity. Decline them all, so the page sees its own 401 instead.
+- (void)URLSession:(NSURLSession *)session
+                   task:(NSURLSessionTask *)task
+    didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+      completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    if (![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        completionHandler(NSURLSessionAuthChallengeRejectProtectionSpace, nil);
+        return;
+    }
+    [self URLSession:session didReceiveChallenge:challenge completionHandler:completionHandler];
+}
+
 - (void)URLSession:(NSURLSession *)session
      didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
        completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
     NSURLProtectionSpace *space = challenge.protectionSpace;
     if (![space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
-        // Basic, Digest, NTLM, Negotiate (Kerberos) and client certificates would let any site
-        // use the user's identity. Decline them all, so the page sees its own 401 instead.
         completionHandler(NSURLSessionAuthChallengeRejectProtectionSpace, nil);
         return;
     }
@@ -733,6 +780,116 @@ static RustwebBytes BytesForData(NSData *data) {
     return (RustwebBytes){ .data = data.bytes, .len = data.length };
 }
 
+typedef NSDictionary<NSString *, NSArray<NSString *> *> CSPDirectives;
+
+static NSArray<CSPDirectives *> *ParseCSPPolicies(NSString *policyHeader) {
+    if (policyHeader == nil) return @[];
+
+    NSCharacterSet *whitespace = [NSCharacterSet characterSetWithCharactersInString:@" \t"];
+    NSCharacterSet *invalidName = [[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789-"] invertedSet];
+    for (NSUInteger index = 0; index < policyHeader.length; index++) {
+        unichar character = [policyHeader characterAtIndex:index];
+        if (character != '\t' && (character < ' ' || character > '~')) {
+            return nil;
+        }
+    }
+
+    // Foundation combines repeated fields with commas. Each serialized policy applies.
+    NSMutableArray<CSPDirectives *> *policies = [NSMutableArray array];
+    for (NSString *policy in [policyHeader componentsSeparatedByString:@","]) {
+        if ([policy stringByTrimmingCharactersInSet:whitespace].length == 0) {
+            return nil;
+        }
+
+        NSMutableDictionary<NSString *, NSArray<NSString *> *> *directives = [NSMutableDictionary dictionary];
+        for (NSString *directive in [policy componentsSeparatedByString:@";"]) {
+            NSMutableArray<NSString *> *words = [NSMutableArray array];
+            for (NSString *word in [directive componentsSeparatedByCharactersInSet:whitespace]) {
+                if (word.length != 0) {
+                    [words addObject:word.lowercaseString];
+                }
+            }
+            NSString *name = words.firstObject;
+            if (name == nil) {
+                continue;
+            }
+            if ([name rangeOfCharacterFromSet:invalidName].location != NSNotFound) {
+                return nil;
+            }
+            if (directives[name] == nil) {
+                [words removeObjectAtIndex:0];
+                directives[name] = words;
+            }
+        }
+        [policies addObject:directives];
+    }
+    return policies;
+}
+
+static BOOL HasMalformedSourceQuotes(NSArray<NSString *> *sources) {
+    for (NSString *source in sources) {
+        NSArray<NSString *> *quotedParts = [source componentsSeparatedByString:@"'"];
+        BOOL singleQuoted = quotedParts.count == 3 && [source hasPrefix:@"'"] && [source hasSuffix:@"'"];
+        if ([source containsString:@"\""] || (quotedParts.count > 1 && !singleQuoted)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL RestrictsStyles(NSArray<CSPDirectives *> *policies) {
+    if (!policies) return YES;
+    for (CSPDirectives *directives in policies) {
+        NSArray<NSString *> *sandbox = directives[@"sandbox"];
+        if (sandbox != nil && ![sandbox containsObject:@"allow-same-origin"]) {
+            return YES;
+        }
+        NSArray<NSString *> *sources = directives[@"style-src-elem"] ?: directives[@"style-src"] ?: directives[@"default-src"];
+        if (sources != nil && (![sources containsObject:@"'self'"] || HasMalformedSourceQuotes(sources))) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL RestrictsForms(NSArray<CSPDirectives *> *policies) {
+    if (!policies) return YES;
+    for (CSPDirectives *directives in policies) {
+        NSArray<NSString *> *sandbox = directives[@"sandbox"];
+        if (directives[@"form-action"] || (sandbox &&
+            (![sandbox containsObject:@"allow-forms"] || ![sandbox containsObject:@"allow-same-origin"]))) return YES;
+    }
+    return NO;
+}
+
+static BOOL RestrictsScripts(NSArray<CSPDirectives *> *policies) {
+    if (!policies) return YES;
+    for (CSPDirectives *directives in policies) {
+        NSArray<NSString *> *sandbox = directives[@"sandbox"];
+        if (directives[@"script-src-elem"] || directives[@"script-src"] ||
+            directives[@"default-src"] || directives[@"require-trusted-types-for"] ||
+            (sandbox && (![sandbox containsObject:@"allow-scripts"] ||
+                         ![sandbox containsObject:@"allow-same-origin"]))) return YES;
+    }
+    return NO;
+}
+
+static BOOL RestrictsSockets(NSArray<CSPDirectives *> *policies) {
+    if (!policies) return YES;
+    for (CSPDirectives *directives in policies) {
+        NSArray<NSString *> *sandbox = directives[@"sandbox"];
+        if (sandbox != nil && ![sandbox containsObject:@"allow-same-origin"]) {
+            return YES;
+        }
+        // The page socket loader independently enforces the document's HTTPS origin.
+        NSArray<NSString *> *sources = directives[@"connect-src"] ?: directives[@"default-src"];
+        if (sources != nil && (![sources containsObject:@"'self'"] || HasMalformedSourceQuotes(sources))) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static void WriteResult(RustwebFetchResponse *out, RustwebFetchDelegate *delegate, NSString *failure,
                         uint8_t failureKind) {
     NSHTTPURLResponse *response = failure == nil ? delegate.response : nil;
@@ -751,34 +908,107 @@ static void WriteResult(RustwebFetchResponse *out, RustwebFetchDelegate *delegat
     out->body = BytesForData(body);
     out->error = BytesForData(errorData);
     out->protocol = BytesForData(protocolData);
-    out->status = (uint16_t)response.statusCode;
-    out->restricts_scripts = [response valueForHTTPHeaderField:@"Content-Security-Policy"] != nil;
-    out->has_headers_elapsed = hasTiming;
-    out->headers_elapsed_nanos = hasTiming ? delegate.headersAt - delegate.startedAt : 0;
     out->error_kind = failure == nil ? 0 : (failureKind != 0 ? failureKind : RustwebErrorOther);
     out->cache_state = delegate.cacheState;
+    out->status = (uint16_t)response.statusCode;
+    NSString *policy = [response valueForHTTPHeaderField:@"Content-Security-Policy"];
+    NSArray<CSPDirectives *> *policies = ParseCSPPolicies(policy);
+    out->restricts_scripts = RestrictsScripts(policies);
+    out->restricts_styles = RestrictsStyles(policies);
+    out->restricts_forms = RestrictsForms(policies);
+    out->restricts_sockets = RestrictsSockets(policies);
+    // AVKit handles redirects without checking the document's policy.
+    out->restricts_media = policy != nil;
+    out->has_headers_elapsed = hasTiming;
+    out->headers_elapsed_nanos = hasTiming ? delegate.headersAt - delegate.startedAt : 0;
 }
 
 static void WriteFailure(RustwebFetchResponse *out, uint8_t kind, NSString *message) {
     WriteResult(out, nil, message, kind);
 }
 
-void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebBytes fixtureRoot,
-                   RustwebFetchResponse *out) {
+static NSURLSessionConfiguration *FetchConfiguration(BOOL browsing) {
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = idleTimeout;
+    configuration.timeoutIntervalForResource = resourceTimeout;
+    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    configuration.URLCache = nil;
+    if (browsing) {
+        configuration.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyOnlyFromMainDocumentDomain;
+    } else {
+        // Plain fetches keep no cookie jar and never send cookies.
+        configuration.HTTPCookieStorage = nil;
+        configuration.HTTPShouldSetCookies = NO;
+        configuration.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    }
+    configuration.URLCredentialStorage = nil;
+    configuration.waitsForConnectivity = NO;
+    configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
+    return configuration;
+}
+
+static NSURLSession *PooledFetchSession(void) {
+    static NSURLSession *session;
+    static dispatch_once_t initialize;
+    dispatch_once(&initialize, ^{
+        session = [NSURLSession sessionWithConfiguration:FetchConfiguration(NO)];
+    });
+    return session;
+}
+
+@interface GustBrowserSession : NSObject
+@property(nonatomic, strong) NSURLSession *session;
+@property(nonatomic, strong) NSData *fixtureRoot;
+@end
+
+@implementation GustBrowserSession
+- (void)dealloc {
+    [_session invalidateAndCancel];
+}
+@end
+
+const void *gust_create_browser_session(RustwebBytes fixtureRoot) {
     @autoreleasepool {
+        if (@available(macOS 12.0, *)) {
+            GustBrowserSession *browser = [[GustBrowserSession alloc] init];
+            RustwebFetchDelegate *trust = nil;
+            if (fixtureRoot.len != 0) {
+                browser.fixtureRoot = [NSData dataWithBytes:fixtureRoot.data length:fixtureRoot.len];
+                trust = [[RustwebFetchDelegate alloc] init];
+                trust.fixtureRoot = browser.fixtureRoot;
+            }
+            browser.session = [NSURLSession sessionWithConfiguration:FetchConfiguration(YES)
+                                                           delegate:trust delegateQueue:nil];
+            return CFBridgingRetain(browser);
+        }
+        return NULL;
+    }
+}
+
+void gust_release_browser_session(const void *session) {
+    CFRelease(session);
+}
+
+void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebBytes fixtureRoot,
+                   uint8_t loadsStylesheet, const void *browserHandle, RustwebBytes formBody,
+                   uint8_t isFormPost, RustwebFetchResponse *out) {
+    @autoreleasepool {
+        GustBrowserSession *browser = (__bridge GustBrowserSession *)browserHandle;
         NSURL *documentURL = nil;
-        if (rawDocumentURL.len != 0) {
+        if (rawDocumentURL.len != 0 || loadsStylesheet) {
             documentURL = ParseURL(rawDocumentURL, nil);
             if (!IsHTTPSURL(documentURL)) {
-                WriteFailure(out, RustwebErrorInvalidURL, @"expected an absolute HTTPS document URL without credentials");
+                WriteFailure(out, RustwebErrorInvalidURL,
+                             @"expected an absolute HTTPS document URL without credentials");
                 return;
             }
         }
 
         NSURL *url = ParseURL(rawURL, documentURL);
         if (documentURL != nil && !SharesHTTPSOrigin(url, documentURL)) {
+            NSString *resource = isFormPost ? @"form action" : loadsStylesheet ? @"stylesheet" : @"script";
             WriteFailure(out, RustwebErrorBlocked,
-                         @"script URL must share the document's HTTPS origin without credentials");
+                         [NSString stringWithFormat:@"%@ URL must share the document's HTTPS origin without credentials", resource]);
             return;
         }
         if (!IsHTTPSURL(url)) {
@@ -789,24 +1019,38 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
         }
 
         RustwebFetchDelegate *delegate = [RustwebFetchDelegate new];
-        delegate.scriptOrigin = documentURL;
-        if (fixtureRoot.len != 0) {
+        if (isFormPost) {
+            if (!browser || !documentURL || formBody.len > 1024 * 1024) {
+                WriteFailure(out, RustwebErrorTooLarge, @"form submission exceeds the browser transport limits");
+                return;
+            }
+            delegate.formOrigin = documentURL;
+        } else {
+            delegate.origin = documentURL;
+        }
+        delegate.loadsStylesheet = loadsStylesheet != 0;
+        if (fixtureRoot.len != 0 || browser.fixtureRoot != nil) {
             if (!IsLoopbackHost(url.host)) {
                 WriteFailure(out, RustwebErrorBlocked, @"fixture certificates are restricted to loopback hosts");
                 return;
             }
 
-            delegate.fixtureRoot = [NSData dataWithBytes:fixtureRoot.data length:fixtureRoot.len];
+            delegate.fixtureRoot = browser.fixtureRoot ?: [NSData dataWithBytes:fixtureRoot.data length:fixtureRoot.len];
         }
         delegate.completed = dispatch_semaphore_create(0);
         delegate.body = [NSMutableData data];
         delegate.cacheKey = CacheKey(url, delegate.fixtureRoot != nil);
+        // Only plain GETs are stored. A form post may change what the server returns for its URL.
+        delegate.cacheable = !isFormPost;
+        if (isFormPost) {
+            CacheRemove(delegate.cacheKey);
+        }
 
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-        request.HTTPShouldHandleCookies = NO;
+        request.mainDocumentURL = documentURL ?: url;
         request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
 
-        RustwebCacheEntry *entry = CacheLookup(delegate.cacheKey);
+        RustwebCacheEntry *entry = delegate.cacheable ? CacheLookup(delegate.cacheKey) : nil;
         if (entry != nil && [entry isFreshAt:[NSDate date]]) {
             NSHTTPURLResponse *cachedResponse = [entry response];
             if ([delegate acceptResponse:cachedResponse knownLength:(int64_t)entry.body.length]) {
@@ -831,41 +1075,63 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
             }
         }
 
+        BOOL subresource = documentURL != nil && !isFormPost;
         BOOL fixture = delegate.fixtureRoot != nil;
-        NSTimeInterval idle = fixture ? fixtureIdleTimeout : idleTimeout;
-        NSTimeInterval resource = fixture ? fixtureResourceTimeout
-                                          : (documentURL != nil ? scriptResourceTimeout : pageResourceTimeout);
-        request.timeoutInterval = idle;
+        request.timeoutInterval = fixture ? fixtureIdleTimeout : idleTimeout;
+        NSTimeInterval budget = fixture ? fixtureDeadline : (subresource ? subresourceDeadline : resourceTimeout);
 
-        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        configuration.timeoutIntervalForRequest = idle;
-        configuration.timeoutIntervalForResource = resource;
-        configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-        configuration.URLCache = nil;
-        // Gust keeps no cookie jar and never sends cookies: no site can track or impersonate
-        // the user until origin-scoped cookie handling exists.
-        configuration.HTTPCookieStorage = nil;
-        configuration.HTTPShouldSetCookies = NO;
-        configuration.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-        configuration.URLCredentialStorage = nil;
-        configuration.waitsForConnectivity = NO;
-        configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
-
-        // A nil delegate queue gives the session a private serial queue. It can deliver
-        // callbacks while either the command-line main thread or a worker waits here.
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration delegate:delegate delegateQueue:nil];
-        NSURLSessionDataTask *task = [session dataTaskWithRequest:request];
+        NSURLSession *session = nil;
+        NSURLSessionDataTask *task = nil;
+        BOOL pooled = NO;
+        if (isFormPost) {
+            request.HTTPMethod = @"POST";
+            request.HTTPBody = [NSData dataWithBytes:formBody.data length:formBody.len];
+            [request setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+            NSURLComponents *origin = [NSURLComponents componentsWithURL:documentURL resolvingAgainstBaseURL:YES];
+            origin.path = @"";
+            origin.query = nil;
+            origin.fragment = nil;
+            if ([origin.port isEqualToNumber:@443]) origin.port = nil;
+            [request setValue:origin.string forHTTPHeaderField:@"Origin"];
+        }
+        if (@available(macOS 12.0, *)) {
+            if (browser != nil || delegate.fixtureRoot == nil) {
+                // The shared session reuses connections while the task owns all request state.
+                pooled = YES;
+                session = browser.session ?: PooledFetchSession();
+                task = [session dataTaskWithRequest:request];
+                task.delegate = delegate;
+            }
+        }
+        if (!pooled) {
+            // Fixture trust stays bound to its own session. Older systems require a session delegate.
+            NSURLSessionConfiguration *configuration = FetchConfiguration(NO);
+            configuration.timeoutIntervalForRequest = request.timeoutInterval;
+            configuration.timeoutIntervalForResource = budget;
+            session = [NSURLSession sessionWithConfiguration:configuration delegate:delegate delegateQueue:nil];
+            task = [session dataTaskWithRequest:request];
+            if (@available(macOS 12.0, *)) {
+                task.delegate = delegate;
+            }
+        }
         delegate.startedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [task resume];
 
-        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)((resource + 2) * NSEC_PER_SEC));
+        // The pooled sessions share one resource timeout, so each request carries its own budget.
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)((budget + 1) * NSEC_PER_SEC));
         if (dispatch_semaphore_wait(delegate.completed, deadline) != 0) {
-            [session invalidateAndCancel];
+            if (pooled) {
+                [task cancel];
+            } else {
+                [session invalidateAndCancel];
+            }
             WriteFailure(out, RustwebErrorTimeout, @"HTTPS request timed out");
             return;
         }
 
-        [session finishTasksAndInvalidate];
+        if (!pooled) {
+            [session finishTasksAndInvalidate];
+        }
         WriteResult(out, delegate, delegate.failure, delegate.failureKind);
     }
 }
