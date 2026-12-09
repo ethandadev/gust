@@ -1,12 +1,12 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/CATransaction.h>
-#import "metal.h"
-#import "chrome.h"
-#import "downloads.h"
-#import "media.h"
-#import "modules.h"
-#import "page-socket.h"
+#import "graphics/metal.h"
+#import "window/chrome.h"
+#import "net/downloads.h"
+#import "media/media.h"
+#import "net/modules.h"
+#import "net/page-socket.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -2899,10 +2899,10 @@ static BOOL verifyRendererForm(id<GustRenderer> remote) {
     return awaitSignal(completed, 10) && cancelled;
 }
 
-#include "verify-web.inc"
-#include "verify-page-socket.inc"
-#include "verify-mse.inc"
-#include "verify-live-import.inc"
+#include "window/verify/web.inc"
+#include "window/verify/page-socket.inc"
+#include "window/verify/mse.inc"
+#include "window/verify/live-import.inc"
 
 int gust_verify_renderer(const char *probePath) {
     @autoreleasepool {

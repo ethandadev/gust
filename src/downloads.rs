@@ -1,4 +1,4 @@
-//! Rust bindings for the native downloads manager (`native/downloads.m`).
+//! Rust bindings for the native downloads manager (`platform/macos/net/downloads.m`).
 //!
 //! The manager itself is Objective-C and is driven from the AppKit side; this module
 //! exposes the pure helpers and (for tests and any Rust caller) the C entry points.
@@ -100,7 +100,7 @@ unsafe extern "C" {
 
 const SPEED_SAMPLES: usize = 64;
 
-/// Mirror of `GustSpeedMeter`; the layout must match native/downloads.h.
+/// Mirror of `GustSpeedMeter`; the layout must match platform/macos/net/downloads.h.
 #[repr(C)]
 pub struct SpeedMeter {
     times: [f64; SPEED_SAMPLES],
@@ -147,7 +147,7 @@ impl SpeedMeter {
     }
 }
 
-/// Mirror of `GustDownloadInfo`; the layout must match native/downloads.h.
+/// Mirror of `GustDownloadInfo`; the layout must match platform/macos/net/downloads.h.
 #[repr(C)]
 struct NativeInfo {
     identifier: [u8; 40],

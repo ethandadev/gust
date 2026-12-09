@@ -20,30 +20,22 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo always sets OUT_DIR"));
     let mut objects = Vec::new();
 
-    println!("cargo:rerun-if-changed=native/chrome.h");
-    println!("cargo:rerun-if-changed=native/metal.h");
-    println!("cargo:rerun-if-changed=native/media.h");
-    println!("cargo:rerun-if-changed=native/modules.h");
-    println!("cargo:rerun-if-changed=native/page-socket.h");
-    println!("cargo:rerun-if-changed=native/verify-web.inc");
-    println!("cargo:rerun-if-changed=native/verify-page-socket.inc");
-    println!("cargo:rerun-if-changed=native/verify-mse.inc");
-    println!("cargo:rerun-if-changed=native/verify-live-import.inc");
+    println!("cargo:rerun-if-changed=platform/macos");
     for source in [
-        "native/net.m",
-        "native/downloads.m",
-        "native/regex.m",
-        "native/text.m",
-        "native/boxes.m",
-        "native/vector.m",
-        "native/metal.m",
-        "native/webgl.m",
-        "native/chrome.m",
-        "native/media.m",
-        "native/modules.m",
-        "native/page-socket.m",
-        "native/socket.m",
-        "native/app.m",
+        "platform/macos/net/net.m",
+        "platform/macos/net/downloads.m",
+        "platform/macos/regex/regex.m",
+        "platform/macos/graphics/text.m",
+        "platform/macos/graphics/boxes.m",
+        "platform/macos/graphics/vector.m",
+        "platform/macos/graphics/metal.m",
+        "platform/macos/graphics/webgl.m",
+        "platform/macos/window/chrome.m",
+        "platform/macos/media/media.m",
+        "platform/macos/net/modules.m",
+        "platform/macos/net/page-socket.m",
+        "platform/macos/net/socket.m",
+        "platform/macos/window/app.m",
     ] {
         println!("cargo:rerun-if-changed={source}");
         let stem = Path::new(source).file_stem().expect("native source name");
@@ -56,6 +48,7 @@ fn main() {
                 "-O2",
                 "-Wall",
                 "-Wextra",
+                "-Iplatform/macos",
                 "-c",
                 source,
                 "-o",

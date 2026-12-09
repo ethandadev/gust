@@ -27,7 +27,7 @@ before any change. The gate's sampled RSS under-counts Gust: the process lives
 for a screenshot run, still about 2.5% of Chromium's 970 MiB tree.
 
 Where the ~20 ms of a cold `gust screenshot` goes (`GUST_TIMING=1`, a
-temporary per-call timer in `native/text.m`, and a no-op `--help` run):
+temporary per-call timer in `platform/macos/graphics/text.m`, and a no-op `--help` run):
 
 | Phase | Cost | Notes |
 |---|---|---|
@@ -39,7 +39,7 @@ temporary per-call timer in `native/text.m`, and a no-op `--help` run):
 
 ## Applied
 
-### 1. Direct PNG encoder (native/text.m, build.rs)
+### 1. Direct PNG encoder (platform/macos/graphics/text.m, build.rs)
 
 `gust_write_png` encoded through `CGImageDestination`, 3.7 ms for an 800x600
 frame. It now builds the PNG itself: BGRA to RGB (or RGBA when any alpha < 255,
@@ -79,7 +79,7 @@ build time or semantic risk, so `Cargo.toml` is unchanged.
 every FFI entry in `catch_unwind` so a renderer or fetch panic becomes an error
 instead of killing the browser process.
 
-### 3. Tried and reverted (native/text.m)
+### 3. Tried and reverted (platform/macos/graphics/text.m)
 
 Both were measured, did not help, and were removed.
 
@@ -145,7 +145,7 @@ identical before and after, and `scripts/compare_layout.py` reports the same
 
 What changed:
 
-- **Presentation (native/app.m).** The frame is wrapped in a `CGImage` without
+- **Presentation (platform/macos/window/app.m).** The frame is wrapped in a `CGImage` without
   copying and assigned to `layer.contents` (finding A). `drawRect:` stays as
   the fallback. Metal is now opt-in with `GUST_RENDERER=metal`, because in this
   environment it never reports a presented frame (finding B) and the CPU path
@@ -153,12 +153,12 @@ What changed:
   presenter also tears itself down after its first never-presented frame while
   the window is visible. The fixed 8 ms wait before a scroll render became a
   run-loop hop.
-- **Line breaking (native/text.m).** `CTTypesetterSuggestLineBreak` calls the
+- **Line breaking (platform/macos/graphics/text.m).** `CTTypesetterSuggestLineBreak` calls the
   ICU break iterator's `preceding`, whose cost grows with the string, so a long
   paragraph was quadratic. Paragraphs over 4,096 UTF-16 units are broken
   through a sliding window with an adaptive chunk size; offsets stay
   paragraph-absolute.
-- **Line memory (native/text.m, src/render.rs).** A `CTLine` keeps its shaped
+- **Line memory (platform/macos/graphics/text.m, src/render.rs).** A `CTLine` keeps its shaped
   glyph arrays (about 4 KB for an 80-character line). After layout has taken
   the offsets it needs, lines are compacted to their attributed text and are
   shaped again on draw, with a 192-entry shared ring of recently drawn lines.
@@ -192,7 +192,7 @@ real-site corpus beyond the ten pages above. Two known fuzz cases (1:2414 and
 
 ## For the other owners (not edited here)
 
-### A. native/app.m: 245 MiB footprint spike on every full-window frame (fixed, see above)
+### A. platform/macos/window/app.m: 245 MiB footprint spike on every full-window frame (fixed, see above)
 
 **Where:** `presentOnCPU:` stores `imageFromPixels(...)` in `GustCanvas.image`
 and `GustCanvas.drawRect:` calls `-[NSImage drawInRect:fromRect:operation:
@@ -227,7 +227,7 @@ re-verified in the real app after the change with `scripts/perf_window.py`.
 
 `GUST_METAL drawable was not presented` appears on every launch, and the app
 falls back to the CPU path in A. I reproduced it outside the app by compiling
-`native/metal.m` into a bare NSWindow harness (window visible, key, app
+`platform/macos/graphics/metal.m` into a bare NSWindow harness (window visible, key, app
 active): `presentedTime` is 0 even when the blit is replaced by a plain clear
 pass, and with `presentDrawable:afterMinimumDuration:`, `-[drawable present]`,
 opaque layer, no colorspace, or `displaySyncEnabled = NO`. So it is not
@@ -248,7 +248,7 @@ with the same 12 frameworks. ld-prime (Xcode 26) rejects `-lazy_framework`, so
 the build alone cannot defer them. Options: split headless commands into a
 second small binary linked only to Foundation, CoreGraphics, CoreText and
 ImageIO, or `dlopen` the window frameworks from `apple::run_browser`
-(touches `src/apple.rs`, `src/main.rs`, `native/app.m`). Worth about 1.5-2 ms
+(touches `src/apple.rs`, `src/main.rs`, `platform/macos/window/app.m`). Worth about 1.5-2 ms
 of the 18 ms headless run; low priority since the target is met 11x over.
 
 ### D. scripts/perf_gate.py cannot see sub-10 ms changes or Gust's real memory

@@ -1,8 +1,8 @@
 # Security notes
 
 This file records the networking, security and sandboxing audit of the transport layer
-(`src/net.rs`, `native/net.m`, `src/socket.rs`, `native/socket.m`, `native/page-socket.*`,
-`native/modules.*`, `src/apple.rs`) and the risks that remain. Each fixed issue has a
+(`src/net.rs`, `platform/macos/net/net.m`, `src/socket.rs`, `platform/macos/net/socket.m`, `platform/macos/net/page-socket.*`,
+`platform/macos/net/modules.*`, `src/apple.rs`) and the risks that remain. Each fixed issue has a
 regression test under `tests/support/`.
 
 ## What the transport guarantees
@@ -52,8 +52,8 @@ regression test under `tests/support/`.
   `mainDocumentURL` to the navigated URL. A `SameSite=Strict` cookie is then sent when a
   page on another site links to the site. Subresource and form requests use the
   document's URL and are correct. Fixing this needs the initiator passed down from
-  `native/app.m`.
-- **Origin checks in `native/app.m` are weaker than the ones in the loader.**
+  `platform/macos/window/app.m`.
+- **Origin checks in `platform/macos/window/app.m` are weaker than the ones in the loader.**
   `sameHTTPSOrigin` in `app.m` does not check the port range or userinfo itself; the
   loaders do, so a bad URL still fails, but only after the check passes. It is outside
   this audit's files, and the page WebSocket now enforces the document origin on its own.

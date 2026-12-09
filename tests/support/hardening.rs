@@ -708,7 +708,9 @@ fn cache_can_be_cleared() {
 #[test]
 fn renderer_entitlements_stay_minimal() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let entitlements = std::fs::read_to_string(root.join("native/renderer.entitlements")).unwrap();
+    let entitlements =
+        std::fs::read_to_string(root.join("platform/macos/resources/renderer.entitlements"))
+            .unwrap();
     let keys: Vec<&str> = entitlements
         .split("<key>")
         .skip(1)
@@ -736,9 +738,11 @@ fn renderer_entitlements_stay_minimal() {
         1
     );
     assert!(signs[0].contains("renderer.entitlements") && signs[0].contains("$helper"));
-    let renderer_info = std::fs::read_to_string(root.join("native/Renderer-Info.plist")).unwrap();
+    let renderer_info =
+        std::fs::read_to_string(root.join("platform/macos/resources/Renderer-Info.plist")).unwrap();
     assert!(!renderer_info.contains("NSAppTransportSecurity"));
-    let app_info = std::fs::read_to_string(root.join("native/Info.plist")).unwrap();
+    let app_info =
+        std::fs::read_to_string(root.join("platform/macos/resources/Info.plist")).unwrap();
     assert!(
         !app_info.contains("NSAppTransportSecurity"),
         "ATS must not be relaxed"

@@ -65,7 +65,7 @@ NSTextField *GustMakePageFieldEditor(BOOL password);
 #pragma mark - Downloads
 
 // What the toolbar's downloads UI shows about one download. The backend owns the real state
-// (native/downloads.h); the app mirrors each of its events into one of these.
+// (platform/macos/net/downloads.h); the app mirrors each of its events into one of these.
 typedef NS_ENUM(NSInteger, GustDownloadEntryState) {
     GustDownloadEntryStateInProgress,
     GustDownloadEntryStateCompleted,

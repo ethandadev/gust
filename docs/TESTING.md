@@ -245,7 +245,7 @@ History: the first seed-1 run took about 150 s and found 21 timing findings
 (`slow` or `hang`, 11 s to over 30 s on 300 KB to 2 MB generated documents). All of
 them were one quadratic: Core Text's `CTTypesetterSuggestLineBreak` costs time
 proportional to the length of the string it is given, so breaking a long
-paragraph line by line was O(n^2). `native/text.m` now breaks paragraphs longer
+paragraph line by line was O(n^2). `platform/macos/graphics/text.m` now breaks paragraphs longer
 than 4096 UTF-16 units through a sliding window a few lines long, and:
 
 | Case | Before | After |

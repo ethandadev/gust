@@ -55,7 +55,7 @@ pub enum ErrorKind {
 
 #[allow(dead_code)]
 impl ErrorKind {
-    // Keep these values identical to the Rustweb error enum in native/net.m.
+    // Keep these values identical to the Rustweb error enum in platform/macos/net/net.m.
     fn from_native(code: u8) -> Self {
         match code {
             1 => Self::InvalidUrl,

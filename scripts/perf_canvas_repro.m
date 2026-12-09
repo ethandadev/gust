@@ -1,4 +1,4 @@
-// Reproduces the windowed-mode footprint spike from native/app.m presentOnCPU.
+// Reproduces the windowed-mode footprint spike from platform/macos/window/app.m presentOnCPU.
 // Build: xcrun clang -fobjc-arc -O2 scripts/perf_canvas_repro.m -framework AppKit -o /tmp/canvas
 // Run:   /tmp/canvas 0   (current: NSImage drawInRect in a layer-backed view)
 //        /tmp/canvas 1   (proposed: layer.contents = CGImage)

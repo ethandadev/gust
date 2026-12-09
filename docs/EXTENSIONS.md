@@ -85,7 +85,7 @@ Enough for userscript-style extensions (restyle a site, add a button, read the D
    to and from it (`JSON.stringify` semantics are acceptable; `undefined`, functions and cycles are
    dropped or rejected exactly as Chrome does for `runtime.sendMessage`).
 
-**DOM/page (`src/render/**`, `native/app.m`)**
+**DOM/page (`src/render/**`, `platform/macos/window/app.m`)**
 
 6. **Frame lifecycle events.** For every frame (top and subframes, including `about:blank`/`srcdoc`/`blob:`
    children) report: `document_start` (before any page script runs, document element may not
@@ -101,7 +101,7 @@ Enough for userscript-style extensions (restyle a site, add a button, read the D
    for each phase run `InjectionPlan::steps(run_at)` in order (CSS, then JS, per script, scripts in
    manifest order). Files come from the unpacked package via `InjectionPlan::files()`.
 
-**Network (`src/net.rs`, `native/net.m`)**
+**Network (`src/net.rs`, `platform/macos/net/net.m`)**
 
 10. **`chrome-extension://` loading.** Serve package files for URLs accepted by
     `api::resolve_extension_url()` (it rejects traversal, encoded dots, backslashes, empty
@@ -115,7 +115,7 @@ Enough for userscript-style extensions (restyle a site, add a button, read the D
     those hosts without CORS (`PermissionState::can_access_url`). Requires a per-request
     "initiator is extension X" flag in the fetch path.
 
-**UI (`native/app.m`)**
+**UI (`platform/macos/window/app.m`)**
 
 13. **Install flow.** Show `InstallPrompt` (warnings are already deduplicated and host-summarised);
     on accept call `PermissionState::new`, `extract_to_dir`, persist `PermissionState::to_json()`.

@@ -1,6 +1,6 @@
 # Downloads manager
 
-`native/downloads.m` and `native/downloads.h` hold a self-contained downloads
+`platform/macos/net/downloads.m` and `platform/macos/net/downloads.h` hold a self-contained downloads
 backend. It has no UI. `app.m` and `chrome.m` call it, and `net.m` hands it
 responses that should be saved rather than shown. `src/downloads.rs` binds the
 same C API for Rust callers and the tests.
@@ -181,13 +181,13 @@ you created, because its `NSURLSession` retains it. The shared manager needs
 
 The manager and the window are connected. Nothing below needs to be added by hand.
 
-- **`build.rs` / `src/main.rs`**: `native/downloads.m` is compiled and `mod downloads;` is declared.
-- **`native/net.m`**: in `acceptResponse:`, before the `maxBodyBytes` check, a main-document
+- **`build.rs` / `src/main.rs`**: `platform/macos/net/downloads.m` is compiled and `mod downloads;` is declared.
+- **`platform/macos/net/net.m`**: in `acceptResponse:`, before the `maxBodyBytes` check, a main-document
   response (`formOrigin == nil`) is offered to `GustDownloadsClaimResponse(http, nil)`. When the
   manager claims it, the buffered fetch is cancelled with `GustDownloadHandedOffMessage`. Nothing in
   `src/net.rs` changed. `GustDownloadsClaimResponse` does nothing until the browser window opts in,
   so `gust fetch` and the other headless commands still print bodies.
-- **`native/app.m`**:
+- **`platform/macos/window/app.m`**:
   - `connectDownloads` (called from `applicationDidFinishLaunching` after `installMenu`) sets
     `GustBrowser` as the controller's delegate, sets the manager's `eventHandler`, lists downloads
     that were interrupted at the last quit (they come back paused, popover closed) and calls
@@ -203,7 +203,7 @@ The manager and the window are connected. Nothing below needs to be added by han
   - Option-click on a link, and "Download Linked File" in the link's context menu, call
     `startDownloadWithURL:suggestedName:error:`.
   - `applicationWillTerminate:` calls `-invalidate` so the list and partial files are saved.
-- **`native/chrome.m`**: `GustDownloadsController` and its popover. The button appears with the
+- **`platform/macos/window/chrome.m`**: `GustDownloadsController` and its popover. The button appears with the
   first download and the popover opens by itself when one starts. Rows show the file's icon
   (`iconForFile:` once it exists, `iconForFileType:` before), `X of Y, speed, time left`, and the
   buttons from the table below. Dangerous files get an orange row and a warning badge. A toast
@@ -212,7 +212,7 @@ The manager and the window are connected. Nothing below needs to be added by han
 - **Keyboard and menu**: Cmd-Shift-J (Window > Downloads, also in the toolbar menu) and Cmd-J
   toggle the popover. Cmd-J is handled in `GustChromeView -performKeyEquivalent:` and in the
   popover's root view, because the popover is its own key window while open.
-- **`native/Info.plist`** has `NSDownloadsFolderUsageDescription`.
+- **`platform/macos/resources/Info.plist`** has `NSDownloadsFolderUsageDescription`.
 
 Button mapping used by the popover:
 
@@ -260,7 +260,7 @@ and relaunch with a Range resume, and writes screenshots to `target/downloads-ap
 `gust_downloads_create/destroy`, `_start`, `_info` (a plain struct), `_list_json`,
 `_pause`, `_resume`, `_cancel`, `_retry`, `_remove`, `_clear_finished`, `_reveal`,
 `_set_segment_options`, `_connection_stats` and `_set_event_callback` (one JSON object per event)
-are declared in `native/downloads.h`. `GustDownloadInfo` ends with `connections` and
+are declared in `platform/macos/net/downloads.h`. `GustDownloadInfo` ends with `connections` and
 `segment_count`. `src/downloads.rs` wraps them as `downloads::Manager`, and
 also exposes `sanitize_filename`, `parse_content_disposition`, `is_dangerous`,
 `should_handle_response` and `SpeedMeter`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Single-stream versus segmented download throughput of Gust's downloads manager.
 
-It runs the real native manager (native/downloads.m) against the loopback HTTPS fixture
+It runs the real native manager (platform/macos/net/downloads.m) against the loopback HTTPS fixture
 (tests/support/download_fixture.py) through an ignored cargo test, once for every
 combination of per-connection throttle and connection limit, and prints a table:
 
