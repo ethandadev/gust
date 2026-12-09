@@ -17,19 +17,32 @@ Endpoints (query parameters in brackets):
       [type=<mime>]   Content-Type, default application/octet-stream
       [declared=<n>]  announce n bytes but send none, then close
       [versioned=1]   content and ETag follow the version raised by /__bump
+      [rate=<bps>]    throttle each connection to about <bps> bytes per second
+      [breakeach=<n>] the first request for every distinct (URL, Range) closes after n bytes
+      [flip=1|2]      ranged requests see a different file: another ETag and other bytes.
+                      1 honours If-Range (answers 200 with the new file), 2 ignores it (206)
+      [badrange=1|2]  ranged requests answer 206 with a wrong Content-Range:
+                      1 shifts the first byte by one, 2 reports another total size
+      [lie=1]         advertise Accept-Ranges: bytes but ignore Range (always 200)
+      [fail503=<n>]   the first n ranged requests answer 503 with Retry-After: 1
   /status/<code>  empty response with that status
   /redirect?to=<url>   302 to the given URL
   /__bump         raises the version used by versioned files
+  /__stats        JSON: highest number of file responses in flight at once, and per-connection
+                  peak (connections that carried a body at the same time); reset by /__reset
+  /__reset        clears the stats and the one-shot memory of break, breakeach and fail503
   /page           a small HTML page of links to the files above, for driving the real app
 """
 
 import http.server
+import json
 import os
 import socket
 import ssl
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -47,7 +60,7 @@ PAGE = b"""<!doctype html>
 """
 LAST_MODIFIED = "Wed, 21 Oct 2015 07:28:00 GMT"
 LOCK = threading.Lock()
-STATE = {"version": 0, "broken": set(), "log": None}
+STATE = {"version": 0, "broken": set(), "log": None, "active": 0, "max_active": 0, "failed503": {}}
 
 
 def pattern(start, count, version):
@@ -95,6 +108,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with LOCK:
                     STATE["version"] += 1
                 self.respond(200, body=b"ok")
+            elif url.path == "/__stats":
+                with LOCK:
+                    body = json.dumps({"max_active": STATE["max_active"]}).encode()
+                self.respond(200, [("Content-Type", "application/json")], body)
+            elif url.path == "/__reset":
+                with LOCK:
+                    STATE["max_active"] = 0
+                    STATE["broken"] = set()
+                    STATE["failed503"] = {}
+                self.respond(200, body=b"ok")
             else:
                 self.respond(404)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
@@ -103,19 +126,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def serve_file(self, url, query, size):
         with LOCK:
             version = STATE["version"] if query.get("versioned") == "1" else 0
+        range_header = self.headers.get("Range")
+        ranged = bool(range_header and range_header.startswith("bytes="))
+        flip = int(query.get("flip", "0")) if ranged else 0
+        if flip:
+            version = 1000  # other bytes and another ETag for every ranged request
         etag = None
         if query.get("etag", "1") != "0":
             etag = '"fixture-{}-{}"'.format(size, version)
-        use_ranges = query.get("ranges", "1") != "0"
+        lie = query.get("lie") == "1"
+        use_ranges = query.get("ranges", "1") != "0" and not lie
         chunk = int(query.get("chunk", "65536"))
         delay = int(query.get("delay", "0")) / 1000.0
+        rate = int(query.get("rate", "0"))
+        if rate:
+            chunk = max(512, min(chunk, rate // 40))
 
         headers = [("Content-Type", query.get("type", "application/octet-stream"))]
         if etag:
             headers.append(("ETag", etag))
         if query.get("lm") == "1":
             headers.append(("Last-Modified", LAST_MODIFIED))
-        if use_ranges:
+        if use_ranges or lie:
             headers.append(("Accept-Ranges", "bytes"))
         if "cd" in query:
             headers.append(("Content-Disposition", query["cd"]))
@@ -130,12 +162,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.hard_close()
             return
 
+        if ranged and "fail503" in query:
+            with LOCK:
+                seen = STATE["failed503"].get(self.path, 0)
+                fail = seen < int(query["fail503"])
+                if fail:
+                    STATE["failed503"][self.path] = seen + 1
+            if fail:
+                self.respond(503, [("Retry-After", "1")])
+                return
+
         start, end, status = 0, size - 1, 200
-        range_header = self.headers.get("Range")
-        if use_ranges and range_header and range_header.startswith("bytes="):
+        if use_ranges and ranged:
             validator = self.headers.get("If-Range")
             current = etag if etag else (LAST_MODIFIED if query.get("lm") == "1" else None)
-            if validator is None or validator == current:
+            honours = validator is None or validator == current or flip == 2
+            if honours:
                 first, _, last = range_header[len("bytes="):].partition("-")
                 start = int(first)
                 if start >= size:
@@ -143,7 +185,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 end = min(int(last), size - 1) if last else size - 1
                 status = 206
-                headers.append(("Content-Range", "bytes {}-{}/{}".format(start, end, size)))
+                shown_start, shown_total = start, size
+                if query.get("badrange") == "1":
+                    shown_start = start + 1
+                elif query.get("badrange") == "2":
+                    shown_total = size + 1
+                headers.append(
+                    ("Content-Range", "bytes {}-{}/{}".format(shown_start, end, shown_total))
+                )
 
         length = end - start + 1
         self.send_response(status)
@@ -164,19 +213,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 STATE["broken"].add(key)
             if first_time:
                 limit = min(length, int(query["break"]))
+        if "breakeach" in query:
+            each = (key, range_header)
+            with LOCK:
+                first_time = each not in STATE["broken"]
+                STATE["broken"].add(each)
+            if first_time:
+                limit = min(length, int(query["breakeach"]))
 
-        sent = 0
-        while sent < limit:
-            count = min(chunk, limit - sent)
-            data = pattern(start + sent, count, version)
-            if chunked:
-                self.wfile.write("{:x}\r\n".format(len(data)).encode() + data + b"\r\n")
-            else:
-                self.wfile.write(data)
-            self.wfile.flush()
-            sent += count
-            if delay:
-                threading.Event().wait(delay)
+        with LOCK:
+            STATE["active"] += 1
+            STATE["max_active"] = max(STATE["max_active"], STATE["active"])
+        try:
+            began = time.monotonic()
+            sent = 0
+            while sent < limit:
+                count = min(chunk, limit - sent)
+                data = pattern(start + sent, count, version)
+                if chunked:
+                    self.wfile.write("{:x}\r\n".format(len(data)).encode() + data + b"\r\n")
+                else:
+                    self.wfile.write(data)
+                self.wfile.flush()
+                sent += count
+                if delay:
+                    threading.Event().wait(delay)
+                if rate:
+                    pause = began + sent / rate - time.monotonic()
+                    if pause > 0:
+                        time.sleep(pause)
+        finally:
+            with LOCK:
+                STATE["active"] -= 1
         if limit < length:
             self.hard_close()
         elif chunked:
