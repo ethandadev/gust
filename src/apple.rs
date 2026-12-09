@@ -933,3 +933,124 @@ fn report_error(
 #[cfg(test)]
 #[path = "../tests/support/ffi.rs"]
 mod ffi_tests;
+
+#[cfg(test)]
+mod png_tests {
+    use super::write_png;
+    use std::process::Command;
+
+    // Pseudo-random but deterministic BGRA pixels with the requested alpha rule.
+    fn frame(width: u32, height: u32, alpha: impl Fn(usize) -> u8) -> Vec<u8> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        };
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for index in 0..(width * height) as usize {
+            // Flat runs with occasional noise exercise both filter and match paths.
+            let noisy = index % 7 == 0 || (index / width as usize) % 5 == 0;
+            let a = alpha(index);
+            let channel = |value: u8| (u16::from(value) * u16::from(a) / 255) as u8;
+            let (b, g, r) = if noisy {
+                (next(), next(), next())
+            } else {
+                (30, 90, 200)
+            };
+            pixels.extend([channel(b), channel(g), channel(r), a]);
+        }
+        pixels
+    }
+
+    // Decode through the system's own PNG reader (sips) into a bottom-up or
+    // top-down BMP and return RGB triples in top-down order.
+    fn decode(png: &std::path::Path) -> (u32, u32, Vec<[u8; 3]>) {
+        let bmp = png.with_extension("bmp");
+        let status = Command::new("/usr/bin/sips")
+            .args(["-s", "format", "bmp"])
+            .arg(png)
+            .arg("--out")
+            .arg(&bmp)
+            .output()
+            .expect("run sips");
+        assert!(status.status.success(), "sips rejected the PNG");
+        let data = std::fs::read(&bmp).expect("read bmp");
+        let offset = u32::from_le_bytes(data[10..14].try_into().unwrap()) as usize;
+        let width = i32::from_le_bytes(data[18..22].try_into().unwrap());
+        let height = i32::from_le_bytes(data[22..26].try_into().unwrap());
+        let depth = u16::from_le_bytes(data[28..30].try_into().unwrap()) as usize;
+        let (w, h) = (width as usize, height.unsigned_abs() as usize);
+        let stride = (w * depth).div_ceil(32) * 4;
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let row = if height < 0 { y } else { h - 1 - y };
+            for x in 0..w {
+                let i = offset + row * stride + x * depth / 8;
+                out.push([data[i + 2], data[i + 1], data[i]]);
+            }
+        }
+        (w as u32, h as u32, out)
+    }
+
+    fn roundtrip(name: &str, width: u32, height: u32, alpha: impl Fn(usize) -> u8, exact: bool) {
+        let directory = std::env::temp_dir().join(format!("gust-png-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let png = directory.join("frame.png");
+        let pixels = frame(width, height, alpha);
+        write_png(png.to_str().unwrap(), &pixels, width, height).expect("write png");
+        let (w, h, decoded) = decode(&png);
+        assert_eq!((w, h), (width, height));
+        for (index, rgb) in decoded.iter().enumerate() {
+            let (b, g, r, a) = (
+                pixels[index * 4],
+                pixels[index * 4 + 1],
+                pixels[index * 4 + 2],
+                pixels[index * 4 + 3],
+            );
+            // Un-premultiplied output of a premultiplied input rounds by a step at most.
+            let expected = if a == 255 {
+                [r, g, b]
+            } else if a == 0 {
+                [0, 0, 0]
+            } else {
+                let up = |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                [up(r), up(g), up(b)]
+            };
+            if exact || a == 255 {
+                assert_eq!(*rgb, expected, "pixel {index} in {name}");
+            }
+        }
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn opaque_frames_survive_every_band_layout() {
+        roundtrip("tiny", 1, 1, |_| 255, true);
+        roundtrip("small", 37, 53, |_| 255, true);
+        // Large enough to be encoded in parallel bands, with a height that does not divide evenly.
+        roundtrip("banded", 800, 603, |_| 255, true);
+        roundtrip("wide", 2001, 90, |_| 255, true);
+    }
+
+    #[test]
+    fn translucent_frames_keep_their_alpha_path() {
+        // Only fully opaque pixels are compared byte for byte; the system decoder
+        // premultiplies translucent pixels again before writing a BMP.
+        roundtrip("translucent", 64, 64, |i| if i % 3 == 0 { 255 } else { 128 }, false);
+        roundtrip("translucent-banded", 800, 603, |i| if i % 5 == 0 { 255 } else { 200 }, false);
+    }
+
+    #[test]
+    fn existing_output_survives_a_failed_write() {
+        let directory = std::env::temp_dir().join(format!("gust-png-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let png = directory.join("frame.png");
+        std::fs::write(&png, b"previous screenshot").unwrap();
+        // Dimensions that do not match the buffer are rejected before any file is touched.
+        assert!(write_png(png.to_str().unwrap(), &[0; 16], 8, 8).is_err());
+        assert_eq!(std::fs::read(&png).unwrap(), b"previous screenshot");
+        std::fs::remove_dir_all(&directory).ok();
+    }
+}

@@ -69,6 +69,7 @@ fn main() {
         .args(objects));
     println!("cargo:rustc-link-search=native={}", output.display());
     println!("cargo:rustc-link-lib=static=gust_apple");
+    println!("cargo:rustc-link-lib=z");
     for framework in [
         "Foundation",
         "AppKit",
