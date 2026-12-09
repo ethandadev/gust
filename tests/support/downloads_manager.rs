@@ -1184,3 +1184,6 @@ fn the_shared_manager_claims_nothing_until_the_browser_window_opts_in() {
     };
     assert_eq!(claimed, 0);
 }
+
+#[path = "downloads_segments.rs"]
+mod segments;

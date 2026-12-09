@@ -25,6 +25,9 @@ Endpoints (query parameters in brackets):
                       1 shifts the first byte by one, 2 reports another total size
       [lie=1]         advertise Accept-Ranges: bytes but ignore Range (always 200)
       [fail503=<n>]   the first n ranged requests answer 503 with Retry-After: 1
+      [rate0=<bps>]   a slow first piece: requests that start at byte 0 use this rate instead
+      [dropranged=<k>:<n>]  the first k ranged requests close the connection after n bytes
+      [weak=1]        the ETag is weak (W/"...")
   /status/<code>  empty response with that status
   /redirect?to=<url>   302 to the given URL
   /__bump         raises the version used by versioned files
@@ -60,7 +63,7 @@ PAGE = b"""<!doctype html>
 """
 LAST_MODIFIED = "Wed, 21 Oct 2015 07:28:00 GMT"
 LOCK = threading.Lock()
-STATE = {"version": 0, "broken": set(), "log": None, "active": 0, "max_active": 0, "failed503": {}}
+STATE = {"version": 0, "broken": set(), "log": None, "active": 0, "max_active": 0, "failed503": {}, "ranged_seen": {}}
 
 
 def pattern(start, count, version):
@@ -117,6 +120,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     STATE["max_active"] = 0
                     STATE["broken"] = set()
                     STATE["failed503"] = {}
+                    STATE["ranged_seen"] = {}
                 self.respond(200, body=b"ok")
             else:
                 self.respond(404)
@@ -134,13 +138,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         etag = None
         if query.get("etag", "1") != "0":
             etag = '"fixture-{}-{}"'.format(size, version)
+            if query.get("weak") == "1":
+                etag = "W/" + etag
         lie = query.get("lie") == "1"
         use_ranges = query.get("ranges", "1") != "0" and not lie
         chunk = int(query.get("chunk", "65536"))
         delay = int(query.get("delay", "0")) / 1000.0
         rate = int(query.get("rate", "0"))
-        if rate:
-            chunk = max(512, min(chunk, rate // 40))
 
         headers = [("Content-Type", query.get("type", "application/octet-stream"))]
         if etag:
@@ -194,6 +198,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     ("Content-Range", "bytes {}-{}/{}".format(shown_start, end, shown_total))
                 )
 
+        if "rate0" in query and start == 0:
+            rate = int(query["rate0"])
+        if rate:
+            chunk = max(512, min(chunk, rate // 40))
+
         length = end - start + 1
         self.send_response(status)
         for name, value in headers:
@@ -220,6 +229,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 STATE["broken"].add(each)
             if first_time:
                 limit = min(length, int(query["breakeach"]))
+
+        if ranged and "dropranged" in query:
+            count, _, after = query["dropranged"].partition(":")
+            with LOCK:
+                seen = STATE["ranged_seen"].get(self.path, 0)
+                STATE["ranged_seen"][self.path] = seen + 1
+            if seen < int(count):
+                limit = min(limit, int(after))
 
         with LOCK:
             STATE["active"] += 1

@@ -1603,7 +1603,9 @@ static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
         item.validatorIsStrongETag = NO;
     }
     NSString *ranges = HeaderValue(response, @"Accept-Ranges");
-    item.resumable = item.validator.length > 0 && (status == 206 || [ranges caseInsensitiveCompare:@"bytes"] == NSOrderedSame);
+    // (Messaging nil returns 0, which is NSOrderedSame, so a missing header needs its own check.)
+    item.resumable = item.validator.length > 0 &&
+                     (status == 206 || (ranges != nil && [ranges caseInsensitiveCompare:@"bytes"] == NSOrderedSame));
 
     NSString *mime = [[response.MIMEType ?: @"" lowercaseString] copy];
     item.mimeType = mime;
@@ -1843,8 +1845,9 @@ static double ParseRetryAfter(NSString *header) {
     if (!item.validatorIsStrongETag || item.validator.length == 0) {
         return;
     }
+    NSString *acceptRanges = HeaderValue(response, @"Accept-Ranges");
     BOOL acceptsRanges = response.statusCode == 206 ||
-                         [HeaderValue(response, @"Accept-Ranges") caseInsensitiveCompare:@"bytes"] == NSOrderedSame;
+                         (acceptRanges != nil && [acceptRanges caseInsensitiveCompare:@"bytes"] == NSOrderedSame);
     NSString *encoding = HeaderValue(response, @"Content-Encoding");
     if (!acceptsRanges || (encoding != nil && [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame)) {
         return;
@@ -2697,7 +2700,16 @@ static NSNumber *NumberField(NSDictionary *entry, NSString *key) {
                 item.receivedBytes = received;
                 item.resumable = YES;
             } else {
-                item.filename = @"";  // damaged or forged: start the download again
+                // Damaged or forged: start the download again, and do not leave the old partial
+                // (full length, mostly holes) behind to be skipped over as "a name in use".
+                if (item.filename.length) {
+                    struct stat orphan;
+                    NSString *path = item.partialPath;
+                    if (lstat(path.fileSystemRepresentation, &orphan) == 0 && S_ISREG(orphan.st_mode)) {
+                        unlink(path.fileSystemRepresentation);
+                    }
+                }
+                item.filename = @"";
                 item.receivedBytes = 0;
                 item.totalBytes = -1;
                 item.validator = nil;
