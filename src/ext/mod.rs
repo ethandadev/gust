@@ -19,3 +19,4 @@ pub mod content_scripts;
 pub mod storage;
 pub mod messaging;
 pub mod permissions;
+pub mod api;
