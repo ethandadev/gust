@@ -1403,8 +1403,8 @@ pub const UNCHECKED_LAST_ERROR_PREFIX: &str = "Unchecked runtime.lastError: ";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::json::Json;
-    use crate::ext::messaging::ReplyOutcome;
+    use crate::json::Json;
+    use crate::messaging::ReplyOutcome;
     use std::collections::BTreeSet;
 
     // ---- table ------------------------------------------------------------------------------

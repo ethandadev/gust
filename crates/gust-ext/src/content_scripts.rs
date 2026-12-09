@@ -361,6 +361,10 @@ impl ScriptRegistry {
         self.scripts.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.scripts.is_empty()
+    }
+
     fn position(&self, id: &str) -> Option<usize> {
         self.scripts
             .iter()
@@ -489,8 +493,8 @@ pub fn validate_script_file(path: &str) -> Result<String, ScriptingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::json;
-    use crate::ext::manifest::Manifest;
+    use crate::json;
+    use crate::manifest::Manifest;
 
     fn scripts(json_scripts: &str) -> Vec<ContentScript> {
         let text = format!(

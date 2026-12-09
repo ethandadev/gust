@@ -12,6 +12,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gust-ext"
+version = "0.1.0"
+
+[[package]]
 name = "gust-js"
 version = "0.1.0"
 

@@ -965,7 +965,7 @@ mod tests {
 
     #[test]
     fn permission_set_json() {
-        let v = crate::ext::json::parse(
+        let v = crate::json::parse(
             r#"{"permissions":["bookmarks"],"origins":["https://a.com/*"]}"#,
             Limits::DEFAULT,
         )
@@ -982,7 +982,7 @@ mod tests {
             r#"{"permissions":[1]}"#,
             r#"{"extra":1}"#,
         ] {
-            let v = crate::ext::json::parse(bad, Limits::DEFAULT).unwrap();
+            let v = crate::json::parse(bad, Limits::DEFAULT).unwrap();
             assert!(PermissionSet::from_json(&v).is_err(), "{bad}");
         }
         assert!(PermissionSet::from_json(&Json::obj([])).unwrap().is_empty());

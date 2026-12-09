@@ -711,7 +711,7 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ext::match_patterns::MatchPatternSet;
+    use crate::match_patterns::MatchPatternSet;
 
     const EXT: &str = "ext-a";
 

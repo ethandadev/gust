@@ -1,6 +1,6 @@
 //! WebExtensions runtime foundation.
 //!
-//! Everything in this module is pure Rust with no dependency on the JS engine,
+//! Everything in this crate is pure Rust with no dependency on the JS engine,
 //! the DOM, the renderer or AppKit. It is the data model and the decision logic
 //! (what a manifest means, which scripts run where, what an extension may do,
 //! how messages are routed). The JS/DOM/UI/network layers consume it through the

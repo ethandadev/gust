@@ -1101,8 +1101,7 @@ mod tests {
     fn nested_values_roundtrip() {
         let mut m = mgr();
         let value =
-            crate::ext::json::parse(r#"{"list":[1,{"x":null}],"s":"é\n"}"#, Limits::DEFAULT)
-                .unwrap();
+            crate::json::parse(r#"{"list":[1,{"x":null}],"s":"é\n"}"#, Limits::DEFAULT).unwrap();
         m.set(E, Area::Local, &obj(&[("deep", value.clone())]), 0)
             .unwrap();
         assert_eq!(

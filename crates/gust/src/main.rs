@@ -1,5 +1,4 @@
 mod apple;
-mod ext;
 
 use gust_js as js;
 use gust_net::{net, socket};
