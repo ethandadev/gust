@@ -33,7 +33,7 @@ static NSOperationQueue *ResourceQueue(void) {
     static dispatch_once_t initialize;
     dispatch_once(&initialize, ^{
         queue = [[NSOperationQueue alloc] init];
-        queue.maxConcurrentOperationCount = 4;
+        queue.maxConcurrentOperationCount = 8;
         queue.qualityOfService = NSQualityOfServiceUserInitiated;
     });
     return queue;
