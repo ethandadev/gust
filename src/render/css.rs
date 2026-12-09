@@ -4,7 +4,7 @@ use std::rc::Rc;
 use super::html::{preorder, Kind, Node};
 use super::selectors::{self, Pseudo, Selector};
 use super::values::{
-    self, color_or_current, length, linear_gradient, number, shadows, split_commas, split_top,
+    self, color_or_current, length, linear_gradient, number, shadows, split_top,
     tracks, Gradient, Shadow, Tracks,
 };
 
@@ -269,6 +269,12 @@ pub struct TextStyle {
     pub visible: bool,
 }
 
+impl Default for TextStyle {
+    fn default() -> Self {
+        Style::default().text
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum TextAlign {
     Start,
@@ -451,7 +457,7 @@ pub struct Computed {
 
 #[cfg(test)]
 pub fn compute(nodes: &[Node], viewport: (f64, f64)) -> Vec<Style> {
-    compute_all(nodes, viewport, false).styles
+    compute_all(nodes, viewport, false, |_| None).styles
 }
 
 const USER_AGENT: &str = "
@@ -493,8 +499,7 @@ mark { background: #ffff00; color: #000 }
 a:link { color: #0000ee; text-decoration: underline }
 center { text-align: center }
 img, video, canvas, svg, iframe, embed, object { display: inline }
-video { width: 300px; height: 150px; background: #000 }
-iframe { width: 300px; height: 150px; border: 2px inset #767676 }
+iframe { border: 2px inset #767676 }
 table { display: table; border-spacing: 2px; border-collapse: separate }
 thead, tbody, tfoot { display: table-row-group; vertical-align: middle }
 tr { display: table-row }
@@ -506,7 +511,7 @@ fieldset { margin: 0 2px; padding: .35em .75em .625em; border: 2px groove #c0c0c
 details:not([open]) > :not(summary) { display: none }
 summary { display: block }
 [hidden] { display: none }
-input[type=hidden] { display: none }
+input[type=hidden i] { display: none }
 ";
 
 /// Form controls get a clean, modern look that author CSS can override.
@@ -549,26 +554,34 @@ button:disabled, input[type=button]:disabled, input[type=submit]:disabled, input
     )
 }
 
-pub fn compute_all(nodes: &[Node], viewport: (f64, f64), dark: bool) -> Computed {
+pub fn compute_all<'a>(
+    nodes: &[Node],
+    viewport: (f64, f64),
+    dark: bool,
+    linked_stylesheet: impl Fn(usize) -> Option<&'a str>,
+) -> Computed {
     values::set_environment(viewport, dark);
     let mut rules: Vec<Rule> = Vec::new();
     let ua_text = format!("{USER_AGENT}{}", form_sheet(dark));
     parse_sheet(&ua_text, &mut rules, 0, viewport, dark, 0);
     let mut sheets = Vec::new();
-    for node in preorder(nodes, 0)
-        .map(|id| &nodes[id])
-        .filter(|node| node.name() == "style")
-    {
-        if node
-            .attribute("media")
-            .is_some_and(|media| !values::media_matches(media, viewport, dark))
+    for id in preorder(nodes, 0) {
+        let node = &nodes[id];
+        if !matches!(node.name(), "style" | "link")
+            || node
+                .attribute("media")
+                .is_some_and(|media| !values::media_matches(media, viewport, dark))
         {
             continue;
         }
-        for &child in &node.children {
-            if let Kind::Text(text) = &nodes[child].kind {
-                sheets.push(strip_comments(text));
+        if node.name() == "style" {
+            for &child in &node.children {
+                if let Kind::Text(text) = &nodes[child].kind {
+                    sheets.push(strip_comments(text));
+                }
             }
+        } else {
+            sheets.extend(linked_stylesheet(id).map(strip_comments));
         }
     }
     for sheet in &sheets {
@@ -1659,6 +1672,9 @@ fn font(input: &str, result: &mut Vec<Value>) {
             .split_once('/')
             .map_or((*part, None), |(size, height)| (size, Some(height)));
         if let Some(size) = size(font_size) {
+            // The font shorthand resets omitted font-style and font-weight.
+            result.push(Value::Bold(false));
+            result.push(Value::Italic(false));
             result.extend(style);
             result.push(Value::Size(size));
             let (px, factor) = match line_height {
@@ -1884,6 +1900,14 @@ mod tests {
     }
 
     #[test]
+    fn font_shorthand_resets_inherited_style_and_weight() {
+        let nodes = parse("<div style='font-weight:bold; font-style:italic'><span style='font: 16px sans-serif'>text</span></div>").unwrap();
+        let index = nodes.iter().position(|node| node.name() == "span").unwrap();
+        let style = compute(&nodes, (800.0, 600.0))[index];
+        assert_eq!(style.text.flags & 3, 0);
+    }
+
+    #[test]
     fn parses_rgb_colors_and_alpha() {
         assert_eq!(color("rgb(255, 0, 128)"), Some(0xff0080ff));
         assert_eq!(color("rgb(100% 0% 50% / 50%)"), Some(0xff008080));
@@ -1929,8 +1953,8 @@ mod tests {
         let page = "<style>@media (prefers-color-scheme: dark){p{background:#111}} p{color:light-dark(#222, #eee)}</style><p></p>";
         let nodes = parse(page).unwrap();
         let i = nodes.iter().position(|n| n.name() == "p").unwrap();
-        let light = compute_all(&nodes, (800.0, 600.0), false).styles[i];
-        let dark = compute_all(&nodes, (800.0, 600.0), true).styles[i];
+        let light = compute_all(&nodes, (800.0, 600.0), false, |_| None).styles[i];
+        let dark = compute_all(&nodes, (800.0, 600.0), true, |_| None).styles[i];
         assert_eq!(light.background, None);
         assert_eq!(light.text.color, 0x222222ff);
         assert_eq!(dark.background, Some(0x111111ff));
@@ -1958,7 +1982,7 @@ mod tests {
     #[test]
     fn pseudo_elements_generate_boxes_with_content() {
         let nodes = parse("<style>p::before{content:'\\201C'; color:red} p:after{content:attr(data-x)}</style><p data-x=end>mid</p>").unwrap();
-        let computed = compute_all(&nodes, (800.0, 600.0), false);
+        let computed = compute_all(&nodes, (800.0, 600.0), false, |_| None);
         let all = computed.nodes.expect("generated nodes");
         let p = all.iter().position(|n| n.name() == "p").unwrap();
         let kids: Vec<&str> = all[p].children.iter().map(|&c| all[c].name()).collect();

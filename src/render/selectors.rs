@@ -45,7 +45,7 @@ enum Test<'a> {
 }
 
 /// Generated or styled parts of an element that a selector can target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pseudo {
     Before,
     After,

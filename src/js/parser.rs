@@ -69,15 +69,33 @@ pub(super) enum Declaration {
 
 pub(super) struct Function {
     pub name: Option<String>,
-    pub params: Vec<String>,
+    pub params: Bindings,
     pub body: Vec<Stmt>,
-    pub arrow: bool,
+    pub kind: FunctionKind,
+    pub asynchronous: bool,
+}
+
+impl Function {
+    pub(super) fn length(&self) -> usize {
+        self.params
+            .iter()
+            .take_while(|(_, init)| init.is_none())
+            .count()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FunctionKind {
+    Ordinary,
+    Arrow,
+    Method,
 }
 
 pub(super) struct Expr {
     pub kind: ExprKind,
     height: usize,
     grouped: bool,
+    strict_directive: bool,
 }
 
 impl Expr {
@@ -86,6 +104,7 @@ impl Expr {
             kind,
             height: 1,
             grouped: false,
+            strict_directive: false,
         }
     }
 
@@ -97,6 +116,7 @@ impl Expr {
             kind,
             height: child_height + 1,
             grouped: false,
+            strict_directive: false,
         })
     }
 
@@ -111,10 +131,13 @@ pub(super) enum ExprKind {
     Template(Vec<(String, Expr)>, String),
     Variable(String),
     This,
+    ImportMeta,
+    DynamicImport(Box<Expr>, Rc<str>),
     Array(Vec<ArrayItem>),
     Object(Vec<(String, Expr)>),
     Function(Rc<Function>),
     Unary(Unary, Box<Expr>),
+    Await(Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Assign(Option<Binary>, Box<Expr>, Box<Expr>),
     Update(i8, bool, Box<Expr>),
@@ -173,34 +196,279 @@ pub(super) enum Binary {
     UnsignedRightShift,
 }
 
-pub(super) fn parse(source: &str) -> Result<Vec<Stmt>, Error> {
-    let mut parser = Parser {
-        tokens: tokenize(source)?,
-        source,
-        cursor: 0,
-        depth: 0,
-        function_depth: 0,
-        loop_depth: 0,
-        switch_depth: 0,
-        labels: Vec::new(),
-        allow_in: true,
-    };
-    parser.statements(Tag::End)
+pub(super) fn parse(source: &str, url: &str) -> Result<Vec<Stmt>, Error> {
+    Parser::new(source, url)?.statements(Tag::End)
+}
+
+pub(super) struct Module {
+    pub body: Vec<Stmt>,
+    pub requests: Vec<ModuleRequest>,
+    pub exports: Vec<(String, String)>,
+    pub uses_import_meta: bool,
+}
+
+pub(super) struct ModuleRequest {
+    pub specifier: String,
+    pub bindings: Vec<(String, String)>,
+    pub export_all: bool,
+}
+
+pub(super) fn parse_module(source: &str) -> Result<Module, Error> {
+    parse_module_with_url(source, "")
+}
+
+pub(super) fn parse_module_with_url(source: &str, url: &str) -> Result<Module, Error> {
+    if source.len() > super::MAX_SOURCE_BYTES {
+        return Err(Error::limit("source size"));
+    }
+    Parser::new(source, url)?.module()
 }
 
 struct Parser<'a> {
     tokens: Vec<Token>,
+    closing_parens: Vec<usize>,
     source: &'a str,
+    source_url: Rc<str>,
     cursor: usize,
     depth: usize,
     function_depth: usize,
+    await_count: Option<usize>,
     loop_depth: usize,
     switch_depth: usize,
     labels: Vec<(String, bool)>,
     allow_in: bool,
+    module_scope: bool,
+    uses_import_meta: bool,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, url: &str) -> Result<Self, Error> {
+        let tokens = tokenize(source)?;
+        let mut closing_parens = vec![0; tokens.len()];
+        let mut opening = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            match token.tag {
+                Tag::LeftParen => opening.push(index),
+                Tag::RightParen => {
+                    if let Some(start) = opening.pop() {
+                        closing_parens[start] = index;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            tokens,
+            closing_parens,
+            source,
+            source_url: Rc::from(url),
+            cursor: 0,
+            depth: 0,
+            function_depth: 0,
+            await_count: None,
+            loop_depth: 0,
+            switch_depth: 0,
+            labels: Vec::new(),
+            allow_in: true,
+            module_scope: false,
+            uses_import_meta: false,
+        })
+    }
+
+    fn module(&mut self) -> Result<Module, Error> {
+        self.module_scope = true;
+        let mut module = Module {
+            body: Vec::new(),
+            requests: Vec::new(),
+            exports: Vec::new(),
+            uses_import_meta: false,
+        };
+        while self.peek() != Tag::End {
+            if self.peek() == Tag::Reserved
+                && !matches!(self.peek_offset(1), Tag::Dot | Tag::LeftParen)
+                && self.eat_word("import")
+            {
+                module.requests.push(self.import_declaration()?);
+            } else if self.peek() == Tag::Reserved && self.eat_word("export") {
+                self.export_declaration(&mut module)?;
+            } else {
+                module.body.push(self.statement()?);
+            }
+        }
+        let mut names = HashSet::new();
+        for (name, _) in &module.exports {
+            if !names.insert(name) {
+                return Err(self.syntax(format_args!("duplicate export {name}")));
+            }
+        }
+        module.uses_import_meta = self.uses_import_meta;
+        Ok(module)
+    }
+
+    fn import_declaration(&mut self) -> Result<ModuleRequest, Error> {
+        let mut bindings = Vec::new();
+        if self.peek() != Tag::String {
+            if self.peek() == Tag::Identifier {
+                bindings.push(("default".into(), self.identifier()?));
+                if !self.eat(Tag::Comma) {
+                    self.expect_word("from")?;
+                    return self.module_request(bindings);
+                }
+            }
+            if self.eat(Tag::Star) {
+                self.expect_word("as")?;
+                bindings.push(("*".into(), self.identifier()?));
+            } else {
+                self.expect(Tag::LeftBrace)?;
+                while self.peek() != Tag::RightBrace {
+                    let is_identifier = self.peek() == Tag::Identifier;
+                    let source = self.property_name()?;
+                    let local = if self.eat_word("as") {
+                        self.identifier()?
+                    } else if is_identifier && !is_strict_binding_name(&source) {
+                        source.clone()
+                    } else {
+                        return Err(self.syntax("expected an import binding name"));
+                    };
+                    bindings.push((source, local));
+                    if !self.eat(Tag::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Tag::RightBrace)?;
+            }
+            self.expect_word("from")?;
+        }
+        self.module_request(bindings)
+    }
+
+    fn export_declaration(&mut self, module: &mut Module) -> Result<(), Error> {
+        if self.eat(Tag::Default) {
+            let synthetic = "<default>".to_owned();
+            let asynchronous = self.async_function_start();
+            if asynchronous {
+                self.advance();
+            }
+            let (local, statement) = if self.eat(Tag::Function) {
+                let name = if self.peek() == Tag::Identifier {
+                    self.identifier()?
+                } else {
+                    synthetic
+                };
+                let function = self.function(Some(name.clone()), asynchronous)?;
+                (name, Stmt::Function(function))
+            } else {
+                let value = self.assignment()?;
+                self.terminate()?;
+                (
+                    synthetic.clone(),
+                    Stmt::Declare(Declaration::Const, vec![(synthetic, Some(value))]),
+                )
+            };
+            module.exports.push(("default".into(), local));
+            module.body.push(statement);
+            return Ok(());
+        }
+        if self.eat(Tag::LeftBrace) {
+            let mut names = Vec::new();
+            while self.peek() != Tag::RightBrace {
+                let local = self.property_name()?;
+                let exported = if self.eat_word("as") {
+                    self.property_name()?
+                } else {
+                    local.clone()
+                };
+                names.push((exported, local));
+                if !self.eat(Tag::Comma) {
+                    break;
+                }
+            }
+            self.expect(Tag::RightBrace)?;
+            if self.eat_word("from") {
+                let mut bindings = Vec::new();
+                for (exported, name) in names {
+                    let local = format!("<re-export {}>", module.exports.len());
+                    bindings.push((name, local.clone()));
+                    module.exports.push((exported, local));
+                }
+                module.requests.push(self.module_request(bindings)?);
+            } else {
+                self.terminate()?;
+                module.exports.extend(names);
+            }
+            return Ok(());
+        }
+        if self.eat(Tag::Star) {
+            if !self.eat_word("as") {
+                self.expect_word("from")?;
+                let mut request = self.module_request(Vec::new())?;
+                request.export_all = true;
+                module.requests.push(request);
+                return Ok(());
+            }
+            let exported = self.property_name()?;
+            self.expect_word("from")?;
+            let local = format!("<re-export {}>", module.exports.len());
+            module
+                .requests
+                .push(self.module_request(vec![("*".into(), local.clone())])?);
+            module.exports.push((exported, local));
+            return Ok(());
+        }
+
+        let statement = match self.peek() {
+            Tag::Let | Tag::Const | Tag::Var | Tag::Function => self.statement()?,
+            _ if self.async_function_start() => self.statement()?,
+            _ => return Err(self.syntax("expected an export declaration")),
+        };
+        let names: Vec<_> = match &statement {
+            Stmt::Declare(_, bindings) => bindings.iter().map(|(name, _)| name).collect(),
+            Stmt::Destructure(_, names, _) => names.iter().flatten().collect(),
+            Stmt::Function(function) => function.name.iter().collect(),
+            _ => unreachable!(),
+        };
+        module
+            .exports
+            .extend(names.into_iter().map(|name| (name.clone(), name.clone())));
+        module.body.push(statement);
+        Ok(())
+    }
+
+    fn module_request(&mut self, bindings: Vec<(String, String)>) -> Result<ModuleRequest, Error> {
+        if self.peek() != Tag::String {
+            return Err(self.syntax("expected a module specifier string"));
+        }
+        let specifier = self
+            .advance()
+            .cooked
+            .clone()
+            .expect("string token has a value");
+        self.terminate()?;
+        Ok(ModuleRequest {
+            specifier,
+            bindings,
+            export_all: false,
+        })
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        let token = self.current();
+        if &self.source[token.start..token.end] == word {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<(), Error> {
+        if self.eat_word(word) {
+            Ok(())
+        } else {
+            Err(self.syntax(format_args!("expected '{word}'")))
+        }
+    }
+
     fn statements(&mut self, end: Tag) -> Result<Vec<Stmt>, Error> {
         let mut statements = Vec::new();
         while self.peek() != end && self.peek() != Tag::End {
@@ -214,7 +482,25 @@ impl Parser<'_> {
         self.nested(Self::statement_inner)
     }
 
+    fn async_function_start(&self) -> bool {
+        self.word_at(0, "async")
+            && self.peek_offset(1) == Tag::Function
+            && !self.tokens[self.cursor + 1].line_break_before
+    }
+
+    fn word_at(&self, offset: usize, word: &str) -> bool {
+        self.tokens.get(self.cursor + offset).is_some_and(|token| {
+            token.tag == Tag::Identifier && &self.source[token.start..token.end] == word
+        })
+    }
+
     fn statement_inner(&mut self) -> Result<Stmt, Error> {
+        if self.async_function_start() {
+            self.advance();
+            self.advance();
+            let name = self.identifier()?;
+            return Ok(Stmt::Function(self.function(Some(name), true)?));
+        }
         if self.peek() == Tag::Identifier && self.peek_offset(1) == Tag::Colon {
             let name = self.identifier()?;
             if self.labels.iter().any(|(label, _)| label == &name) {
@@ -243,7 +529,7 @@ impl Parser<'_> {
             Tag::Function => {
                 self.advance();
                 let name = self.identifier()?;
-                Stmt::Function(self.function(Some(name))?)
+                Stmt::Function(self.function(Some(name), false)?)
             }
             Tag::If => {
                 self.advance();
@@ -392,7 +678,9 @@ impl Parser<'_> {
     }
 
     fn single_statement(&mut self) -> Result<Stmt, Error> {
-        if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Function) {
+        if matches!(self.peek(), Tag::Let | Tag::Const | Tag::Function)
+            || self.async_function_start()
+        {
             return Err(self.syntax("declaration requires a block here"));
         }
         self.statement()
@@ -580,45 +868,130 @@ impl Parser<'_> {
         self.statements(Tag::RightBrace)
     }
 
-    fn function(&mut self, name: Option<String>) -> Result<Rc<Function>, Error> {
+    fn function(
+        &mut self,
+        name: Option<String>,
+        asynchronous: bool,
+    ) -> Result<Rc<Function>, Error> {
+        let params = self.function_parameters(asynchronous)?;
+        self.function_body(name, params, FunctionKind::Ordinary, asynchronous)
+    }
+
+    fn function_parameters(&mut self, reserve_await: bool) -> Result<Bindings, Error> {
         self.expect(Tag::LeftParen)?;
-        let params = self.parameters()?;
+        let old_await_count = std::mem::replace(&mut self.await_count, reserve_await.then_some(0));
+        let old_allow_in = std::mem::replace(&mut self.allow_in, true);
+        let params = self.parameters();
+        self.allow_in = old_allow_in;
+        let await_count = std::mem::replace(&mut self.await_count, old_await_count);
+        let params = params?;
+        if await_count.is_some_and(|count| count > 0) {
+            return Err(self.syntax("await is not allowed in parameter initializers"));
+        }
         self.expect(Tag::RightParen)?;
-        self.function_body(name, params, false)
+        Ok(params)
     }
 
     fn function_body(
         &mut self,
         name: Option<String>,
-        params: Vec<String>,
-        arrow: bool,
+        params: Bindings,
+        kind: FunctionKind,
+        asynchronous: bool,
     ) -> Result<Rc<Function>, Error> {
+        if asynchronous
+            && (name.as_deref() == Some("await") || params.iter().any(|(name, _)| name == "await"))
+        {
+            return Err(self.syntax("await cannot be an async function binding"));
+        }
+        let has_defaults = params.iter().any(|(_, init)| init.is_some());
+        let mut parameter_names = HashSet::new();
+        if (self.module_scope || kind != FunctionKind::Ordinary || has_defaults)
+            && params
+                .iter()
+                .any(|(name, _)| !parameter_names.insert(name.as_str()))
+        {
+            return Err(self.syntax("duplicate function parameter"));
+        }
         self.function_depth += 1;
+        let old_await_count = std::mem::replace(&mut self.await_count, asynchronous.then_some(0));
         let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let old_switch_depth = std::mem::replace(&mut self.switch_depth, 0);
         let old_labels = std::mem::take(&mut self.labels);
-        let body = if arrow && self.peek() != Tag::LeftBrace {
+        let body = if kind == FunctionKind::Arrow && self.peek() != Tag::LeftBrace {
             self.assignment()
                 .map(|value| vec![Stmt::Return(Some(value))])
         } else {
             self.block()
         };
+        let await_count = std::mem::replace(&mut self.await_count, old_await_count);
         self.loop_depth = old_loop_depth;
         self.switch_depth = old_switch_depth;
         self.labels = old_labels;
         self.function_depth -= 1;
+        let body = body?;
+        if has_defaults {
+            if has_use_strict_directive(&body) {
+                return Err(self.syntax("use strict directive with non-simple parameters"));
+            }
+            for statement in &body {
+                let redeclared = match statement {
+                    Stmt::Declare(mode, bindings) if *mode != Declaration::Var => bindings
+                        .iter()
+                        .any(|(name, _)| parameter_names.contains(name.as_str())),
+                    Stmt::Destructure(mode, names, _) if *mode != Declaration::Var => names
+                        .iter()
+                        .flatten()
+                        .any(|name| parameter_names.contains(name.as_str())),
+                    _ => false,
+                };
+                if redeclared {
+                    return Err(self.syntax("lexical declaration redeclares a parameter"));
+                }
+            }
+        }
+        // A continuation stores only a statement position and a declaration cursor.
+        // Reject any await whose surrounding expression or statement would need extra state.
+        if let Some(count) = await_count {
+            let supported = body
+                .iter()
+                .map(|statement| {
+                    let at_root =
+                        |expr: &Expr| usize::from(matches!(expr.kind, ExprKind::Await(_)));
+                    match statement {
+                        Stmt::Expr(expr) | Stmt::Return(Some(expr)) => at_root(expr),
+                        Stmt::Declare(_, bindings) => bindings
+                            .iter()
+                            .filter_map(|(_, value)| value.as_ref())
+                            .map(at_root)
+                            .sum(),
+                        _ => 0,
+                    }
+                })
+                .sum::<usize>();
+            if count != supported {
+                return Err(self.syntax("await is supported only at the root of an async function expression statement, declaration initializer, or return"));
+            }
+        }
         Ok(Rc::new(Function {
             name,
             params,
-            body: body?,
-            arrow,
+            body,
+            kind,
+            asynchronous,
         }))
     }
 
-    fn parameters(&mut self) -> Result<Vec<String>, Error> {
+    fn parameters(&mut self) -> Result<Bindings, Error> {
         let mut params = Vec::new();
         while self.peek() != Tag::RightParen {
-            params.push(self.identifier()?);
+            let name = self.identifier()?;
+            let initializer = if self.eat(Tag::Assign) {
+                Some(self.assignment()?)
+            } else {
+                None
+            };
+            params.push((name, initializer));
             if !self.eat(Tag::Comma) {
                 break;
             }
@@ -659,8 +1032,17 @@ impl Parser<'_> {
     }
 
     fn assignment_inner(&mut self) -> Result<Expr, Error> {
-        if let Some(params) = self.arrow_parameters()? {
-            let function = self.function_body(None, params, true)?;
+        let asynchronous = self.word_at(0, "async")
+            && self
+                .tokens
+                .get(self.cursor + 1)
+                .is_some_and(|token| !token.line_break_before)
+            && self.arrow_parameter_start(1);
+        if asynchronous {
+            self.advance();
+        }
+        if let Some(params) = self.arrow_parameters(asynchronous)? {
+            let function = self.function_body(None, params, FunctionKind::Arrow, asynchronous)?;
             return Ok(Expr::leaf(ExprKind::Function(function)));
         }
 
@@ -688,11 +1070,12 @@ impl Parser<'_> {
             Tag::LeftShiftAssign => Some(Binary::LeftShift),
             Tag::RightShiftAssign => Some(Binary::RightShift),
             Tag::UnsignedRightShiftAssign => Some(Binary::UnsignedRightShift),
+            Tag::AndAssign => Some(Binary::And),
+            Tag::OrAssign => Some(Binary::Or),
+            Tag::NullishAssign => Some(Binary::Nullish),
             _ => return Ok(left),
         };
-        if !left.is_target() {
-            return Err(self.syntax("invalid assignment target"));
-        }
+        self.validate_assignment_target(&left)?;
         self.advance();
         let right = self.assignment()?;
         let height = left.height.max(right.height);
@@ -702,31 +1085,31 @@ impl Parser<'_> {
         )
     }
 
-    fn arrow_parameters(&mut self) -> Result<Option<Vec<String>>, Error> {
-        if self.peek() == Tag::Identifier && self.peek_offset(1) == Tag::Arrow {
+    fn arrow_parameter_start(&self, offset: usize) -> bool {
+        if self.peek_offset(offset) == Tag::Identifier {
+            return self.peek_offset(offset + 1) == Tag::Arrow;
+        }
+        if self.peek_offset(offset) != Tag::LeftParen {
+            return false;
+        }
+        let close = self.closing_parens[self.cursor + offset];
+        close != 0
+            && self
+                .tokens
+                .get(close + 1)
+                .is_some_and(|token| token.tag == Tag::Arrow)
+    }
+
+    fn arrow_parameters(&mut self, asynchronous: bool) -> Result<Option<Bindings>, Error> {
+        if !self.arrow_parameter_start(0) {
+            return Ok(None);
+        }
+        if self.peek() == Tag::Identifier {
             let name = self.identifier()?;
             self.expect_arrow()?;
-            return Ok(Some(vec![name]));
+            return Ok(Some(vec![(name, None)]));
         }
-        if self.peek() != Tag::LeftParen {
-            return Ok(None);
-        }
-
-        let mut index = 1;
-        while self.peek_offset(index) == Tag::Identifier {
-            index += 1;
-            if self.peek_offset(index) != Tag::Comma {
-                break;
-            }
-            index += 1;
-        }
-        if self.peek_offset(index) != Tag::RightParen || self.peek_offset(index + 1) != Tag::Arrow {
-            return Ok(None);
-        }
-
-        self.advance();
-        let params = self.parameters()?;
-        self.expect(Tag::RightParen)?;
+        let params = self.function_parameters(asynchronous || self.await_count.is_some())?;
         self.expect_arrow()?;
         Ok(Some(params))
     }
@@ -775,7 +1158,20 @@ impl Parser<'_> {
     }
 
     fn unary(&mut self) -> Result<Expr, Error> {
+        if self.await_count.is_some() && self.word_at(0, "await") {
+            self.advance();
+            *self.await_count.as_mut().expect("async function") += 1;
+            let value = self.nested(Self::unary)?;
+            let height = value.height;
+            return Expr::enclosing(ExprKind::Await(Box::new(value)), height);
+        }
         if self.eat(Tag::New) {
+            let token = self.current();
+            if self.peek_offset(1) == Tag::LeftParen
+                && &self.source[token.start..token.end] == "import"
+            {
+                return Err(self.syntax("dynamic import cannot be used with new"));
+            }
             let value = self.nested(Self::postfix)?;
             if Self::contains_call(&value) {
                 return Self::mark_new(value);
@@ -804,6 +1200,12 @@ impl Parser<'_> {
         };
         self.advance();
         let operand = self.nested(Self::unary)?;
+        if self.module_scope
+            && matches!(op, Unary::Delete)
+            && matches!(operand.kind, ExprKind::Variable(_))
+        {
+            return Err(self.syntax("cannot delete an unqualified module identifier"));
+        }
         let height = operand.height;
         Expr::enclosing(ExprKind::Unary(op, Box::new(operand)), height)
     }
@@ -920,19 +1322,68 @@ impl Parser<'_> {
     }
 
     fn update(&self, step: i8, prefix: bool, operand: Expr) -> Result<Expr, Error> {
-        if !operand.is_target() {
-            return Err(self.syntax("invalid update target"));
-        }
+        self.validate_assignment_target(&operand)?;
         let height = operand.height;
         Expr::enclosing(ExprKind::Update(step, prefix, Box::new(operand)), height)
     }
 
+    fn validate_assignment_target(&self, target: &Expr) -> Result<(), Error> {
+        if !target.is_target() {
+            return Err(self.syntax("invalid assignment target"));
+        }
+        if self.module_scope
+            && matches!(&target.kind, ExprKind::Variable(name) if name == "eval" || name == "arguments")
+        {
+            return Err(self.syntax("invalid module assignment target"));
+        }
+        Ok(())
+    }
+
     fn primary(&mut self) -> Result<Expr, Error> {
+        if self.async_function_start() {
+            self.advance();
+            self.advance();
+            let name = if self.peek() == Tag::Identifier {
+                Some(self.identifier()?)
+            } else {
+                None
+            };
+            return Ok(Expr::leaf(ExprKind::Function(self.function(name, true)?)));
+        }
         let kind = match self.peek() {
-            Tag::Identifier => ExprKind::Variable(self.identifier()?),
+            Tag::Identifier => {
+                let name = self.take_text();
+                if self.module_scope
+                    && name != "arguments"
+                    && name != "eval"
+                    && is_strict_binding_name(&name)
+                {
+                    return Err(self.syntax(format_args!("invalid module identifier {name}")));
+                }
+                ExprKind::Variable(name)
+            }
             Tag::This => {
                 self.advance();
                 ExprKind::This
+            }
+            Tag::Reserved if self.eat_word("import") => {
+                if self.eat(Tag::LeftParen) {
+                    let specifier = self.assignment()?;
+                    self.eat(Tag::Comma);
+                    self.expect(Tag::RightParen)?;
+                    let height = specifier.height;
+                    return Expr::enclosing(
+                        ExprKind::DynamicImport(Box::new(specifier), Rc::clone(&self.source_url)),
+                        height,
+                    );
+                }
+                if !self.module_scope {
+                    return Err(self.syntax("import.meta requires a module"));
+                }
+                self.expect(Tag::Dot)?;
+                self.expect_word("meta")?;
+                self.uses_import_meta = true;
+                ExprKind::ImportMeta
             }
             Tag::Number => {
                 let index = self.cursor;
@@ -948,7 +1399,11 @@ impl Parser<'_> {
                     .cooked
                     .take()
                     .expect("string token value");
-                ExprKind::Literal(Value::String(value))
+                let token = &self.tokens[index];
+                let mut expr = Expr::leaf(ExprKind::Literal(Value::String(value)));
+                expr.strict_directive =
+                    &self.source[token.start + 1..token.end - 1] == "use strict";
+                return Ok(expr);
             }
             Tag::Regex => {
                 let token = self.advance();
@@ -966,12 +1421,14 @@ impl Parser<'_> {
             }
             Tag::Function => {
                 self.advance();
+                let old_await_count = self.await_count.take();
                 let name = if self.peek() == Tag::Identifier {
-                    Some(self.identifier()?)
+                    self.identifier().map(Some)
                 } else {
-                    None
+                    Ok(None)
                 };
-                ExprKind::Function(self.function(name)?)
+                self.await_count = old_await_count;
+                ExprKind::Function(self.function(name?, false)?)
             }
             Tag::LeftParen => return self.parenthesized(),
             Tag::LeftBracket => return self.array(),
@@ -1048,6 +1505,11 @@ impl Parser<'_> {
             };
             let value = if self.eat(Tag::Colon) {
                 self.assignment()?
+            } else if self.peek() == Tag::LeftParen {
+                let params = self.function_parameters(false)?;
+                let function =
+                    self.function_body(Some(name.clone()), params, FunctionKind::Method, false)?;
+                Expr::leaf(ExprKind::Function(function))
             } else if short {
                 Expr::leaf(ExprKind::Variable(name.clone()))
             } else {
@@ -1084,7 +1546,13 @@ impl Parser<'_> {
         if self.peek() != Tag::Identifier {
             return Err(self.syntax("expected an identifier"));
         }
-        Ok(self.take_text())
+        let name = self.take_text();
+        if (self.module_scope && is_strict_binding_name(&name))
+            || (self.await_count.is_some() && name == "await")
+        {
+            return Err(self.syntax(format_args!("invalid module binding name {name}")));
+        }
+        Ok(name)
     }
 
     fn property_name(&mut self) -> Result<String, Error> {
@@ -1171,6 +1639,37 @@ impl Parser<'_> {
     fn syntax(&self, message: impl std::fmt::Display) -> Error {
         Error::syntax(self.current().start, message)
     }
+}
+
+fn is_strict_binding_name(name: &str) -> bool {
+    matches!(
+        name,
+        "arguments"
+            | "eval"
+            | "await"
+            | "yield"
+            | "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "static"
+    )
+}
+
+pub(super) fn has_use_strict_directive(body: &[Stmt]) -> bool {
+    body.iter()
+        .map_while(|stmt| match stmt {
+            Stmt::Expr(Expr {
+                kind: ExprKind::Literal(Value::String(_)),
+                grouped: false,
+                strict_directive,
+                ..
+            }) => Some(*strict_directive),
+            _ => None,
+        })
+        .any(|strict| strict)
 }
 
 pub(super) fn collect_variables<'a>(statements: &'a [Stmt], names: &mut HashSet<&'a str>) {

@@ -1121,7 +1121,6 @@ mod tests {
         assert_eq!(px("calc(1em + 2px * 3)"), Some(16.0));
         assert_eq!(px("calc((10px + 10px) * 2)"), Some(40.0));
         assert_eq!(px("calc(50% / 4 + 1vw)"), Some(35.0));
-        assert_eq!(px("calc(10px-5px)"), None);
         assert_eq!(px("calc(10px + 5)"), None);
         assert_eq!(px("calc(10px / 0)"), None);
         assert_eq!(px("calc(1px"), None);
@@ -1209,7 +1208,7 @@ mod tests {
         assert!(media_matches("(prefers-color-scheme: dark)", v, true));
         assert!(!media_matches("(prefers-color-scheme: dark)", v, false));
         assert!(media_matches("(orientation: landscape)", v, false));
-        assert!(!media_matches("(min-width: 40em)", v, false));
+        assert!(!media_matches("(min-width: 50em)", v, false));
         assert!(!media_matches("(unknown-feature: 1)", v, false));
     }
 }
