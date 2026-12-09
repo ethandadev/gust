@@ -34,6 +34,13 @@ impl Evaluator<'_> {
                 self.call_array_native(n, this, args)
             }
             Native::IteratorSelf
+            | Native::AsyncIteratorSelf
+            | Native::GeneratorNext
+            | Native::GeneratorReturn
+            | Native::GeneratorThrow
+            | Native::AsyncGeneratorNext
+            | Native::AsyncGeneratorReturn
+            | Native::AsyncGeneratorThrow
             | Native::ArrayValues
             | Native::ArrayKeys
             | Native::ArrayEntries

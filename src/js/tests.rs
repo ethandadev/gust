@@ -1494,3 +1494,76 @@ fn strict_mode_changes_receivers_failed_writes_and_early_errors() {
         assert!(error.to_string().starts_with("SyntaxError"), "{source}: {error}");
     }
 }
+
+#[test]
+fn generators_yield_resume_delegate_and_unwind_through_finally() {
+    assert_eq!(
+        evaluate(
+            r#"
+            function* count(n) { for (var i = 0; i < n; i++) { var x = yield i; if (x) { i += x; } } return 'end'; }
+            var g = count(5);
+            var log = [g.next().value, g.next(2).value, g.next().value, JSON.stringify(g.next())];
+            function* inner() { var a = yield 1; var b = yield 2; return a + b; }
+            function* outer() { var r = yield* inner(); yield r; yield* [10, 11]; }
+            var o = outer(); var parts = [o.next().value, o.next(5).value, o.next(6).value, o.next().value, o.next().value, o.next().done];
+            var trace = [];
+            function* guarded() { try { yield 1; yield 2; } finally { trace.push('cleanup'); } }
+            for (var v of guarded()) { trace.push(v); break; }
+            var it = guarded(); it.next();
+            var returned = JSON.stringify(it.return(9)) + JSON.stringify(it.next());
+            function* catcher() { try { yield 1; } catch (e) { yield 'caught ' + e; } }
+            var c = catcher(); c.next();
+            var thrown = c.throw('boom').value;
+            var objectGen = { *items() { yield 1; yield 2; } };
+            class K { static *s() { yield 's'; } *[Symbol.iterator]() { yield 'k1'; yield 'k2'; } }
+            var spread = [...objectGen.items(), ...K.s(), ...new K()];
+            var proto = Object.getPrototypeOf(count) === Object.getPrototypeOf(function*(){});
+            var tag = Object.prototype.toString.call(count(1));
+            var self = count(1)[Symbol.iterator]() !== undefined;
+            var errors = [];
+            try { new count(); } catch (e) { errors.push(e.name); }
+            var running; function* reenter() { try { running.next(); } catch (e) { yield e.name; } }
+            running = reenter();
+            errors.push(running.next().value);
+            [log.join('|'), parts.join(), trace.join(), returned, thrown, spread.join(), proto, tag, self, errors.join()].join('/')
+            "#
+        ),
+        Value::String(
+            "0|3|4|{\"value\":\"end\",\"done\":true}/1,2,11,10,11,true/1,cleanup,cleanup/{\"value\":9,\"done\":true}{\"done\":true}/caught boom/1,2,s,k1,k2/true/[object Generator]/true/TypeError,TypeError"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn async_generators_for_await_and_await_in_loops_and_try() {
+    let mut realm = Realm::new();
+    realm
+        .eval(
+            r#"
+            var trace = [];
+            async function* ticker(n) { for (var i = 0; i < n; i++) { yield await Promise.resolve(i); } return 'done'; }
+            async function consume() {
+                for await (var v of ticker(3)) { trace.push(v); }
+                for await (var w of [Promise.resolve('a'), 'b']) { trace.push(w); }
+                var g = ticker(1);
+                trace.push(JSON.stringify(await g.next()), JSON.stringify(await g.next()), JSON.stringify(await g.next()));
+                try { await Promise.reject(new Error('bad')); } catch (e) { trace.push(e.message); } finally { trace.push('fin'); }
+                var results = [];
+                for (var i = 0; i < 3; i++) { results.push(await i); }
+                trace.push(results.join('') + (await 1 + await 2));
+            }
+            consume().then(() => trace.push('end'));
+            "#,
+            &mut (),
+        )
+        .unwrap();
+    realm.drain_jobs(&mut ());
+    assert_eq!(
+        realm.eval("trace.join('|')", &mut ()).unwrap(),
+        Value::String(
+            "0|1|2|a|b|{\"value\":0,\"done\":false}|{\"value\":\"done\",\"done\":true}|{\"done\":true}|bad|fin|0123|end"
+                .into()
+        )
+    );
+}
