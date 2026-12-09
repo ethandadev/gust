@@ -626,3 +626,27 @@ fn subresources_send_cookies_only_to_their_own_site() {
     let embedder = format!("https://alt.localhost:{}/page", fixture.port);
     assert_eq!(fetch_script(&embedder), "// cookie: \n");
 }
+
+#[test]
+fn document_cookie_api_shares_the_session_jar_and_refuses_http_only_and_insecure_origins() {
+    use crate::net::{document_cookie, set_document_cookie};
+    // A host nothing else in the suite uses, because the global session is shared.
+    let url = "https://document-cookie-api.example/app/page";
+    assert_eq!(document_cookie(url), "");
+    assert!(set_document_cookie(url, "theme=dark; Path=/"));
+    assert!(set_document_cookie(url, "lang=en"));
+    assert!(!set_document_cookie(url, "secret=1; HttpOnly"));
+    assert!(!set_document_cookie(url, "wide=1; Domain=example"));
+    // The longer default path (/app) sorts first, as RFC 6265 asks.
+    assert_eq!(document_cookie(url), "lang=en; theme=dark");
+    // Only this site's cookies, only over HTTPS.
+    assert_eq!(
+        document_cookie("https://other-document-cookie-api.example/"),
+        ""
+    );
+    assert!(!set_document_cookie(
+        "http://document-cookie-api.example/",
+        "a=1"
+    ));
+    assert_eq!(document_cookie("http://document-cookie-api.example/"), "");
+}

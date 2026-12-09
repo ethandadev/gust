@@ -106,6 +106,7 @@ extern "C" {
         source_len: usize,
     );
     fn gust_add_module_dependency(context: *mut c_void, specifier: *const u8, len: usize);
+    fn gust_add_cookie_write(context: *mut c_void, value: *const u8, len: usize);
     fn gust_add_socket_command(
         context: *mut c_void,
         kind: u8,
@@ -228,6 +229,18 @@ extern "C" fn gust_rust_load(url: *const c_char, context: *mut c_void) {
 }
 
 #[no_mangle]
+extern "C" fn gust_rust_load_from(
+    url: *const c_char,
+    initiator: *const c_char,
+    context: *mut c_void,
+) {
+    load_page(url, context, |url| {
+        let initiator = c_str(initiator).ok_or("navigation initiator is not valid UTF-8")?;
+        net::browse_from(url, initiator)
+    });
+}
+
+#[no_mangle]
 extern "C" fn gust_rust_post_form(
     url: *const c_char,
     document_url: *const c_char,
@@ -286,6 +299,8 @@ extern "C" fn gust_rust_open_document(
     url_len: usize,
     csp: *const u8,
     csp_len: usize,
+    cookies: *const u8,
+    cookies_len: usize,
     context: *mut c_void,
 ) -> *mut c_void {
     let result = catch_unwind(|| {
@@ -311,6 +326,7 @@ extern "C" fn gust_rust_open_document(
             },
             url,
             csp: text(csp, csp_len)?,
+            cookies: text(cookies, cookies_len)?,
         };
         render::RenderDocument::prepare_in(body, scripts_allowed, &context)
     });
@@ -738,6 +754,51 @@ extern "C" fn gust_rust_click_document(document: *mut c_void, node: usize, trust
         document.click(node, trusted)
     });
     result.unwrap_or(false)
+}
+
+/// Browser process: the cookies a script at `url` may read, written into `buffer`. Returns the
+/// byte length, which can exceed `capacity` (nothing is then written).
+#[no_mangle]
+extern "C" fn gust_rust_document_cookies(
+    url: *const c_char,
+    buffer: *mut u8,
+    capacity: usize,
+) -> usize {
+    catch_unwind(|| {
+        let Some(url) = c_str(url) else {
+            return 0;
+        };
+        let cookies = net::document_cookie(url);
+        if cookies.len() <= capacity && !buffer.is_null() {
+            // SAFETY: The caller provides `capacity` writable bytes.
+            unsafe { buffer.copy_from_nonoverlapping(cookies.as_ptr(), cookies.len()) };
+        }
+        cookies.len()
+    })
+    .unwrap_or(0)
+}
+
+/// Browser process: applies a page's `document.cookie` assignment to the cookie jar.
+#[no_mangle]
+extern "C" fn gust_rust_set_document_cookie(url: *const c_char, value: *const c_char) -> bool {
+    catch_unwind(|| match (c_str(url), c_str(value)) {
+        (Some(url), Some(value)) => net::set_document_cookie(url, value),
+        _ => false,
+    })
+    .unwrap_or(false)
+}
+
+/// Renderer process: hands the cookie writes a page made to `gust_add_cookie_write`.
+#[no_mangle]
+extern "C" fn gust_rust_drain_cookie_writes(document: *mut c_void, context: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let Some(document) = document_mut(document) else {
+            return;
+        };
+        for write in document.drain_cookie_writes() {
+            unsafe { gust_add_cookie_write(context, write.as_ptr(), write.len()) };
+        }
+    });
 }
 
 #[no_mangle]

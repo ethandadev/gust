@@ -251,6 +251,10 @@ pub(super) fn run_with_modules(
 }
 
 impl ScriptState {
+    pub fn take_cookie_writes(&mut self) -> Vec<String> {
+        self.host.env.cookies.take_writes()
+    }
+
     pub fn take_dynamic_imports(&mut self) -> Vec<gust_js::DynamicImportRequest> {
         self.realm.take_dynamic_import_requests()
     }
@@ -780,6 +784,9 @@ impl Host for DocumentHost<'_> {
         if object >= EVENT_START {
             return self.get_event(object, name);
         }
+        if object == 0 && name == "cookie" {
+            return Ok(string(&self.state.env.cookies.get()));
+        }
         if name == "addEventListener" && (object == WINDOW || object < CHILDREN) {
             return Ok(Value::HostFunction(ADD_LISTENER));
         }
@@ -835,6 +842,10 @@ impl Host for DocumentHost<'_> {
 
     fn set(&mut self, object: u64, name: &str, value: Value) -> Result<(), String> {
         if self.state.mse.is_read_only(object, name) {
+            return Ok(());
+        }
+        if object == 0 && name == "cookie" {
+            self.state.env.cookies.set(&value.to_js_string());
             return Ok(());
         }
         if let Some(canvas) = canvas2d_node(object) {

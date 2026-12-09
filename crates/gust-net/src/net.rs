@@ -379,6 +379,23 @@ pub fn browse_from(url: &str, initiator: &str) -> Result<Response, String> {
     )?)
 }
 
+/// What `document.cookie` returns for a page at `url`: the browsing session's cookies for that
+/// URL without the `HttpOnly` ones. Empty for anything but an HTTPS URL.
+pub fn document_cookie(url: &str) -> String {
+    if !url.starts_with("https://") {
+        return String::new();
+    }
+    browser_session().map_or_else(String::new, |session| session.jar.script_visible(url))
+}
+
+/// Applies a `document.cookie = value` assignment made by a page at `url` to the browsing
+/// session's jar with the same rules as a response header, except that a script cannot create or
+/// replace an `HttpOnly` cookie. Returns whether the cookie was stored.
+pub fn set_document_cookie(url: &str, value: &str) -> bool {
+    url.starts_with("https://")
+        && browser_session().is_some_and(|session| session.jar.set_from_script(url, value).is_ok())
+}
+
 pub fn submit_form(url: &str, document_url: &str, body: &str) -> Result<Response, String> {
     let browser = browser_session().ok_or("form submission requires macOS 12 or newer")?;
     Ok(fetch_inner(

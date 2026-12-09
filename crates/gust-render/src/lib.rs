@@ -17,6 +17,7 @@ mod grid;
 mod html;
 mod loader;
 mod mse;
+mod page_cookies;
 mod position;
 mod script;
 mod selectors;
@@ -63,6 +64,9 @@ pub struct SecurityContext {
     /// The `User-Agent` the browser sends for this document, reported as `navigator.userAgent`.
     /// Empty means "unknown": the property is then undefined, as for a document with no network.
     pub user_agent: String,
+    /// The cookies the page's scripts may read (`document.cookie`): `name=value` pairs joined with
+    /// `"; "`, without `HttpOnly` cookies. Taken from the browser's jar when the document opens.
+    pub cookies: String,
 }
 
 /// What a running page may learn about its own embedding, and the rules it must obey.
@@ -70,6 +74,7 @@ pub struct SecurityContext {
 pub(crate) struct PageEnv {
     pub csp: csp::Policies,
     pub user_agent: String,
+    pub cookies: page_cookies::PageCookies,
 }
 
 /// An external script the browser process should fetch.
@@ -145,6 +150,7 @@ pub struct RenderDocument {
     policy_errors: Vec<String>,
     policies: csp::Policies,
     user_agent: String,
+    cookies: page_cookies::PageCookies,
     script_bytes: usize,
     stylesheets: Vec<LinkedStylesheet>,
     modules: ModuleGraph,
@@ -257,6 +263,7 @@ impl RenderDocument {
             policy_errors: plan.errors,
             policies,
             user_agent: context.user_agent.clone(),
+            cookies: page_cookies::PageCookies::new(&context.cookies, !context.url.is_empty()),
             script_bytes: 0,
             stylesheets,
             modules: ModuleGraph::default(),
@@ -418,6 +425,7 @@ impl RenderDocument {
                 PageEnv {
                     csp: self.policies.clone(),
                     user_agent: self.user_agent.clone(),
+                    cookies: std::mem::take(&mut self.cookies),
                 },
             );
             errors.extend(run_errors);
@@ -522,6 +530,14 @@ impl RenderDocument {
         self.script_state
             .as_ref()
             .and_then(script::ScriptState::next_timer_delay)
+    }
+
+    /// The `document.cookie` assignments the page made since the last call, in order. The browser
+    /// applies each to its cookie jar.
+    pub fn drain_cookie_writes(&mut self) -> Vec<String> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_cookie_writes)
     }
 
     pub fn drain_websocket_commands(&mut self) -> Vec<WebSocketCommand> {
@@ -2194,6 +2210,7 @@ mod tests {
             url: "https://m.example.com/watch?v=1".into(),
             csp: csp.into(),
             user_agent: "Test/1.0".into(),
+            cookies: "seen=1; other=2".into(),
         }
     }
 
@@ -2316,6 +2333,38 @@ mod tests {
             "script-src 'unsafe-inline'; require-trusted-types-for 'script'; trusted-types good",
         );
         assert_eq!(body_text(&doc), "aBC");
+    }
+
+    #[test]
+    fn document_cookie_reads_the_snapshot_and_queues_writes_for_the_browser() {
+        let page = "<body></body><script>\
+            var before = document.cookie;\
+            document.cookie = 'theme=dark; Path=/';\
+            document.cookie = 'seen=2';\
+            document.cookie = 'tracker=1; HttpOnly';\
+            document.body.textContent = before + ' | ' + document.cookie;\
+            </script>";
+        let mut doc = run_in(page, "");
+        assert_eq!(
+            body_text(&doc),
+            "seen=1; other=2 | seen=2; other=2; theme=dark"
+        );
+        assert_eq!(
+            doc.drain_cookie_writes(),
+            ["theme=dark; Path=/", "seen=2"],
+            "HttpOnly writes never reach the browser"
+        );
+        assert!(doc.drain_cookie_writes().is_empty());
+    }
+
+    #[test]
+    fn documents_without_a_network_origin_have_no_document_cookie() {
+        let page = "<body></body><script>document.cookie = 'a=1'; \
+            document.body.textContent = String(document.cookie);</script>";
+        let mut doc = RenderDocument::prepare(page.as_bytes(), true).unwrap();
+        doc.run_scripts();
+        assert_eq!(body_text(&doc), "");
+        assert!(doc.drain_cookie_writes().is_empty());
     }
 
     #[test]
