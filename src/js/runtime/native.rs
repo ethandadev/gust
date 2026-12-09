@@ -246,6 +246,7 @@ natives! {
     DateToLocaleDateString("Date.prototype.toLocaleDateString", 0),
     DateToLocaleTimeString("Date.prototype.toLocaleTimeString", 0),
     DateToPrimitive("Date.prototype.@@toPrimitive", 1),
+    ProxyRevocable("Proxy.revocable", 2),
     // Hook used by the JavaScript prelude; removed from the global scope afterwards.
     InternalDefineGlobal("__gustDefineGlobal", 2),
 }
@@ -295,6 +296,11 @@ impl Realm {
         }
         // Constructors that need a `prototype` object of their own.
         let mut roots: HashMap<&'static str, ObjectId> = HashMap::new();
+        {
+            let proxy = ObjectId { realm, index: Builtin::Proxy as usize };
+            roots.insert("Proxy", proxy);
+            self.global_binding("Proxy", Value::Object(proxy));
+        }
         for (name, builtin) in [
             ("Object", Builtin::Object),
             ("Array", Builtin::Array),
@@ -405,6 +411,7 @@ impl Realm {
             (Builtin::Set, "Set", 0.0),
             (Builtin::WeakMap, "WeakMap", 0.0),
             (Builtin::WeakSet, "WeakSet", 0.0),
+            (Builtin::Proxy, "Proxy", 2.0),
             (Builtin::RegExp, "RegExp", 2.0),
             (Builtin::Date, "Date", 7.0),
             (Builtin::Error, "Error", 1.0),

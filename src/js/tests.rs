@@ -2027,3 +2027,50 @@ out.join('|')
         Value::String("2|3|1|a|a,b||TypeError|x,y|1|2".into())
     );
 }
+
+#[test]
+fn proxy_traps_intercept_property_access_calls_and_reflection() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var log = [];
+var target = { a: 1, b: 2 };
+var p = new Proxy(target, {
+  get(t, k, r) { log.push('get:' + String(k)); return k in t ? t[k] : 'dflt'; },
+  set(t, k, v) { log.push('set:' + k); t[k] = v * 2; return true; },
+  has(t, k) { log.push('has:' + k); return k !== 'hidden' && k in t; },
+  deleteProperty(t, k) { log.push('del:' + k); delete t[k]; return true; },
+  ownKeys(t) { log.push('keys'); return Reflect.ownKeys(t); },
+  getPrototypeOf() { return Array.prototype; },
+});
+out.push(p.a, p.zzz);
+p.c = 5;
+out.push(target.c, 'a' in p, 'hidden' in p);
+delete p.a;
+out.push(Object.keys(p).join(), p instanceof Array);
+out.push(log.join(','));
+var fp = new Proxy(function (a, b) { return a + b; }, {
+  apply(t, thisArg, args) { return 'applied:' + t(...args); },
+  construct(t, args) { return { made: args.length }; },
+});
+out.push(typeof fp, fp(1, 2), new fp(1, 2, 3).made);
+var plain = new Proxy({}, {});
+plain.x = 1;
+out.push(plain.x, Array.isArray(new Proxy([], {})), typeof plain);
+var r = Proxy.revocable({}, {});
+r.revoke();
+try { r.proxy.x; } catch (e) { out.push(e.name); }
+try { Proxy({}, {}); } catch (e) { out.push(e.name); }
+try { new Proxy(1, {}); } catch (e) { out.push(e.name); }
+var arrp = new Proxy([1, 2, 3], {});
+out.push(arrp.length, arrp.map(function (x) { return x * 2; }).join());
+out.join('|')
+"#
+        ),
+        Value::String(
+            "1|dflt|10|true|false|b,c|true|get:a,get:zzz,set:c,has:a,has:hidden,del:a,keys|function|applied:3|3|1|true|object|TypeError|TypeError|TypeError|3|2,4,6"
+                .into()
+        )
+    );
+}

@@ -248,9 +248,11 @@ impl Evaluator<'_> {
                     ) && !closure.function.asynchronous && !closure.function.generator
                 }
                 Some(ObjectKind::BoundFunction { .. }) => true,
+                Some(ObjectKind::Proxy { constructor, .. }) => *constructor,
                 Some(ObjectKind::Builtin(builtin)) => matches!(
                     builtin,
                     Builtin::Object
+                        | Builtin::Proxy
                         | Builtin::Array
                         | Builtin::Set
                         | Builtin::RegExp

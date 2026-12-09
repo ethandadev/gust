@@ -176,6 +176,7 @@ impl Evaluator<'_> {
                 };
                 Ok(Value::String(format!("function {name}() {{ [native code] }}")))
             }
+            Native::ProxyRevocable => self.proxy_revocable(args),
             Native::InternalDefineGlobal => {
                 self.realm.global_binding(&arg(0).to_js_string(), arg(1));
                 Ok(Value::Undefined)
@@ -248,13 +249,7 @@ impl Evaluator<'_> {
             }
             Native::ReflectOwnKeys => {
                 self.require_object(&arg(0), "Reflect.ownKeys")?;
-                let mut keys = self
-                    .own_property_names(&arg(0))?
-                    .into_iter()
-                    .filter(|key| !key.starts_with('\0'))
-                    .map(Value::String)
-                    .collect::<Vec<_>>();
-                keys.extend(self.own_symbol_keys(&arg(0), false)?);
+                let keys = self.own_keys_of(&arg(0))?;
                 self.new_array(keys)
             }
             Native::ReflectPreventExtensions => {

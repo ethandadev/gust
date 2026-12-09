@@ -42,6 +42,7 @@ use native::Native;
 
 #[path = "promise.rs"]
 mod promise;
+mod proxy;
 use promise::{PromiseCallback, PromiseJob, PromiseState};
 
 mod async_function;
@@ -682,6 +683,15 @@ enum ObjectKind {
         mode: u8,
     },
     Math,
+    /// A Proxy exotic object; a revoked proxy has no target or handler.
+    Proxy {
+        target: Option<ObjectId>,
+        handler: Option<ObjectId>,
+        callable: bool,
+        constructor: bool,
+    },
+    /// The `revoke` function returned by `Proxy.revocable`.
+    ProxyRevoker(Option<ObjectId>),
     Regex {
         source: String,
         flags: String,
@@ -731,6 +741,7 @@ enum Builtin {
     URIError,
     EvalError,
     ErrorToString,
+    Proxy,
     WeakMap,
     WeakSet,
     WeakGet,
@@ -849,6 +860,7 @@ impl Builtin {
         Self::URIError,
         Self::EvalError,
         Self::ErrorToString,
+        Self::Proxy,
         Self::WeakMap,
         Self::WeakSet,
         Self::WeakGet,
@@ -2220,6 +2232,8 @@ impl<'a> Evaluator<'a> {
                         | ObjectKind::PromiseCallback(_)
                         | ObjectKind::Builtin(_)
                         | ObjectKind::Native(_)
+                        | ObjectKind::Proxy { callable: true, .. }
+                        | ObjectKind::ProxyRevoker(_)
                 ) {
                     "function"
                 } else {
@@ -2316,6 +2330,9 @@ impl<'a> Evaluator<'a> {
         let Value::Object(id) = target else {
             return Err(Error::type_error("expected object"));
         };
+        if let Some((_, proxy_target, handler)) = self.proxy_of(target)? {
+            return self.proxy_set_prototype_of(proxy_target, handler, prototype);
+        }
         let index = self.realm.check_object(*id)?;
         let proto = match prototype {
             Value::Null => None,
@@ -2383,6 +2400,15 @@ impl<'a> Evaluator<'a> {
             return Err(Error::type_error("value is not a constructor"));
         };
         let index = self.realm.check_object(id)?;
+        if matches!(self.realm.objects[index].kind, ObjectKind::Builtin(Builtin::Proxy)) {
+            return self.proxy_create(args);
+        }
+        if let ObjectKind::Proxy { constructor, .. } = self.realm.objects[index].kind {
+            if !constructor {
+                return Err(Error::type_error("value is not a constructor"));
+            }
+            return self.proxy_construct(id, args, new_target);
+        }
         if let ObjectKind::BoundFunction {
             target,
             args: bound_args,
@@ -2507,15 +2533,8 @@ impl<'a> Evaluator<'a> {
                 "right operand of instanceof is not callable",
             ));
         };
-        let index = self.realm.check_object(id)?;
-        if !matches!(
-            self.realm.objects[index].kind,
-            ObjectKind::Function(_)
-                | ObjectKind::BoundFunction { .. }
-                | ObjectKind::PromiseCallback(_)
-                | ObjectKind::Builtin(_)
-                | ObjectKind::Native(_)
-        ) {
+        self.realm.check_object(id)?;
+        if !self.is_callable(&constructor) {
             return Err(Error::type_error(
                 "right operand of instanceof is not callable",
             ));
@@ -2527,8 +2546,16 @@ impl<'a> Evaluator<'a> {
             return Err(Error::type_error("constructor prototype is not an object"));
         };
         loop {
-            let index = self.realm.check_object(current)?;
-            match self.realm.objects[index].prototype {
+            let next = if let Some((target, handler)) = self.proxy_ref(current)? {
+                match self.proxy_get_prototype_of(target, handler)? {
+                    Value::Object(next) => Some(next),
+                    _ => None,
+                }
+            } else {
+                let index = self.realm.check_object(current)?;
+                self.realm.objects[index].prototype
+            };
+            match next {
                 Some(next) if next == prototype => return Ok(Value::Bool(true)),
                 Some(next) => current = next,
                 None => return Ok(Value::Bool(false)),
@@ -2607,6 +2634,9 @@ impl<'a> Evaluator<'a> {
         let Value::Object(id) = value else {
             return Ok(Vec::new());
         };
+        if let Ok(Some((target, _))) = self.proxy_ref(*id) {
+            return self.own_symbol_keys(&Value::Object(target), enumerable_only);
+        }
         let object = &self.realm.objects[self.realm.check_object(*id)?];
         Ok(object
             .property_order
@@ -2684,6 +2714,11 @@ impl<'a> Evaluator<'a> {
             Value::Symbol(..) => self.primitive_property(self.realm.symbol_prototype, base, key),
             Value::Object(id) => {
                 let mut index = self.realm.check_object(*id)?;
+                if matches!(self.realm.objects[index].kind, ObjectKind::Proxy { .. }) {
+                    if let Some((target, handler)) = self.proxy_ref(*id)? {
+                        return self.proxy_get(*id, target, handler, key);
+                    }
+                }
                 loop {
                     let object = &self.realm.objects[index];
                     if let ObjectKind::Uint8Array(view) = object.kind {
@@ -3052,6 +3087,11 @@ impl<'a> Evaluator<'a> {
                     .is_none_or(|index| (index as usize) >= text.encode_utf16().count())),
             Value::Object(id) => {
                 let index = self.realm.check_object(*id)?;
+                if matches!(self.realm.objects[index].kind, ObjectKind::Proxy { .. }) {
+                    if let Some((target, handler)) = self.proxy_ref(*id)? {
+                        return self.proxy_delete(target, handler, key);
+                    }
+                }
                 let object = &mut self.realm.objects[index];
                 if let ObjectKind::Uint8Array(view) = object.kind {
                     if binary::view_index(view, key).is_some() {
@@ -3091,6 +3131,11 @@ impl<'a> Evaluator<'a> {
                 || array_index(key).is_some_and(|i| (i as usize) < data.borrow().len())),
             Value::Object(id) => {
                 let mut index = self.realm.check_object(*id)?;
+                if matches!(self.realm.objects[index].kind, ObjectKind::Proxy { .. }) {
+                    if let Some((target, handler)) = self.proxy_ref(*id)? {
+                        return self.proxy_has(target, handler, key);
+                    }
+                }
                 loop {
                     let object = &self.realm.objects[index];
                     let found = object.properties.contains_key(key)
@@ -3152,6 +3197,11 @@ impl<'a> Evaluator<'a> {
             }
             Value::Object(id) => {
                 let index = self.realm.check_object(*id)?;
+                if matches!(self.realm.objects[index].kind, ObjectKind::Proxy { .. }) {
+                    if let Some((target, handler)) = self.proxy_ref(*id)? {
+                        return self.proxy_set(*id, target, handler, key, value);
+                    }
+                }
                 if self.realm.objects[index].module_exports.is_some() {
                     return Err(Error::type_error("cannot assign to a module namespace"));
                 }
@@ -3377,6 +3427,10 @@ impl<'a> Evaluator<'a> {
             return self.invoke(target, bound_receiver, &combined);
         }
         let closure = match &self.realm.objects[index].kind {
+            ObjectKind::Proxy { callable: true, .. } => {
+                return self.nested(|this| this.proxy_call(id, receiver, args));
+            }
+            ObjectKind::ProxyRevoker(_) => return self.proxy_revoke(id),
             ObjectKind::Builtin(builtin) => return self.call_builtin(*builtin, receiver, args),
             ObjectKind::Native(native) => return self.call_native(*native, receiver, args),
             ObjectKind::PromiseCallback(callback) => {
@@ -4466,9 +4520,20 @@ impl<'a> Evaluator<'a> {
                 };
                 Ok(Value::Bool(found))
             }
+            Builtin::Proxy => Err(Error::type_error("Constructor Proxy requires 'new'")),
             Builtin::ObjectGetOwnPropertyNames => {
                 let value = args.first().unwrap_or(&Value::Undefined);
-                let keys = self.own_property_names(value)?;
+                let keys = if self.proxy_of(value)?.is_some() {
+                    self.own_keys_of(value)?
+                        .into_iter()
+                        .filter_map(|key| match key {
+                            Value::String(name) => Some(name),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    self.own_property_names(value)?
+                };
                 let result = self.realm.new_object(ObjectKind::Array { length: 0 })?;
                 for (index, key) in keys.into_iter().enumerate() {
                     self.set_property(&result, &index.to_string(), Value::String(key))?;
@@ -4581,6 +4646,10 @@ impl<'a> Evaluator<'a> {
             Builtin::ObjectGetOwnPropertyDescriptor => {
                 let target = args.first().unwrap_or(&Value::Undefined);
                 let key = args.get(1).unwrap_or(&Value::Undefined);
+                if let Some((_, proxy_target, handler)) = self.proxy_of(target)? {
+                    let key = self.to_property_key(key)?;
+                    return self.proxy_get_own_property_descriptor(proxy_target, handler, &key);
+                }
                 let key_name = self.realm.property_name(key);
                 let descriptor = match target {
                     Value::Null | Value::Undefined => {
@@ -4695,6 +4764,12 @@ impl<'a> Evaluator<'a> {
                         "Object.defineProperty target must be an object",
                     ));
                 };
+                if let Some((proxy_target, handler)) = self.proxy_ref(*target)? {
+                    let key = self.to_property_key(args.get(1).unwrap_or(&Value::Undefined))?;
+                    let descriptor = args.get(2).cloned().unwrap_or(Value::Undefined);
+                    self.proxy_define_property(proxy_target, handler, &key, &descriptor)?;
+                    return Ok(Value::Object(*target));
+                }
                 let key = args.get(1).unwrap_or(&Value::Undefined);
                 let key = self.realm.property_name(key);
                 let descriptor = args.get(2).unwrap_or(&Value::Undefined);
@@ -4862,14 +4937,19 @@ impl<'a> Evaluator<'a> {
                 Ok(array)
             }
             Builtin::ArrayIsArray => {
-                let result = if let Some(Value::Object(id)) = args.first() {
-                    matches!(
-                        self.realm.objects[self.realm.check_object(*id)?].kind,
+                let mut current = args.first().cloned();
+                let mut result = false;
+                while let Some(Value::Object(id)) = current {
+                    if let Some((target, _)) = self.proxy_ref(id)? {
+                        current = Some(Value::Object(target));
+                        continue;
+                    }
+                    result = matches!(
+                        self.realm.objects[self.realm.check_object(id)?].kind,
                         ObjectKind::Array { .. }
-                    )
-                } else {
-                    false
-                };
+                    );
+                    break;
+                }
                 Ok(Value::Bool(result))
             }
             Builtin::Symbol => {
@@ -4970,6 +5050,9 @@ impl<'a> Evaluator<'a> {
                 let Some(Value::Object(id)) = args.first() else {
                     return Err(Error::type_error("expected object"));
                 };
+                if let Some((target, handler)) = self.proxy_ref(*id)? {
+                    return self.proxy_get_prototype_of(target, handler);
+                }
                 let index = self.realm.check_object(*id)?;
                 Ok(self.realm.objects[index]
                     .prototype
@@ -4982,7 +5065,11 @@ impl<'a> Evaluator<'a> {
             }
             Builtin::ObjectKeys => {
                 let value = args.first().unwrap_or(&Value::Undefined);
-                let keys = self.own_keys(value)?;
+                let keys = if self.proxy_of(value)?.is_some() {
+                    self.proxy_enumerable_keys(value)?
+                } else {
+                    self.own_keys(value)?
+                };
                 let result = self.realm.new_object(ObjectKind::Array { length: 0 })?;
                 for (index, key) in keys.into_iter().enumerate() {
                     self.set_property(&result, &index.to_string(), Value::String(key))?;
@@ -5018,6 +5105,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn own_property_names(&self, value: &Value) -> Result<Vec<String>, Error> {
+        if let Value::Object(id) = value {
+            if let Ok(Some((target, _))) = self.proxy_ref(*id) {
+                return self.own_property_names(&Value::Object(target));
+            }
+        }
         match value {
             Value::Object(id) => {
                 let object = &self.realm.objects[self.realm.check_object(*id)?];
@@ -5056,6 +5148,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn own_keys(&self, value: &Value) -> Result<Vec<String>, Error> {
+        if let Value::Object(id) = value {
+            if let Ok(Some((target, _))) = self.proxy_ref(*id) {
+                return self.own_keys(&Value::Object(target));
+            }
+        }
         match value {
             Value::Object(id) => {
                 let object = &self.realm.objects[self.realm.check_object(*id)?];
