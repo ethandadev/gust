@@ -175,6 +175,7 @@ pub(super) enum Binary {
     Multiply,
     Divide,
     Remainder,
+    Exponent,
     StrictEqual,
     StrictNotEqual,
     Equal,
@@ -1062,6 +1063,7 @@ impl<'a> Parser<'a> {
             Tag::PlusAssign => Some(Binary::Add),
             Tag::MinusAssign => Some(Binary::Subtract),
             Tag::StarAssign => Some(Binary::Multiply),
+            Tag::StarStarAssign => Some(Binary::Exponent),
             Tag::SlashAssign => Some(Binary::Divide),
             Tag::PercentAssign => Some(Binary::Remainder),
             Tag::BitAndAssign => Some(Binary::BitAnd),
@@ -1131,7 +1133,13 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.advance();
-            let right = self.binary(precedence + 1)?;
+            if matches!(op, Binary::Exponent)
+                && matches!(left.kind, ExprKind::Unary(..) | ExprKind::Await(..))
+                && !left.grouped
+            {
+                return Err(self.syntax("unary operator before ** needs parentheses"));
+            }
+            let right = self.binary(if matches!(op, Binary::Exponent) { precedence } else { precedence + 1 })?;
             let conflicts = |expr: &Expr| {
                 !expr.grouped
                     && matches!(
@@ -1751,6 +1759,7 @@ fn binary_operator(tag: Tag) -> Option<(u8, Binary)> {
         Tag::Star => (10, Binary::Multiply),
         Tag::Slash => (10, Binary::Divide),
         Tag::Percent => (10, Binary::Remainder),
+        Tag::StarStar => (11, Binary::Exponent),
         _ => return None,
     })
 }

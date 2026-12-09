@@ -1146,3 +1146,14 @@ fn object_method_shorthand_keeps_its_receiver_and_is_not_constructible() {
         Value::Bool(true)
     );
 }
+
+#[test]
+fn exponent_operator_is_right_associative_and_follows_javascript_special_cases() {
+    assert_eq!(
+        evaluate("let x = 3; x **= 2; let n = 1 ** Infinity; let m = (-1) ** Infinity; (2 ** 3 ** 2) === 512 && (-2) ** 2 === 4 && 2 ** -1 === 0.5 && NaN ** 0 === 1 && x === 9 && n !== n && m !== m"),
+        Value::Bool(true)
+    );
+    for source in ["-2 ** 2", "typeof 2 ** 2"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
