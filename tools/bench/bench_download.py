@@ -47,11 +47,12 @@ def run_bench(args):
         GUST_BENCH_RUNS=str(args.runs),
     )
     command = [
-        "cargo", "test", "--locked", "bench_single_versus_segmented_throughput",
+        "cargo", "test", "--locked", "-p", "gust-net", "bench_single_versus_segmented_throughput",
         "--", "--ignored", "--nocapture", "--test-threads=1",
     ]
     if args.release:
-        command.insert(2, "--release")
+        # A release build compiles the loopback test hooks out, and the fixture needs them.
+        command[2:2] = ["--release", "--features", "test-hooks"]
     print("running:", " ".join(command), flush=True)
     process = subprocess.run(
         command, cwd=ROOT, env=environment, capture_output=True, text=True
