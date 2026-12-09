@@ -211,8 +211,9 @@ static BOOL IsLoopbackHost(NSString *host) {
 }
 
 - (void)URLSession:(NSURLSession *)session
-     didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
-       completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+                  task:(NSURLSessionTask *)task
+   didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+     completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
     NSURLProtectionSpace *space = challenge.protectionSpace;
     if (self.fixtureRoot == nil ||
         ![space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
@@ -243,6 +244,28 @@ static BOOL IsLoopbackHost(NSString *host) {
     completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
 }
 @end
+
+static NSURLSession *MakeSession(void) {
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = idleTimeout;
+    configuration.timeoutIntervalForResource = resourceTimeout;
+    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    configuration.URLCache = nil;
+    configuration.HTTPCookieStorage = nil;
+    configuration.HTTPShouldSetCookies = NO;
+    configuration.URLCredentialStorage = nil;
+    configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
+    // A nil delegate queue gives the session a private serial queue. It can deliver
+    // callbacks while either the command-line main thread or a worker waits in a fetch.
+    return [NSURLSession sessionWithConfiguration:configuration delegate:nil delegateQueue:nil];
+}
+
+static NSURLSession *SharedSession(void) {
+    static NSURLSession *session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ session = MakeSession(); });
+    return session;
+}
 
 static RustwebBytes BytesForData(NSData *data) {
     return (RustwebBytes){ .data = data.bytes, .len = data.length };
@@ -304,30 +327,31 @@ void rustweb_fetch(RustwebBytes rawURL, RustwebBytes rawDocumentURL, RustwebByte
         delegate.completed = dispatch_semaphore_create(0);
         delegate.body = [NSMutableData data];
 
-        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        configuration.timeoutIntervalForRequest = idleTimeout;
-        configuration.timeoutIntervalForResource = resourceTimeout;
-        configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-        configuration.URLCache = nil;
-        configuration.HTTPCookieStorage = nil;
-        configuration.HTTPShouldSetCookies = NO;
-        configuration.URLCredentialStorage = nil;
-
-        // A nil delegate queue gives the session a private serial queue. It can deliver
-        // callbacks while either the command-line main thread or a worker waits here.
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration delegate:delegate delegateQueue:nil];
+        // Requests without a fixture anchor share one session, so scripts and later pages
+        // reuse the document's connection (HTTP/2 multiplexing) and its TLS session tickets.
+        // A fixture request keeps a private session: a connection that was trusted through a
+        // test anchor must never serve a request that has none.
+        BOOL fixture = delegate.fixtureRoot != nil;
+        NSURLSession *session = fixture ? MakeSession() : SharedSession();
         NSURLSessionDataTask *task = [session dataTaskWithURL:url];
+        // The task delegate keeps each request's limits, origin and trust anchor separate.
+        task.delegate = delegate;
         delegate.startedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [task resume];
 
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)((resourceTimeout + 2) * NSEC_PER_SEC));
         if (dispatch_semaphore_wait(delegate.completed, deadline) != 0) {
-            [session invalidateAndCancel];
+            [task cancel];
+            if (fixture) {
+                [session invalidateAndCancel];
+            }
             WriteResult(out, nil, @"HTTPS request timed out");
             return;
         }
 
-        [session finishTasksAndInvalidate];
+        if (fixture) {
+            [session finishTasksAndInvalidate];
+        }
         WriteResult(out, delegate, delegate.failure);
     }
 }
