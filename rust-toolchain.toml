@@ -1,0 +1,5 @@
+# Use whatever stable toolchain is installed (rustup does not download one that is already
+# present) and make sure the formatter and linter that CI runs are available with it.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
