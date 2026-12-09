@@ -1,0 +1,12 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+body { margin: 10px; font: 14px sans-serif; }
+.grid { display: grid; grid-template-columns: 1fr 2fr 100px; gap: 10px; }
+.grid div { background: #cde; padding: 10px; }
+.g2 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 20px; }
+.g2 div { background: #fdc; height: 40px; }
+.grid .span { grid-column: span 2; background: #cfc; }
+</style></head><body>
+<div class="grid"><div>One</div><div>Two</div><div>Three</div><div>Four</div><div class="span">Five spans</div></div>
+<div class="g2"><div></div><div></div><div></div><div></div><div></div></div>
+</body></html>
