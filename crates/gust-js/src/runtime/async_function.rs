@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::js::*;
+    use crate::*;
 
     fn eval(realm: &mut Realm, source: &str) -> Value {
         realm.eval(source, &mut ()).expect("evaluate script")

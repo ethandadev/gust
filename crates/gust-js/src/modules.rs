@@ -671,7 +671,7 @@ mod tests {
     #[test]
     fn dynamic_import_is_an_expression_with_the_defining_modules_url() {
         let source = "import('./next.js'); import.meta.url;";
-        assert!(crate::js::module_dependencies(source).unwrap().is_empty());
+        assert!(crate::module_dependencies(source).unwrap().is_empty());
         let mut realm = Realm::new();
         let entry = "https://example.test/user/page";
         let mut no_dependencies = |_: &str, _: &str| panic!("unexpected static dependency");

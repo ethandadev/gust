@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "gust"
 version = "0.1.0"
+dependencies = [
+ "gust-js",
+]
+
+[[package]]
+name = "gust-js"
+version = "0.1.0"

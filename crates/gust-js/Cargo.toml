@@ -1,0 +1,11 @@
+[package]
+name = "gust-js"
+description = "Gust's original ECMAScript interpreter and its browser-host boundary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

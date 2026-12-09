@@ -3,13 +3,14 @@ mod downloads;
 mod ext;
 mod gl_buffer;
 mod gl_program;
-mod js;
+
 mod net;
-mod radix;
+
 mod render;
 mod socket;
 mod webgl;
 
+use gust_js as js;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::Path;

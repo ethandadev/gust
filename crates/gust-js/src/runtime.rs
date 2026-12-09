@@ -453,7 +453,7 @@ impl Realm {
     }
 
     /// Allocates a plain JavaScript object with the supplied own data properties.
-    pub(crate) fn host_record(&mut self, properties: &[(&str, Value)]) -> Result<Value, Error> {
+    pub fn host_record(&mut self, properties: &[(&str, Value)]) -> Result<Value, Error> {
         let Value::Object(id) = self.new_object(ObjectKind::Ordinary)? else {
             unreachable!();
         };

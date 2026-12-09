@@ -1,7 +1,7 @@
 //! Object literal evaluation and own-property definition helpers.
 
 use super::*;
-use crate::js::parser::{ObjectMember, Pattern, PatternElement, PropKey};
+use crate::parser::{ObjectMember, Pattern, PatternElement, PropKey};
 
 impl Evaluator<'_> {
     /// Evaluates a property key to a string or symbol value.

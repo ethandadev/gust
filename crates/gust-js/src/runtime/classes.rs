@@ -1,7 +1,7 @@
 //! Class definitions, `super`, `new.target` and derived-constructor `this`.
 
 use super::*;
-use crate::js::parser::{Class, MemberKind};
+use crate::parser::{Class, MemberKind};
 
 /// Instance elements installed on each new object of a class.
 pub(super) struct ClassInfo {

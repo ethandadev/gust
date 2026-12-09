@@ -2,6 +2,7 @@
 
 mod lexer;
 mod parser;
+mod radix;
 mod regex;
 mod runtime;
 

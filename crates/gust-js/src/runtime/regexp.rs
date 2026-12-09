@@ -1,7 +1,7 @@
 //! RegExp objects and the string methods that use them.
 
 use super::*;
-use crate::js::regex::{Failure as RegexFailure, Flags, Match, Regex};
+use crate::regex::{Failure as RegexFailure, Flags, Match, Regex};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
