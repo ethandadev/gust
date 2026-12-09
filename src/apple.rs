@@ -97,6 +97,9 @@ pub fn write_png(path: &str, pixels: &[u8], width: u32, height: u32) -> Result<(
 #[no_mangle]
 extern "C" fn gust_rust_load(url: *const c_char, context: *mut c_void) {
     let result = catch_unwind(|| {
+        if url.is_null() {
+            return Err("missing URL".into());
+        }
         // The native caller supplies a live NUL-terminated UTF-8 string and context.
         let url = unsafe { CStr::from_ptr(url) }
             .to_str()
@@ -131,6 +134,9 @@ extern "C" fn gust_rust_open_document(
     context: *mut c_void,
 ) -> *mut c_void {
     let result = catch_unwind(|| {
+        if body.is_null() && len != 0 {
+            return Err("missing document bytes".into());
+        }
         // NSData owns the buffer for the duration of this call, and the parser
         // retains its own DOM.
         let body = if len == 0 {
@@ -155,7 +161,7 @@ extern "C" fn gust_rust_open_document(
 
 #[no_mangle]
 extern "C" fn gust_rust_might_request_scripts(body: *const u8, len: usize) -> bool {
-    if !(7..=8 * 1024 * 1024).contains(&len) {
+    if body.is_null() || !(7..=8 * 1024 * 1024).contains(&len) {
         return false;
     }
     let bytes = unsafe { slice::from_raw_parts(body, len) };
@@ -169,11 +175,17 @@ extern "C" fn gust_rust_might_request_scripts(body: *const u8, len: usize) -> bo
 
 #[no_mangle]
 extern "C" fn gust_rust_collect_scripts(document: *const c_void, context: *mut c_void) {
-    // The renderer serializes use of this document.
-    let document = unsafe { &*document.cast::<render::RenderDocument>() };
-    for (slot, src) in document.external_scripts().take(8) {
-        unsafe { gust_add_external_script(context, slot, src.as_ptr(), src.len()) };
+    if document.is_null() {
+        return;
     }
+    // A panic must not unwind into the Objective-C caller.
+    let _ = catch_unwind(|| {
+        // The renderer serializes use of this document.
+        let document = unsafe { &*document.cast::<render::RenderDocument>() };
+        for (slot, src) in document.external_scripts().take(8) {
+            unsafe { gust_add_external_script(context, slot, src.as_ptr(), src.len()) };
+        }
+    });
 }
 
 #[no_mangle]
@@ -184,10 +196,13 @@ extern "C" fn gust_rust_fetch_script(
     context: *mut c_void,
 ) {
     let result = catch_unwind(|| {
+        if document_url.is_null() {
+            return Err("missing document URL".into());
+        }
         let document_url = unsafe { CStr::from_ptr(document_url) }
             .to_str()
             .map_err(|_| "invalid document URL")?;
-        if len == 0 {
+        if len == 0 || src.is_null() {
             return Err("empty script URL".into());
         }
         let src = std::str::from_utf8(unsafe { slice::from_raw_parts(src, len) })
@@ -206,12 +221,16 @@ extern "C" fn gust_rust_provide_script(
     source: *const u8,
     len: usize,
 ) {
-    if len > 0 && len <= 256 * 1024 {
+    if document.is_null() || source.is_null() || len == 0 || len > 256 * 1024 {
+        return;
+    }
+    // A panic must not unwind into the Objective-C caller.
+    let _ = catch_unwind(|| {
         if let Ok(source) = std::str::from_utf8(unsafe { slice::from_raw_parts(source, len) }) {
             let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
             document.provide_script(slot, source);
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -224,6 +243,9 @@ extern "C" fn gust_rust_close_document(document: *mut c_void) {
 
 #[no_mangle]
 extern "C" fn gust_rust_click_document(document: *mut c_void, node: usize, trusted: bool) -> bool {
+    if document.is_null() {
+        return false;
+    }
     let result = catch_unwind(|| {
         // XPC keeps the document alive and serializes DOM events with paint.
         let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
@@ -242,6 +264,10 @@ extern "C" fn gust_rust_paint_document(
     report_initial: bool,
     context: *mut c_void,
 ) {
+    if document.is_null() {
+        report_error(context, Ok(Err("no open document".into())), "");
+        return;
+    }
     let result = catch_unwind(|| {
         // The renderer serializes painting and replacement for each handle.
         let document = unsafe { &mut *document.cast::<render::RenderDocument>() };
@@ -311,6 +337,9 @@ extern "C" fn gust_rust_paint_document(
 
 #[no_mangle]
 extern "C" fn gust_drop_pixels(pixels: *mut u8, len: usize) {
+    if pixels.is_null() {
+        return;
+    }
     // NSData's deallocator returns the unique allocation given to gust_set_pixels.
     unsafe {
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
@@ -332,3 +361,7 @@ fn report_error(
     // The native callback copies the message before returning.
     unsafe { gust_set_error(context, error.as_ptr(), error.len()) };
 }
+
+#[cfg(test)]
+#[path = "../tests/support/ffi.rs"]
+mod ffi_tests;

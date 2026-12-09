@@ -36,7 +36,15 @@ fn run(started: Instant) -> Result<(), String> {
         return apple::run_renderer();
     }
 
-    let args: Vec<_> = env::args().skip(1).collect();
+    // env::args() panics on an argument that is not valid Unicode.
+    let args = env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .into_string()
+                .map_err(|_| "arguments must be valid UTF-8".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     match args.as_slice() {
         [command, path] if command == "js" => javascript(path),
         [command, url] if command == "fetch" => fetch(url, started),
@@ -113,6 +121,17 @@ fn fetch(url: &str, started: Instant) -> Result<(), String> {
     let before_fetch = Instant::now();
     let response = net::fetch(url)?;
     let fetch_time = before_fetch.elapsed();
+    if env::var_os("GUST_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let cache = match response.cache {
+            net::CacheState::Network => "network",
+            net::CacheState::Fresh => "fresh",
+            net::CacheState::Revalidated => "revalidated",
+        };
+        eprintln!(
+            "GUST_NET {{\"protocol\":\"{}\",\"cache\":\"{cache}\"}}",
+            response.protocol.escape_default()
+        );
+    }
     if !(200..300).contains(&response.status) {
         return Err(format!("HTTP {} from {}", response.status, response.url));
     }
