@@ -200,3 +200,35 @@ exec/dyld floor (7 ms) are ~70% of an 18 ms run and are OS start-up costs. The
 parse/script/style/layout/raster work Gust itself does is under 2 ms on both
 fixtures, so engine-level layout or JS optimisation will not move the gate
 numbers; only fixtures with much more content would show it.
+
+## Page-load pipeline (windowed app)
+
+Measured with `scripts/perf_load.py` (interleaved A/B launches of two packaged
+bundles on real HTTPS pages), `scripts/perf_window.py` and
+`scripts/perf_modules.py` (local HTTPS fixture with per-response latency, driven
+through the real window with `GUST_TEST_FIXTURE_ROOT`). Medians; real sites are
+noisy, so only differences that held across repeated runs are listed.
+
+Applied on top of the pooled session and in-memory cache that main already had:
+
+| Change | Result |
+|---|---|
+| Warm each tab's renderer XPC service and Core Text off the critical path (`warmUp` message, first tab at launch, new tabs when opened) | nav-to-paint example.com 524 -> 413 ms, python.org 1051 -> 907, Wikipedia 1241 -> 1103; renderer footprint unchanged (22.2 vs 22.3 MiB) |
+| Start the first request before AppKit finishes launching; the first `navigate:` of the first tab adopts it once for the same URL (downloads claims are enabled first, so an attachment as first URL is still handed to the downloads manager) | launch-to-paint -30 to -70 ms |
+| Module graph: depth-first walk unchanged, but each arriving module's validated same-origin imports are requested at once (recursively), within the 32-request and depth-12 limits | 31-module tree at 60 ms/response: 2150 -> 592 ms to paint; the server sees exactly the same 31 requests |
+| Resource queue 4 -> 8 concurrent fetches | python.org 856 -> 801 ms, rust-lang.org 723 -> 689 ms, Wikipedia unchanged |
+
+Window total (`perf_window.py`, example.com, 4 samples): launch to first paint
+602 -> 486 ms.
+
+Tried or considered and not kept:
+
+- A second shared `NSURLSession` plus `NSURLCache`: main already pools sessions and
+  has a stricter cache. Repeat script fetch in one process is 0.04-0.11 ms with
+  main's cache and was 0.4-3 ms with `NSURLCache`, so main's is kept and nothing is
+  cached twice (`live_script_cache`, ignored test, needs the network).
+- A streaming preload scanner: the renderer's resource-discovery round trip is about
+  0.6 ms once warm, so there is nothing to win on the pages tried.
+- Avoiding the second XPC body copy: tens of KB, negligible next to network time.
+- Link-hover DNS or preconnect: same-origin links already reuse the pooled
+  connection, and cross-origin prefetch would reveal hover targets before a click.
