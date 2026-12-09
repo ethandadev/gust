@@ -198,9 +198,17 @@ pub(super) struct Function {
     /// The body (or a nested arrow) uses `super` or `new.target`.
     pub uses_super: bool,
     pub source: Rc<Source>,
+    /// Byte range of the function's source text (for `Function.prototype.toString`).
+    pub span: std::cell::Cell<Option<(u32, u32)>>,
 }
 
 impl Function {
+    /// The source text of the function as written, if known.
+    pub(super) fn source_text(&self) -> Option<&str> {
+        let (start, end) = self.span.get()?;
+        self.source.text.get(start as usize..end as usize)
+    }
+
     pub(super) fn length(&self) -> usize {
         self.params
             .iter()
@@ -392,6 +400,47 @@ pub(super) fn parse_with_source(source: &str, url: &str) -> Result<(Vec<Stmt>, R
     Ok((body, parser.info.clone()))
 }
 
+/// Parses the code of a direct `eval`: a script that inherits the caller's strictness.
+pub(super) fn parse_eval(source: &str, strict: bool) -> Result<Vec<Stmt>, Error> {
+    let mut parser = Parser::new(source, "")?;
+    parser.strict = strict || parser.directive_prologue_is_strict(0);
+    let body = parser.statements(Tag::End)?;
+    parser.check_scope(&[&body], true, None)?;
+    Ok(body)
+}
+
+/// True when every bracket in `source` is closed by its own kind and none is left open, so
+/// the text cannot close or open a construct that surrounds it. The `Function` constructor
+/// uses this to parse parameters and body as separate pieces of text.
+pub(super) fn brackets_balanced(source: &str) -> bool {
+    let Ok(tokens) = tokenize(source) else {
+        return false;
+    };
+    let mut open = Vec::new();
+    for token in &tokens {
+        match token.tag {
+            Tag::LeftBrace | Tag::LeftParen | Tag::LeftBracket => open.push(token.tag),
+            Tag::RightBrace => {
+                if open.pop() != Some(Tag::LeftBrace) {
+                    return false;
+                }
+            }
+            Tag::RightParen => {
+                if open.pop() != Some(Tag::LeftParen) {
+                    return false;
+                }
+            }
+            Tag::RightBracket => {
+                if open.pop() != Some(Tag::LeftBracket) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    open.is_empty()
+}
+
 pub(super) struct Module {
     pub body: Vec<Stmt>,
     pub requests: Vec<ModuleRequest>,
@@ -434,6 +483,8 @@ struct Parser<'a> {
     allow_in: bool,
     module_scope: bool,
     strict: bool,
+    /// Where the function about to be completed by `function_body` starts.
+    span_start: Option<usize>,
     uses_import_meta: bool,
     params_extra: ParamExtras,
     this_in_derived: bool,
@@ -490,6 +541,7 @@ impl<'a> Parser<'a> {
             allow_in: true,
             module_scope: false,
             strict: false,
+            span_start: None,
             uses_import_meta: false,
             params_extra: ParamExtras::default(),
             this_in_derived: false,
@@ -633,6 +685,7 @@ impl<'a> Parser<'a> {
     fn export_declaration(&mut self, module: &mut Module) -> Result<(), Error> {
         if self.eat(Tag::Default) {
             let synthetic = "<default>".to_owned();
+            let start = self.current().start;
             let asynchronous = self.async_function_start();
             if asynchronous {
                 self.advance();
@@ -644,7 +697,7 @@ impl<'a> Parser<'a> {
                 } else {
                     synthetic
                 };
-                let function = self.function(Some(name.clone()), asynchronous, generator)?;
+                let function = self.function(start, Some(name.clone()), asynchronous, generator)?;
                 (name, Stmt::Function(function))
             } else {
                 let value = self.assignment()?;
@@ -790,11 +843,13 @@ impl<'a> Parser<'a> {
 
     fn statement_inner(&mut self) -> Result<Stmt, Error> {
         if self.async_function_start() {
+            let start = self.current().start;
             self.advance();
             self.advance();
             let generator = self.eat(Tag::Star);
             let name = self.identifier()?;
             return Ok(Stmt::Function(self.function(
+                start,
                 Some(name),
                 true,
                 generator,
@@ -826,15 +881,17 @@ impl<'a> Parser<'a> {
             Tag::LeftBrace => Stmt::Block(self.block()?),
             Tag::Let | Tag::Const | Tag::Var => self.declaration()?,
             Tag::Reserved if self.word_is_reserved("class") => {
+                let start = self.current().start;
                 self.advance();
                 let name = self.identifier()?;
-                Stmt::Class(self.class_tail(Some(name))?)
+                Stmt::Class(self.class_tail(start, Some(name))?)
             }
             Tag::Function => {
+                let start = self.current().start;
                 self.advance();
                 let generator = self.eat(Tag::Star);
                 let name = self.identifier()?;
-                Stmt::Function(self.function(Some(name), false, generator)?)
+                Stmt::Function(self.function(start, Some(name), false, generator)?)
             }
             Tag::If => {
                 self.advance();
@@ -1293,11 +1350,13 @@ impl<'a> Parser<'a> {
 
     fn function(
         &mut self,
+        start: usize,
         name: Option<String>,
         asynchronous: bool,
         generator: bool,
     ) -> Result<Rc<Function>, Error> {
         let params = self.function_parameters(asynchronous, generator)?;
+        self.span_start = Some(start);
         self.function_body(
             name,
             params,
@@ -1338,6 +1397,7 @@ impl<'a> Parser<'a> {
         asynchronous: bool,
         generator: bool,
     ) -> Result<Rc<Function>, Error> {
+        let start = self.span_start.take();
         if asynchronous
             && (name.as_deref() == Some("await") || params.iter().any(|(name, _)| name == "await"))
         {
@@ -1455,6 +1515,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        let end = self.tokens[self.cursor.saturating_sub(1)].end;
         Ok(Rc::new(Function {
             strict: body_strict,
             name,
@@ -1466,6 +1527,7 @@ impl<'a> Parser<'a> {
             generator,
             uses_super: used_super,
             source: self.info.clone(),
+            span: std::cell::Cell::new(start.map(|start| (start as u32, end as u32))),
         }))
     }
 
@@ -1616,6 +1678,7 @@ impl<'a> Parser<'a> {
         if self.in_generator && self.word_at(0, "yield") {
             return self.yield_expression();
         }
+        let arrow_start = self.current().start;
         let asynchronous = self.word_at(0, "async")
             && self
                 .tokens
@@ -1626,6 +1689,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
         if let Some(params) = self.arrow_parameters(asynchronous)? {
+            self.span_start = Some(arrow_start);
             let function =
                 self.function_body(None, params, FunctionKind::Arrow, asynchronous, false)?;
             return Ok(Expr::leaf(ExprKind::Function(function)));
@@ -2013,6 +2077,7 @@ impl<'a> Parser<'a> {
 
     fn primary(&mut self) -> Result<Expr, Error> {
         if self.async_function_start() {
+            let start = self.current().start;
             self.advance();
             self.advance();
             let generator = self.eat(Tag::Star);
@@ -2024,7 +2089,7 @@ impl<'a> Parser<'a> {
             };
             self.in_generator = old_generator;
             return Ok(Expr::leaf(ExprKind::Function(
-                self.function(name?, true, generator)?,
+                self.function(start, name?, true, generator)?,
             )));
         }
         let kind = match self.peek() {
@@ -2064,13 +2129,14 @@ impl<'a> Parser<'a> {
                 ExprKind::Literal(Value::String(format!("\0{name}")))
             }
             Tag::Reserved if self.word_is_reserved("class") => {
+                let start = self.current().start;
                 self.advance();
                 let name = if self.peek() == Tag::Identifier && !self.word_at(0, "extends") {
                     Some(self.identifier()?)
                 } else {
                     None
                 };
-                return Ok(Expr::leaf(ExprKind::Class(self.class_tail(name)?)));
+                return Ok(Expr::leaf(ExprKind::Class(self.class_tail(start, name)?)));
             }
             Tag::Reserved if self.word_is_reserved("super") => {
                 self.advance();
@@ -2155,6 +2221,7 @@ impl<'a> Parser<'a> {
                 ExprKind::Literal(Value::Null)
             }
             Tag::Function => {
+                let start = self.current().start;
                 self.advance();
                 let generator = self.eat(Tag::Star);
                 let old_await_count = self.await_count.take();
@@ -2166,7 +2233,7 @@ impl<'a> Parser<'a> {
                 };
                 self.await_count = old_await_count;
                 self.in_generator = old_generator;
-                ExprKind::Function(self.function(name?, false, generator)?)
+                ExprKind::Function(self.function(start, name?, false, generator)?)
             }
             Tag::LeftParen => return self.parenthesized(),
             Tag::LeftBracket => return self.array(),
@@ -2499,17 +2566,18 @@ impl<'a> Parser<'a> {
             generator: false,
             uses_super,
             source: self.info.clone(),
+            span: Default::default(),
         })))
     }
 
-    fn class_tail(&mut self, name: Option<String>) -> Result<Rc<Class>, Error> {
+    fn class_tail(&mut self, start: usize, name: Option<String>) -> Result<Rc<Class>, Error> {
         let old_strict = std::mem::replace(&mut self.strict, true);
-        let result = self.class_tail_inner(name);
+        let result = self.class_tail_inner(start, name);
         self.strict = old_strict;
         result
     }
 
-    fn class_tail_inner(&mut self, name: Option<String>) -> Result<Rc<Class>, Error> {
+    fn class_tail_inner(&mut self, start: usize, name: Option<String>) -> Result<Rc<Class>, Error> {
         let superclass = if self.word_is_reserved("extends") {
             self.advance();
             Some(self.nested(Self::postfix)?)
@@ -2519,7 +2587,7 @@ impl<'a> Parser<'a> {
         let derived = superclass.is_some();
         self.expect(Tag::LeftBrace)?;
         self.private_scopes.push(PrivateScope::default());
-        let result = self.class_body(name, superclass, derived);
+        let result = self.class_body(start, name, superclass, derived);
         if result.is_ok() {
             self.close_private_scope()?;
         } else {
@@ -2530,6 +2598,7 @@ impl<'a> Parser<'a> {
 
     fn class_body(
         &mut self,
+        start: usize,
         name: Option<String>,
         superclass: Option<Expr>,
         derived: bool,
@@ -2574,11 +2643,13 @@ impl<'a> Parser<'a> {
                             generator: false,
                             uses_super,
                             source: self.info.clone(),
+                            span: Default::default(),
                         })),
                     });
                     continue;
                 }
             }
+            let member_start = self.current().start;
             let mut asynchronous = false;
             let mut accessor = None;
             if self.word_at(0, "async")
@@ -2624,7 +2695,7 @@ impl<'a> Parser<'a> {
                         Some(self.function_body(name.clone(), params, kind, false, false)?);
                     continue;
                 }
-                let function = self.method_function(&key, asynchronous, generator)?;
+                let function = self.method_function(member_start, &key, asynchronous, generator)?;
                 members.push(ClassMember {
                     is_static,
                     key,
@@ -2647,6 +2718,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Tag::RightBrace)?;
+        let class_end = self.tokens[self.cursor - 1].end;
         let constructor = match constructor {
             Some(constructor) => constructor,
             None => Rc::new(if derived {
@@ -2665,6 +2737,7 @@ impl<'a> Parser<'a> {
                     generator: false,
                     uses_super: true,
                     source: self.info.clone(),
+                    span: Default::default(),
                 }
             } else {
                 Function {
@@ -2678,9 +2751,12 @@ impl<'a> Parser<'a> {
                     generator: false,
                     uses_super: false,
                     source: self.info.clone(),
+                    span: Default::default(),
                 }
             }),
         };
+        // A class constructor's source text is the whole class.
+        constructor.span.set(Some((start as u32, class_end as u32)));
         Ok(Rc::new(Class {
             name,
             superclass,
@@ -2742,6 +2818,7 @@ impl<'a> Parser<'a> {
 
     fn method_function(
         &mut self,
+        start: usize,
         key: &PropKey,
         asynchronous: bool,
         generator: bool,
@@ -2751,6 +2828,7 @@ impl<'a> Parser<'a> {
             PropKey::Computed(_) => None,
         };
         let params = self.function_parameters(asynchronous, generator)?;
+        self.span_start = Some(start);
         self.function_body(name, params, FunctionKind::Method, asynchronous, generator)
     }
 
@@ -2767,6 +2845,7 @@ impl<'a> Parser<'a> {
                 height = height.max(value.height);
                 members.push(ObjectMember::Spread(value));
             } else {
+                let member_start = self.current().start;
                 let mut asynchronous = false;
                 let mut accessor = None;
                 if self.word_at(0, "async")
@@ -2783,14 +2862,15 @@ impl<'a> Parser<'a> {
                 let short = self.peek() == Tag::Identifier;
                 let key = self.property_key()?;
                 if let Some(is_getter) = accessor {
-                    let function = self.method_function(&key, false, false)?;
+                    let function = self.method_function(member_start, &key, false, false)?;
                     members.push(if is_getter {
                         ObjectMember::Getter(key, function)
                     } else {
                         ObjectMember::Setter(key, function)
                     });
                 } else if self.peek() == Tag::LeftParen {
-                    let function = self.method_function(&key, asynchronous, generator)?;
+                    let function =
+                        self.method_function(member_start, &key, asynchronous, generator)?;
                     members.push(ObjectMember::Value(
                         key,
                         Expr::leaf(ExprKind::Function(function)),

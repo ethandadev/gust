@@ -50,6 +50,7 @@ mod binary;
 mod classes;
 pub(crate) mod coroutine;
 mod date;
+mod direct_eval;
 mod global;
 mod iterators;
 mod stack_trace;
@@ -2170,6 +2171,11 @@ impl<'a> Evaluator<'a> {
                 };
                 let values = self.argument_values(arguments, frame)?;
                 self.mark_position(expr.pos);
+                if matches!(&callee.kind, ExprKind::Variable(name) if name == "eval")
+                    && self.is_intrinsic_eval(&function)
+                {
+                    return self.direct_eval(&values, frame);
+                }
                 self.invoke(function, receiver, &values)
             }
         }
@@ -3933,11 +3939,14 @@ impl<'a> Evaluator<'a> {
                     Some(value) => self.coerce_text(value)?,
                     None => String::new(),
                 };
-                let source = format!(
-                    "(function anonymous({}\n) {{\n{}\n}})",
-                    parameters.join(","),
-                    body
-                );
+                let parameters = parameters.join(",");
+                if !parser::brackets_balanced(&parameters) || !parser::brackets_balanced(&body) {
+                    return Err(Error::runtime(
+                        "SyntaxError",
+                        "Function constructor arguments have unbalanced brackets",
+                    ));
+                }
+                let source = format!("(function anonymous({parameters}\n) {{\n{body}\n}})");
                 self.eval_global(&source)
             }
             Builtin::String => Ok(Value::String(match args.first() {

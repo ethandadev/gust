@@ -191,6 +191,14 @@ impl Evaluator<'_> {
                         "Function.prototype.toString needs a function",
                     ));
                 }
+                if let Value::Object(id) = &this {
+                    let index = self.realm.check_object(*id)?;
+                    if let ObjectKind::Function(closure) = &self.realm.objects[index].kind {
+                        if let Some(text) = closure.function.source_text() {
+                            return Ok(Value::String(text.to_owned()));
+                        }
+                    }
+                }
                 let name = match self.get_property(&this, "name")? {
                     Value::String(name) => name,
                     _ => String::new(),
