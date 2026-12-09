@@ -20,6 +20,7 @@ Endpoints (query parameters in brackets):
   /status/<code>  empty response with that status
   /redirect?to=<url>   302 to the given URL
   /__bump         raises the version used by versioned files
+  /page           a small HTML page of links to the files above, for driving the real app
 """
 
 import http.server
@@ -35,6 +36,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from https_fixture import make_certificates  # noqa: E402
 
+PAGE = b"""<!doctype html>
+<html><head><title>Download fixture</title></head>
+<body style="font-family: sans-serif; margin: 32px">
+<h1>Download fixture</h1>
+<p><a href="/file/6000000?cd=attachment%3B%20filename%3D%22report.bin%22&chunk=32768&delay=60">report.bin (attachment, 6 MB, slow)</a></p>
+<p><a href="/file/200000?cd=attachment%3B%20filename%3D%22install.command%22&chunk=65536">install.command (attachment, executable-like)</a></p>
+<p><a href="/file/90000?type=application/zip">archive.zip (type only)</a></p>
+</body></html>
+"""
 LAST_MODIFIED = "Wed, 21 Oct 2015 07:28:00 GMT"
 LOCK = threading.Lock()
 STATE = {"version": 0, "broken": set(), "log": None}
@@ -79,6 +89,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.respond(int(url.path.rsplit("/", 1)[1]))
             elif url.path == "/redirect":
                 self.respond(302, [("Location", query["to"])])
+            elif url.path == "/page":
+                self.respond(200, [("Content-Type", "text/html; charset=utf-8")], PAGE)
             elif url.path == "/__bump":
                 with LOCK:
                     STATE["version"] += 1
