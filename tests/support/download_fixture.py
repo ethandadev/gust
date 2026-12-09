@@ -173,6 +173,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def hard_close(self):
         self.close_connection = True
+        # Let the bytes already written reach the client before the connection drops,
+        # otherwise the reset can discard them and the tests become timing dependent.
+        threading.Event().wait(0.2)
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:

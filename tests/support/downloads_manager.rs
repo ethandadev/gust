@@ -480,7 +480,7 @@ fn reports_speed_and_eta_while_downloading() {
     // About 50 KB per 50 ms is roughly 1 MB/s; allow a wide band for a busy machine.
     assert!(best_speed > 100_000.0 && best_speed < 20_000_000.0, "speed {best_speed}");
     let (speed, eta, remaining) = eta.expect("saw an ETA");
-    assert!(eta > 0.0 && eta < 60.0, "eta {eta}");
+    assert!((0.0..60.0).contains(&eta), "eta {eta}");
     assert!((eta - remaining as f64 / speed).abs() < 1.5, "eta {eta} remaining {remaining} speed {speed}");
     let done = manager.info(&id).expect("info");
     assert_eq!(done.bytes_per_second, 0.0);
@@ -944,8 +944,24 @@ fn a_damaged_or_forged_list_cannot_inject_downloads() {
     assert!(manager.info("traversal").is_none() && manager.info("downgraded").is_none());
 }
 
+/// States of every download, oldest first, from one atomic snapshot of the list. Reading
+/// them one by one would race with downloads that finish and start in between.
 fn states(manager: &Manager, ids: &[String]) -> Vec<State> {
-    ids.iter().map(|id| manager.info(id).expect("info").state).collect()
+    let list = manager.list_json();
+    let states: Vec<State> = list
+        .split("\"state\":\"")
+        .skip(1)
+        .map(|rest| match rest.split('"').next().expect("state name") {
+            "queued" => State::Queued,
+            "downloading" => State::Downloading,
+            "paused" => State::Paused,
+            "completed" => State::Completed,
+            "failed" => State::Failed,
+            _ => State::Cancelled,
+        })
+        .collect();
+    assert_eq!(states.len(), ids.len(), "{list}");
+    states
 }
 
 #[test]
