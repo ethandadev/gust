@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::parser::{
     self, collect_variables, has_use_strict_directive, ArrayItem, Binary, Bindings, Declaration,
-    Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function, FunctionKind, Stmt,
-    SwitchCase, Unary,
+    declarator_names, Expr, ExprKind, ForInitializer, ForLoop, ForOfLoop, ForOfTarget, Function,
+    FunctionKind, Pattern, Stmt, SwitchCase, Unary,
 };
 use super::{Error, Failure, Host, ObjectId, Value, MAX_SOURCE_BYTES, MAX_STEPS, MAX_STRING_BYTES};
 
@@ -1052,9 +1052,9 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                         }
                     }
                 }
-                Stmt::Destructure(mode, names, _) if *mode != Declaration::Var => {
-                    for name in names.iter().flatten() {
-                        if lexical.insert(name.as_str(), *mode).is_some() {
+                Stmt::Destructure(mode, declarators) if *mode != Declaration::Var => {
+                    for name in declarator_names(declarators) {
+                        if lexical.insert(name, *mode).is_some() {
                             return Err(redeclaration(name));
                         }
                     }
@@ -1165,22 +1165,26 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 self.declare(*mode, declarations, frame)?;
                 Completion::Normal(None)
             }
-            Stmt::Destructure(mode, names, initializer) => {
-                let value = self.expression(initializer, frame)?;
-                let values = self.spread_values(value)?;
+            Stmt::Destructure(mode, declarators) => {
                 let target = if *mode == Declaration::Var {
                     self.realm.environments[frame.env].variables
                 } else {
                     frame.env
                 };
-                for (index, name) in names.iter().enumerate() {
-                    if let Some(name) = name {
-                        self.initialize(
-                            target,
-                            name,
-                            values.get(index).cloned().unwrap_or(Value::Undefined),
-                        )?;
-                    }
+                for declarator in declarators {
+                    let value = match &declarator.init {
+                        Some(init) => {
+                            let value = self.expression(init, frame)?;
+                            if let (Pattern::Name(name), ExprKind::Function(_)) =
+                                (&declarator.target, &init.kind)
+                            {
+                                self.name_function(&value, &Value::String(name.clone()))?;
+                            }
+                            value
+                        }
+                        None => Value::Undefined,
+                    };
+                    self.bind_pattern(&declarator.target, value, frame, Some(target))?;
                 }
                 Completion::Normal(None)
             }
@@ -1341,9 +1345,9 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                             }
                         }
                     }
-                    Stmt::Destructure(mode, names, _) if *mode != Declaration::Var => {
-                        for name in names.iter().flatten() {
-                            if lexical.insert(name.as_str(), *mode).is_some() {
+                    Stmt::Destructure(mode, declarators) if *mode != Declaration::Var => {
+                        for name in declarator_names(declarators) {
+                            if lexical.insert(name, *mode).is_some() {
                                 return Err(redeclaration(name));
                             }
                         }
@@ -1506,6 +1510,14 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         outer: &Frame,
         labels: &[&str],
     ) -> Result<Completion, Error> {
+        let pattern_names: Vec<&str> = match &spec.target {
+            ForOfTarget::Pattern(Declaration::Let | Declaration::Const, pattern) => {
+                let mut names = Vec::new();
+                pattern.names(&mut names);
+                names
+            }
+            _ => Vec::new(),
+        };
         let lexical = match &spec.target {
             ForOfTarget::Declare(mode @ (Declaration::Let | Declaration::Const), name) => {
                 Some((*mode, name))
@@ -1519,6 +1531,14 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         if let Some((mode, name)) = lexical {
             frame.env = self.realm.environment(outer.env, false)?;
             self.define(frame.env, name, mode, None)?;
+        }
+        if let ForOfTarget::Pattern(mode @ (Declaration::Let | Declaration::Const), _) =
+            &spec.target
+        {
+            frame.env = self.realm.environment(outer.env, false)?;
+            for name in &pattern_names {
+                self.define(frame.env, name, *mode, None)?;
+            }
         }
         let iterable = self.expression(&spec.iterable, &frame)?;
         let array = if !spec.enumerate {
@@ -1630,6 +1650,23 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 ForOfTarget::Declare(_, name) => {
                     let env = self.realm.environments[frame.env].variables;
                     self.initialize(env, name, item)?;
+                }
+                ForOfTarget::Pattern(mode, pattern) => {
+                    let target = if *mode == Declaration::Var {
+                        self.realm.environments[frame.env].variables
+                    } else {
+                        if self.realm.environments[frame.env].captured {
+                            frame.env = self.realm.environment(outer.env, false)?;
+                            for name in &pattern_names {
+                                self.define(frame.env, name, *mode, None)?;
+                            }
+                        }
+                        frame.env
+                    };
+                    self.bind_pattern(pattern, item, &frame, Some(target))?;
+                }
+                ForOfTarget::AssignPattern(pattern) => {
+                    self.bind_pattern(pattern, item, &frame, None)?;
                 }
                 ForOfTarget::Expression(target) => {
                     let reference = self.reference(target, &frame)?;
@@ -1771,6 +1808,12 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 self.write(&reference, value.clone())?;
                 Ok(value)
             }
+            ExprKind::AssignPattern(pattern, right) => {
+                let value = self.expression(right, frame)?;
+                self.bind_pattern(pattern, value.clone(), frame, None)?;
+                Ok(value)
+            }
+            ExprKind::Spread(_) => Err(Error::syntax_detail("unexpected spread element")),
             ExprKind::Update(step, prefix, operand) => {
                 let reference = self.reference(operand, frame)?;
                 let before = self.read(&reference)?.number();
@@ -1801,10 +1844,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
             }
             ExprKind::New(callee, arguments) => {
                 let function = self.expression(callee, frame)?;
-                let values = arguments
-                    .iter()
-                    .map(|arg| self.expression(arg, frame))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let values = self.argument_values(arguments, frame)?;
                 self.construct(function, &values)
             }
             ExprKind::Call(callee, arguments) => {
@@ -1818,10 +1858,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 } else {
                     (self.expression(callee, frame)?, Value::Undefined)
                 };
-                let values = arguments
-                    .iter()
-                    .map(|argument| self.expression(argument, frame))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let values = self.argument_values(arguments, frame)?;
                 self.invoke(function, receiver, &values)
             }
         }
@@ -1851,10 +1888,7 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 {
                     return Ok(None);
                 }
-                let values = args
-                    .iter()
-                    .map(|arg| self.expression(arg, frame))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let values = self.argument_values(args, frame)?;
                 Ok(Some((
                     self.invoke(function, receiver, &values)?,
                     Value::Undefined,
@@ -2902,7 +2936,8 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
         args: &[Value],
     ) -> Result<Frame, Error> {
         let env = self.realm.environment(closure.environment, true)?;
-        let simple = closure.function.length() == closure.function.params.len();
+        let simple = closure.function.length() == closure.function.params.len()
+            && closure.function.rest.is_none();
         for (index, (name, _)) in closure.function.params.iter().enumerate() {
             let value = simple.then(|| args.get(index).cloned().unwrap_or(Value::Undefined));
             self.define(env, name, Declaration::Var, value)?;
@@ -2967,6 +3002,15 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                     self.define(frame.env, name, Declaration::Var, Some(value))?;
                 }
             }
+        }
+        if let Some(rest) = &closure.function.rest {
+            let skip = closure.function.params.len();
+            let array = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+            for (offset, value) in args.iter().skip(skip).enumerate() {
+                self.define_data(&array, &Value::String(offset.to_string()), value.clone(), true)?;
+            }
+            let env = self.realm.environments[frame.env].variables;
+            self.define(env, rest, Declaration::Var, Some(array))?;
         }
         self.prepare_scope(&closure.function.body, &frame, true)?;
         Ok(frame)
@@ -4686,7 +4730,7 @@ fn has_block_binding(statement: &Stmt) -> bool {
     matches!(
         statement,
         Stmt::Declare(Declaration::Const | Declaration::Let, _)
-            | Stmt::Destructure(Declaration::Const | Declaration::Let, _, _)
+            | Stmt::Destructure(Declaration::Const | Declaration::Let, _)
             | Stmt::Function(_)
     )
 }
@@ -4879,8 +4923,8 @@ mod parameter_tests {
             "function f(a = 1) { 'use strict'; }",
             "(a = 1) => { let a; }",
             "async (a = await (1)) => a",
-            "({a} = {}) => a",
-            "(...a) => a",
+            "(a, ...b,) => a",
+            "({a}, {a}) => a",
         ] {
             let error = Realm::new().eval(source, &mut ()).unwrap_err();
             assert!(matches!(error.kind, Failure::Syntax), "{source}: {error}");

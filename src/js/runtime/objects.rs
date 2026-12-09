@@ -1,7 +1,7 @@
 //! Object literal evaluation and own-property definition helpers.
 
 use super::*;
-use crate::js::parser::{ObjectMember, PropKey};
+use crate::js::parser::{ObjectMember, Pattern, PropKey};
 
 impl<H: Host + ?Sized> Evaluator<'_, H> {
     /// Evaluates a property key to a string or symbol value.
@@ -206,5 +206,113 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
             }
         }
         Ok(object)
+    }
+
+    /// Evaluates call arguments, expanding spread elements.
+    pub(super) fn argument_values(
+        &mut self,
+        args: &[Expr],
+        frame: &Frame,
+    ) -> Result<Vec<Value>, Error> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            if let ExprKind::Spread(inner) = &arg.kind {
+                let iterable = self.expression(inner, frame)?;
+                for value in self.spread_values(iterable)? {
+                    if values.len() >= MAX_PROPERTIES {
+                        return Err(Error::limit("call arguments"));
+                    }
+                    values.push(value);
+                }
+            } else {
+                values.push(self.expression(arg, frame)?);
+            }
+        }
+        Ok(values)
+    }
+
+    /// Binds `value` to `pattern`. With `declare` the names are initialized in that
+    /// environment; otherwise targets are assigned through ordinary references.
+    pub(super) fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        value: Value,
+        frame: &Frame,
+        declare: Option<EnvironmentId>,
+    ) -> Result<(), Error> {
+        self.step()?;
+        match pattern {
+            Pattern::Name(name) => match declare {
+                Some(env) => self.initialize(env, name, value),
+                None => {
+                    let target = Expr::leaf_variable(name.clone());
+                    let reference = self.reference(&target, frame)?;
+                    self.write(&reference, value)
+                }
+            },
+            Pattern::Target(target) => {
+                let reference = self.reference(target, frame)?;
+                self.write(&reference, value)
+            }
+            Pattern::Array(elements, rest) => {
+                if matches!(value, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error(format_args!("{value} is not iterable")));
+                }
+                let values = self.spread_values(value)?;
+                for (index, element) in elements.iter().enumerate() {
+                    let Some(element) = element else { continue };
+                    let mut item = values.get(index).cloned().unwrap_or(Value::Undefined);
+                    if item == Value::Undefined {
+                        if let Some(default) = &element.default {
+                            item = self.expression(default, frame)?;
+                            if let (Pattern::Name(name), ExprKind::Function(_)) =
+                                (&element.target, &default.kind)
+                            {
+                                self.name_function(&item, &Value::String(name.clone()))?;
+                            }
+                        }
+                    }
+                    self.bind_pattern(&element.target, item, frame, declare)?;
+                }
+                if let Some(rest) = rest {
+                    let array = self.realm.new_object(ObjectKind::Array { length: 0 })?;
+                    for (offset, item) in values.iter().skip(elements.len()).enumerate() {
+                        self.define_data(&array, &Value::String(offset.to_string()), item.clone(), true)?;
+                    }
+                    self.bind_pattern(rest, array, frame, declare)?;
+                }
+                Ok(())
+            }
+            Pattern::Object(properties, rest) => {
+                if matches!(value, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error(format_args!(
+                        "cannot destructure {value}"
+                    )));
+                }
+                let mut used = Vec::new();
+                for property in properties {
+                    let key = self.property_key_value(&property.key, frame)?;
+                    let mut item = self.get_key(&value, &key)?;
+                    used.push(key);
+                    if item == Value::Undefined {
+                        if let Some(default) = &property.default {
+                            item = self.expression(default, frame)?;
+                            if let (Pattern::Name(name), ExprKind::Function(_)) =
+                                (&property.target, &default.kind)
+                            {
+                                self.name_function(&item, &Value::String(name.clone()))?;
+                            }
+                        }
+                    }
+                    self.bind_pattern(&property.target, item, frame, declare)?;
+                }
+                if let Some(rest) = rest {
+                    let object = self.realm.new_object(ObjectKind::Ordinary)?;
+                    self.copy_data_properties(&object, &value, &used)?;
+                    self.bind_pattern(rest, object, frame, declare)?;
+                }
+                Ok(())
+            }
+        }
     }
 }

@@ -1224,3 +1224,38 @@ fn object_literals_support_accessors_computed_keys_spread_and_proto() {
         Value::Bool(true)
     );
 }
+
+#[test]
+fn destructuring_patterns_defaults_rest_and_spread_calls() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var [a, , b = 5, ...r] = [1, 2, undefined, 4, 5];
+            let { x, y: { z = 9 } = {}, ...others } = { x: 1, p: 2, q: 3 };
+            function f({ a, b } = { a: 1, b: 2 }, [c, d] = [3, 4], ...rest) { return a + b + c + d + rest.length; }
+            function sum() { var s = 0; for (var i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
+            var arrow = ({ k }, [m]) => k + m;
+            var seen = 0;
+            for (const [k, v] of [[1, 2], [3, 4]]) seen += k * v;
+            for (var { n } of [{ n: 7 }]) seen += n;
+            var q1, q2; [q1, q2] = [q2, q1] = [1, 2];
+            var o = {}; [o.a, o['b']] = [10, 20];
+            ({ q1, q2 = 8 } = { q1: 3 });
+            var caught = '';
+            try { throw { message: 'boom' }; } catch ({ message }) { caught = message; }
+            try { null.x; } catch ({ name }) { caught += name; }
+            const { length } = 'hello';
+            a === 1 && b === 5 && r.length === 2 && r[0] === 4 && x === 1 && z === 9 &&
+                others.p === 2 && others.q === 3 && !('x' in others) &&
+                f() === 10 && f({ a: 10, b: 20 }, [30, 40], 1, 2, 3) === 103 &&
+                arrow({ k: 1 }, [2]) === 3 && sum(...[1, 2, 3], 4, ...[5]) === 15 &&
+                seen === 21 && q1 === 3 && q2 === 8 && o.a === 10 && o.b === 20 &&
+                caught === 'boomTypeError' && length === 5
+            "#
+        ),
+        Value::Bool(true)
+    );
+    for source in ["let [a] = null;", "let {a} = undefined;", "let [a];", "const {a};", "({a: 1} = {});"] {
+        assert!(Realm::new().eval(source, &mut ()).is_err(), "{source}");
+    }
+}
