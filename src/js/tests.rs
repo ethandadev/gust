@@ -2007,3 +2007,23 @@ out.join('|')
         Value::String(r#"3,2,1|1,2,3|1,a,b,3|1,2,9|odd,even|1,3|2,3|a\n1b|<a name="q&quot;r">x</a>|true|1,2,3,4|2,3|1|1,4|true|true|true|7|function|true|1|many|AggregateError|true|false|true|function|\x61\.b\*c|\x31a|function|function|function|function|undefined"#.into())
     );
 }
+
+#[test]
+fn object_create_applies_property_descriptors() {
+    assert_eq!(
+        evaluate(
+            r#"
+var out = [];
+var o = Object.create({ p: 1 }, { a: { value: 2, enumerable: true }, b: { get: function () { return 3; } } });
+out.push(o.a, o.b, o.p, Object.keys(o).join(), Object.getOwnPropertyNames(o).join());
+var d = Object.create(null, undefined);
+out.push(Object.getPrototypeOf(d));
+try { Object.create(null, null); } catch (e) { out.push(e.name); }
+var o2 = Object.defineProperties({}, { x: { value: 1, writable: true }, y: { value: 2 } });
+out.push(Object.getOwnPropertyNames(o2).join(), o2.x, o2.y);
+out.join('|')
+"#
+        ),
+        Value::String("2|3|1|a|a,b||TypeError|x,y|1|2".into())
+    );
+}

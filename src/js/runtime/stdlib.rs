@@ -83,13 +83,26 @@ impl Evaluator<'_> {
             Native::ObjectIs => Ok(Value::Bool(same_value(&arg(0), &arg(1)))),
             Native::ObjectDefineProperties => {
                 let target = arg(0);
+                if !matches!(target, Value::Object(_) | Value::HostObject(_)) {
+                    return Err(Error::type_error("Object.defineProperties called on non-object"));
+                }
                 let props = arg(1);
-                for key in self.own_keys(&props)? {
-                    let descriptor = self.get_property(&props, &key)?;
+                if matches!(props, Value::Null | Value::Undefined) {
+                    return Err(Error::type_error("cannot convert undefined or null to object"));
+                }
+                let mut keys: Vec<Value> =
+                    self.own_keys(&props)?.into_iter().map(Value::String).collect();
+                keys.extend(self.own_symbol_keys(&props, true)?);
+                let mut descriptors = Vec::new();
+                for key in keys {
+                    let descriptor = self.get_key(&props, &key)?;
+                    descriptors.push((key, descriptor));
+                }
+                for (key, descriptor) in descriptors {
                     self.call_builtin(
                         Builtin::ObjectDefineProperty,
                         Value::Undefined,
-                        &[target.clone(), Value::String(key), descriptor],
+                        &[target.clone(), key, descriptor],
                     )?;
                 }
                 Ok(target)

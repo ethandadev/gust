@@ -4960,6 +4960,10 @@ impl<'a> Evaluator<'a> {
                 let prototype = args.first().cloned().unwrap_or(Value::Undefined);
                 let result = self.realm.new_object(ObjectKind::Ordinary)?;
                 self.set_prototype(&result, &prototype)?;
+                let properties = args.get(1).cloned().unwrap_or(Value::Undefined);
+                if properties != Value::Undefined {
+                    self.call_native(Native::ObjectDefineProperties, Value::Undefined, &[result.clone(), properties])?;
+                }
                 Ok(result)
             }
             Builtin::ObjectGetPrototypeOf => {
