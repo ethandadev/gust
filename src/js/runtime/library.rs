@@ -361,6 +361,10 @@ impl<H: Host + ?Sized> Evaluator<'_, H> {
                 _ => Err(Error::type_error("Symbol method requires a symbol")),
             },
             // ---- Globals ----
+            Native::Eval => match arg(0) {
+                Value::String(source) => self.eval_global(&source),
+                other => Ok(other),
+            },
             Native::ParseInt => {
                 let text = self.to_text(&arg(0))?;
                 let radix = to_int32(self.to_number(&arg(1))?);

@@ -120,6 +120,7 @@ natives! {
     SymbolProtoToString("Symbol.prototype.toString", 0),
     SymbolProtoValueOf("Symbol.prototype.valueOf", 0),
     // Globals
+    Eval("eval", 1),
     ParseInt("parseInt", 2),
     ParseFloat("parseFloat", 1),
     IsNaN("isNaN", 1),

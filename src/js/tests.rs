@@ -1446,3 +1446,18 @@ fn iterator_protocol_drives_for_of_spread_and_destructuring() {
         Value::String("0,1|closed,closed|0,1,2|0|1|true|true|a|true|0,1|0:x,1:y|1,2,1|x|false|y|true|function|true|0,1|3|[object Array Iterator]|Symbol(Symbol.iterator)".into())
     );
 }
+
+#[test]
+fn function_constructor_and_global_eval() {
+    assert_eq!(
+        evaluate(
+            r#"
+            var caught = '';
+            try { eval('('); } catch (e) { caught = e instanceof SyntaxError; }
+            var f = new Function('a', 'b', 'return a + b');
+            [f(1, 2), Function('return 7')(), eval('1 + 2'), eval(5), caught, f.name, (0, eval)('var globalViaEval = 3; globalViaEval')].join('|')
+            "#
+        ),
+        Value::String("3|7|3|5|true|anonymous|3".into())
+    );
+}

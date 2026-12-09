@@ -2340,7 +2340,8 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 | Builtin::RangeError
                 | Builtin::SyntaxError
                 | Builtin::URIError
-                | Builtin::EvalError,
+                | Builtin::EvalError
+                | Builtin::FunctionConstructor,
             ) => {
                 let result = self.invoke(Value::Object(id), Value::Undefined, args)?;
                 return self.adopt_new_target(result, &function, &new_target);
@@ -2893,6 +2894,26 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 Ok((left, right))
             }
         }
+    }
+
+    /// Evaluates source text as a global script, reporting syntax errors as exceptions.
+    pub(super) fn eval_global(&mut self, source: &str) -> Result<Value, Error> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(Error::limit("source size"));
+        }
+        let statements = parser::parse(source, "").map_err(|error| match error.kind {
+            Failure::Syntax => Error::runtime(
+                "SyntaxError",
+                error.message.trim_start_matches(|c| c == ':' || c == ' ').to_owned(),
+            ),
+            _ => error,
+        })?;
+        let frame = Frame {
+            env: 0,
+            receiver: Value::Undefined,
+        };
+        self.prepare_scope(&statements, &frame, true)?;
+        Ok(self.statements(&statements, &frame)?.value())
     }
 
     fn primitive_property(
@@ -3541,9 +3562,22 @@ impl<'a, H: Host + ?Sized> Evaluator<'a, H> {
                 Some(value) => Ok(Value::Number(self.to_number(value)?)),
             },
             Builtin::Boolean => Ok(Value::Bool(args.first().is_some_and(Value::is_truthy))),
-            Builtin::FunctionConstructor => Err(Error::type_error(
-                "the Function constructor is not supported",
-            )),
+            Builtin::FunctionConstructor => {
+                let mut parameters = Vec::new();
+                for value in args.iter().take(args.len().saturating_sub(1)) {
+                    parameters.push(self.to_text(value)?);
+                }
+                let body = match args.last() {
+                    Some(value) => self.to_text(value)?,
+                    None => String::new(),
+                };
+                let source = format!(
+                    "(function anonymous({}\n) {{\n{}\n}})",
+                    parameters.join(","),
+                    body
+                );
+                self.eval_global(&source)
+            }
             Builtin::String => Ok(Value::String(match args.first() {
                 Some(symbol @ Value::Symbol(..)) => symbol.to_js_string(),
                 Some(value) => self.string_conversion(value.clone())?,
