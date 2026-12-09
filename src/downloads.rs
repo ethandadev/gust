@@ -5,9 +5,39 @@
 //! See docs/DOWNLOADS.md.
 #![allow(dead_code)]
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::Path;
 
 unsafe extern "C" {
+    fn gust_downloads_create(
+        directory: *const c_char,
+        state_file: *const c_char,
+        max_concurrent: u32,
+        max_file_bytes: u64,
+    ) -> *mut c_void;
+    fn gust_downloads_destroy(manager: *mut c_void);
+    fn gust_downloads_set_event_callback(
+        manager: *mut c_void,
+        callback: Option<extern "C" fn(*const c_char, *mut c_void)>,
+        context: *mut c_void,
+    );
+    fn gust_downloads_set_fixture_root(manager: *mut c_void, der: *const u8, length: usize);
+    fn gust_downloads_start(
+        manager: *mut c_void,
+        url: *const c_char,
+        suggested_name: *const c_char,
+        identifier_out: *mut c_char,
+        identifier_capacity: usize,
+        error_out: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
+    fn gust_downloads_info(
+        manager: *mut c_void,
+        identifier: *const c_char,
+        out: *mut NativeInfo,
+    ) -> c_int;
+    fn gust_downloads_list_json(manager: *mut c_void) -> *mut c_char;
+    fn gust_downloads_free_string(text: *mut c_char);
     fn gust_download_sanitize_filename(name: *const c_char, out: *mut c_char, capacity: usize)
         -> usize;
     fn gust_download_parse_content_disposition(
@@ -76,6 +106,182 @@ impl SpeedMeter {
     }
 }
 
+/// Mirror of `GustDownloadInfo`; the layout must match native/downloads.h.
+#[repr(C)]
+struct NativeInfo {
+    identifier: [u8; 40],
+    state: i32,
+    received_bytes: i64,
+    total_bytes: i64,
+    bytes_per_second: f64,
+    eta_seconds: f64,
+    dangerous: i32,
+    quarantined: i32,
+    resumable: i32,
+    filename: [u8; 256],
+    path: [u8; 1024],
+    error: [u8; 256],
+    mime_type: [u8; 128],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// A point-in-time view of one download.
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub id: String,
+    pub state: State,
+    pub received: i64,
+    /// -1 when the server did not say.
+    pub total: i64,
+    pub bytes_per_second: f64,
+    /// -1 when unknown.
+    pub eta_seconds: f64,
+    pub dangerous: bool,
+    pub quarantined: bool,
+    pub resumable: bool,
+    pub filename: String,
+    pub path: String,
+    pub error: String,
+    pub mime_type: String,
+}
+
+fn text(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Owns one native downloads manager. Events (see `set_event_callback`) arrive on a
+/// private native queue, so no run loop is needed.
+pub struct Manager(*mut c_void);
+
+// SAFETY: the native manager is internally synchronized and every method may be called
+// from any thread.
+unsafe impl Send for Manager {}
+unsafe impl Sync for Manager {}
+
+impl Manager {
+    pub fn new(
+        directory: &Path,
+        state_file: Option<&Path>,
+        max_concurrent: u32,
+        max_file_bytes: u64,
+    ) -> Self {
+        let directory = c_string(&directory.to_string_lossy());
+        let state = state_file.map(|path| c_string(&path.to_string_lossy()));
+        // SAFETY: both strings outlive the call; a null state file disables persistence.
+        let manager = unsafe {
+            gust_downloads_create(
+                directory.as_ptr(),
+                state.as_ref().map_or(std::ptr::null(), |state| state.as_ptr()),
+                max_concurrent,
+                max_file_bytes,
+            )
+        };
+        assert!(!manager.is_null(), "the native downloads manager did not start");
+        Self(manager)
+    }
+
+    /// TEST ONLY: trusts one DER root certificate for loopback hosts.
+    pub fn set_fixture_root(&self, der: &[u8]) {
+        // SAFETY: the buffer is valid for the call; the native side copies it.
+        unsafe { gust_downloads_set_fixture_root(self.0, der.as_ptr(), der.len()) };
+    }
+
+    /// # Safety
+    /// `context` must stay valid until the callback is cleared or the manager is dropped, and
+    /// the callback must be callable from any thread.
+    pub unsafe fn set_event_callback(
+        &self,
+        callback: Option<extern "C" fn(*const c_char, *mut c_void)>,
+        context: *mut c_void,
+    ) {
+        unsafe { gust_downloads_set_event_callback(self.0, callback, context) };
+    }
+
+    /// Starts a download and returns its identifier.
+    pub fn start(&self, url: &str, suggested_name: Option<&str>) -> Result<String, String> {
+        let url = c_string(url);
+        let name = suggested_name.map(c_string);
+        let mut identifier = [0u8; 64];
+        let mut error = [0u8; 512];
+        // SAFETY: all pointers are valid for their stated lengths.
+        let ok = unsafe {
+            gust_downloads_start(
+                self.0,
+                url.as_ptr(),
+                name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+                identifier.as_mut_ptr().cast(),
+                identifier.len(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if ok != 0 {
+            Ok(text(&identifier))
+        } else {
+            Err(text(&error))
+        }
+    }
+
+    pub fn info(&self, id: &str) -> Option<Info> {
+        let id = c_string(id);
+        // SAFETY: NativeInfo is plain data, so all-zero is valid; the native side fills it.
+        let mut raw: NativeInfo = unsafe { std::mem::zeroed() };
+        if unsafe { gust_downloads_info(self.0, id.as_ptr(), &mut raw) } == 0 {
+            return None;
+        }
+        Some(Info {
+            id: text(&raw.identifier),
+            state: match raw.state {
+                0 => State::Queued,
+                1 => State::Downloading,
+                2 => State::Paused,
+                3 => State::Completed,
+                4 => State::Failed,
+                _ => State::Cancelled,
+            },
+            received: raw.received_bytes,
+            total: raw.total_bytes,
+            bytes_per_second: raw.bytes_per_second,
+            eta_seconds: raw.eta_seconds,
+            dangerous: raw.dangerous != 0,
+            quarantined: raw.quarantined != 0,
+            resumable: raw.resumable != 0,
+            filename: text(&raw.filename),
+            path: text(&raw.path),
+            error: text(&raw.error),
+            mime_type: text(&raw.mime_type),
+        })
+    }
+
+    /// JSON array describing every download.
+    pub fn list_json(&self) -> String {
+        // SAFETY: the native side returns a malloc'd NUL terminated string that is freed once.
+        unsafe {
+            let raw = gust_downloads_list_json(self.0);
+            let list = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            gust_downloads_free_string(raw);
+            list
+        }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from gust_downloads_create and is released exactly once.
+        unsafe { gust_downloads_destroy(self.0) };
+    }
+}
+
 fn c_string(text: &str) -> CString {
     // Interior NULs cannot be represented; cut there like a C caller would.
     let end = text.find('\0').unwrap_or(text.len());
@@ -137,3 +343,7 @@ pub fn should_handle_response(content_type: &str, content_disposition: &str) -> 
 #[cfg(test)]
 #[path = "../tests/support/downloads.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/support/downloads_manager.rs"]
+mod manager_tests;

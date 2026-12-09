@@ -498,3 +498,1172 @@ int gust_download_should_handle_response(const char *content_type, const char *c
         return GustDownloadShouldHandleResponse(StringFromC(content_type), StringFromC(content_disposition));
     }
 }
+
+// ===========================================================================
+// Downloads
+// ===========================================================================
+
+#import <Security/Security.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <time.h>
+#include <unistd.h>
+
+NSErrorDomain const GustDownloadErrorDomain = @"GustDownloadErrorDomain";
+
+static const NSUInteger kDefaultMaxConcurrent = 4;
+static const NSUInteger kMaxConcurrentLimit = 16;
+static const uint64_t kDefaultMaxFileBytes = 16ULL * 1024 * 1024 * 1024;
+static const NSUInteger kMaxOpenDownloads = 100;     // queued + running + paused
+static const NSUInteger kMaxListedDownloads = 1000;  // including history
+static const NSUInteger kMaxRedirects = 10;
+static const NSUInteger kMaxURLLength = 8192;
+static const double kProgressInterval = 0.25;
+
+static double MonotonicNow(void) {
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+}
+
+static NSString *PartialPath(NSString *directory, NSString *filename) {
+    return [directory stringByAppendingPathComponent:[filename stringByAppendingString:@".download"]];
+}
+
+static NSError *DownloadError(NSString *message) {
+    return [NSError errorWithDomain:GustDownloadErrorDomain
+                               code:1
+                           userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+static NSString *StateName(GustDownloadState state) {
+    switch (state) {
+        case GustDownloadStateQueued: return @"queued";
+        case GustDownloadStateDownloading: return @"downloading";
+        case GustDownloadStatePaused: return @"paused";
+        case GustDownloadStateCompleted: return @"completed";
+        case GustDownloadStateFailed: return @"failed";
+        case GustDownloadStateCancelled: return @"cancelled";
+    }
+    return @"unknown";
+}
+
+static NSString *EventName(GustDownloadEventKind kind) {
+    switch (kind) {
+        case GustDownloadEventAdded: return @"added";
+        case GustDownloadEventProgress: return @"progress";
+        case GustDownloadEventStateChanged: return @"state";
+        case GustDownloadEventRemoved: return @"removed";
+    }
+    return @"unknown";
+}
+
+// HTTPS only, absolute, no credentials, no whitespace or control characters.
+static NSURL *ValidatedHTTPSURL(NSString *text, NSString **reason) {
+    NSString *why = nil;
+    NSURL *url = nil;
+    if (text.length == 0) {
+        why = @"The download URL is empty.";
+    } else if (text.length > kMaxURLLength) {
+        why = @"The download URL is too long.";
+    } else if ([text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound ||
+               [text rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
+        why = @"The download URL contains invalid characters.";
+    } else {
+        url = [NSURL URLWithString:text];
+        if (url == nil || url.scheme == nil ||
+            [url.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame || url.host.length == 0) {
+            why = @"Only absolute HTTPS URLs can be downloaded.";
+            url = nil;
+        } else if (url.user != nil || url.password != nil) {
+            why = @"Download URLs with embedded credentials are not allowed.";
+            url = nil;
+        }
+    }
+    if (reason) {
+        *reason = why;
+    }
+    return url;
+}
+
+// ---- File helpers ----------------------------------------------------------
+
+static BOOL PathExists(NSString *path) {
+    struct stat info;
+    return lstat(path.fileSystemRepresentation, &info) == 0;
+}
+
+// Splits "archive.tar.gz" into "archive" and ".tar.gz" so numbering reads "archive (1).tar.gz".
+static void SplitName(NSString *name, NSString **stem, NSString **extension) {
+    NSRange dot = [name rangeOfString:@"." options:NSBackwardsSearch];
+    if (dot.location == NSNotFound || dot.location == 0) {
+        *stem = name;
+        *extension = @"";
+        return;
+    }
+    NSString *head = [name substringToIndex:dot.location];
+    if ([head.lowercaseString hasSuffix:@".tar"] && head.length > 4) {
+        dot.location = head.length - 4;
+    }
+    *stem = [name substringToIndex:dot.location];
+    *extension = [name substringFromIndex:dot.location];
+}
+
+static NSString *NumberedName(NSString *name, NSUInteger number) {
+    if (number == 0) {
+        return name;
+    }
+    NSString *stem, *extension;
+    SplitName(name, &stem, &extension);
+    return [NSString stringWithFormat:@"%@ (%lu)%@", stem, (unsigned long)number, extension];
+}
+
+// Claims "<directory>/<name>.download" with O_EXCL, trying "name (1)", "name (2)", ...
+// until neither the final name nor its partial exists. The exclusive create makes the
+// claim atomic even against other processes, and nothing is ever overwritten.
+static int ReservePartialFile(NSString *directory, NSString *name, NSString **chosen, NSString **failure) {
+    NSError *error = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
+                                   withIntermediateDirectories:YES
+                                                    attributes:@{NSFilePosixPermissions: @0755}
+                                                         error:&error]) {
+        *failure = [NSString stringWithFormat:@"Could not create the download folder: %@", error.localizedDescription];
+        return -1;
+    }
+    BOOL isDirectory = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:directory isDirectory:&isDirectory] || !isDirectory) {
+        *failure = @"The download folder is not a folder.";
+        return -1;
+    }
+    for (NSUInteger number = 0; number < 10000; number++) {
+        NSString *candidate = NumberedName(name, number);
+        if (PathExists([directory stringByAppendingPathComponent:candidate])) {
+            continue;
+        }
+        int fd = open(PartialPath(directory, candidate).fileSystemRepresentation,
+                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            *chosen = candidate;
+            return fd;
+        }
+        if (errno != EEXIST) {
+            *failure = [NSString stringWithFormat:@"Could not create the file: %s", strerror(errno)];
+            return -1;
+        }
+    }
+    *failure = @"Could not find an unused file name.";
+    return -1;
+}
+
+static BOOL WriteFully(int fd, const void *bytes, size_t length, int *savedErrno) {
+    const uint8_t *cursor = bytes;
+    while (length > 0) {
+        ssize_t written = write(fd, cursor, length);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            *savedErrno = errno;
+            return NO;
+        }
+        cursor += written;
+        length -= (size_t)written;
+    }
+    return YES;
+}
+
+// Tags the file as downloaded from the web so Gatekeeper checks it on first open.
+static BOOL ApplyQuarantine(NSString *path, NSURL *source) {
+    NSURL *fileURL = [NSURL fileURLWithPath:path];
+    // The documented LSQuarantine keys, spelled out so no extra framework is needed.
+    NSMutableDictionary *properties = [@{
+        @"LSQuarantineType": @"LSQuarantineTypeWebDownload",
+        @"LSQuarantineAgentName": @"Gust",
+        @"LSQuarantineTimeStamp": [NSDate date],
+    } mutableCopy];
+    if (source != nil) {
+        properties[@"LSQuarantineDataURL"] = source;
+    }
+    NSError *error = nil;
+    if (![fileURL setResourceValue:properties forKey:NSURLQuarantinePropertiesKey error:&error]) {
+        // Fall back to the raw attribute: flags;hex timestamp;agent;UUID.
+        NSString *value = [NSString stringWithFormat:@"0081;%llx;Gust;%@", (unsigned long long)time(NULL),
+                           [[NSUUID UUID] UUIDString]];
+        const char *bytes = value.UTF8String;
+        if (setxattr(path.fileSystemRepresentation, "com.apple.quarantine", bytes, strlen(bytes), 0, 0) != 0) {
+            return NO;
+        }
+    }
+    return getxattr(path.fileSystemRepresentation, "com.apple.quarantine", NULL, 0, 0, 0) >= 0;
+}
+
+// Renames without ever replacing an existing file. Returns the name used.
+static NSString *RenameWithoutOverwriting(NSString *directory, NSString *from, NSString *name, NSString **failure) {
+    for (NSUInteger number = 0; number < 10000; number++) {
+        NSString *candidate = NumberedName(name, number);
+        NSString *to = [directory stringByAppendingPathComponent:candidate];
+        if (renamex_np(from.fileSystemRepresentation, to.fileSystemRepresentation, RENAME_EXCL) == 0) {
+            return candidate;
+        }
+        if (errno != EEXIST) {
+            *failure = [NSString stringWithFormat:@"Could not finish the download: %s", strerror(errno)];
+            return nil;
+        }
+    }
+    *failure = @"Could not find an unused file name.";
+    return nil;
+}
+
+static NSString *HeaderValue(NSHTTPURLResponse *response, NSString *name) {
+    NSString *value = [response valueForHTTPHeaderField:name];
+    return value.length ? value : nil;
+}
+
+// "bytes 100-199/200" or "bytes 100-199/*" or "bytes */200".
+static BOOL ParseContentRange(NSString *header, int64_t *first, int64_t *last, int64_t *total) {
+    *first = *last = *total = -1;
+    const char *text = header.UTF8String;
+    if (text == NULL) {
+        return NO;
+    }
+    long long a = 0, b = 0, t = 0;
+    char tail[8] = {0};
+    if (sscanf(text, "bytes %lld-%lld/%lld", &a, &b, &t) == 3 && a >= 0 && b >= a && t > b) {
+        *first = a;
+        *last = b;
+        *total = t;
+        return YES;
+    }
+    if (sscanf(text, "bytes %lld-%lld/%1s", &a, &b, tail) == 3 && tail[0] == '*' && a >= 0 && b >= a) {
+        *first = a;
+        *last = b;
+        return YES;
+    }
+    if (sscanf(text, "bytes */%lld", &t) == 1 && t >= 0) {
+        *total = t;
+        return YES;
+    }
+    return NO;
+}
+
+// ---- Items -----------------------------------------------------------------
+
+@interface GustDownloadItem () {
+@public
+    GustSpeedMeter _meter;
+}
+@property(nonatomic, copy) NSString *identifier;
+@property(nonatomic, copy) NSString *URLString;
+@property(nonatomic, copy) NSString *directory;
+@property(nonatomic, copy) NSString *filename;
+@property(nonatomic) GustDownloadState state;
+@property(nonatomic) int64_t receivedBytes;
+@property(nonatomic) int64_t totalBytes;
+@property(nonatomic) double bytesPerSecond;
+@property(nonatomic) double etaSeconds;
+@property(nonatomic) BOOL dangerous;
+@property(nonatomic) BOOL quarantined;
+@property(nonatomic) BOOL resumable;
+@property(nonatomic, copy) NSString *error;
+@property(nonatomic, copy) NSString *mimeType;
+@property(nonatomic, copy) NSDate *createdAt;
+@property(nonatomic, copy) NSDate *completedAt;
+// Private bookkeeping, only touched on the manager's queue.
+@property(nonatomic, strong) NSURLSessionDataTask *task;
+@property(nonatomic) int fd;
+@property(nonatomic) int64_t resumeOffset;
+@property(nonatomic) double lastEmit;
+@property(nonatomic, copy) NSString *requestedName;
+@property(nonatomic, copy) NSString *validator;  // strong ETag or Last-Modified, for If-Range
+@property(nonatomic, copy) NSString *pendingFailure;
+@property(nonatomic) NSUInteger redirects;
+@property(nonatomic) BOOL restarted;
+@end
+
+@implementation GustDownloadItem
+- (instancetype)init {
+    if ((self = [super init])) {
+        _fd = -1;
+        _totalBytes = -1;
+        _etaSeconds = -1;
+        gust_speed_reset(&_meter);
+    }
+    return self;
+}
+
+- (NSString *)destinationPath {
+    return self.filename.length ? [self.directory stringByAppendingPathComponent:self.filename] : nil;
+}
+
+- (NSString *)partialPath {
+    return self.filename.length ? PartialPath(self.directory, self.filename) : nil;
+}
+
+- (NSString *)stateName {
+    return StateName(self.state);
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    return self;  // snapshots are immutable by convention
+}
+
+- (NSDictionary<NSString *, id> *)dictionaryRepresentation {
+    NSMutableDictionary *dictionary = [@{
+        @"id": self.identifier ?: @"",
+        @"url": self.URLString ?: @"",
+        @"filename": self.filename ?: @"",
+        @"state": self.stateName,
+        @"receivedBytes": @(self.receivedBytes),
+        @"totalBytes": @(self.totalBytes),
+        @"bytesPerSecond": @(self.bytesPerSecond),
+        @"etaSeconds": @(self.etaSeconds),
+        @"dangerous": @(self.dangerous),
+        @"quarantined": @(self.quarantined),
+        @"resumable": @(self.resumable),
+        @"mimeType": self.mimeType ?: @"",
+        @"createdAt": @(self.createdAt.timeIntervalSince1970),
+    } mutableCopy];
+    if (self.destinationPath) {
+        dictionary[@"path"] = self.destinationPath;
+    }
+    if (self.error.length) {
+        dictionary[@"error"] = self.error;
+    }
+    if (self.completedAt) {
+        dictionary[@"completedAt"] = @(self.completedAt.timeIntervalSince1970);
+    }
+    return dictionary;
+}
+
+// A copy with speed and ETA evaluated at `now`.
+- (GustDownloadItem *)snapshotAt:(double)now {
+    GustDownloadItem *copy = [GustDownloadItem new];
+    copy.identifier = self.identifier;
+    copy.URLString = self.URLString;
+    copy.directory = self.directory;
+    copy.filename = self.filename;
+    copy.state = self.state;
+    copy.receivedBytes = self.receivedBytes;
+    copy.totalBytes = self.totalBytes;
+    copy.dangerous = self.dangerous;
+    copy.quarantined = self.quarantined;
+    copy.resumable = self.resumable;
+    copy.error = self.error;
+    copy.mimeType = self.mimeType;
+    copy.createdAt = self.createdAt;
+    copy.completedAt = self.completedAt;
+    if (self.state == GustDownloadStateDownloading) {
+        copy.bytesPerSecond = gust_speed_bytes_per_second(&_meter, now);
+        copy.etaSeconds = self.totalBytes >= 0 && self.receivedBytes <= self.totalBytes
+            ? gust_speed_eta_seconds(&_meter, now, (uint64_t)(self.totalBytes - self.receivedBytes))
+            : -1;
+    }
+    return copy;
+}
+@end
+
+// ---- Manager ---------------------------------------------------------------
+
+static void *const kManagerQueueKey = (void *)&kManagerQueueKey;
+
+@interface GustDownloadManager () <NSURLSessionDataDelegate>
+@end
+
+@implementation GustDownloadManager {
+    dispatch_queue_t _queue;  // serializes all state and all NSURLSession callbacks
+    NSOperationQueue *_operations;
+    NSURLSession *_session;
+    NSMutableArray<GustDownloadItem *> *_items;
+    NSMutableDictionary<NSNumber *, GustDownloadItem *> *_tasks;
+    dispatch_queue_t _callbackQueue;
+    NSString *_stateFile;
+    dispatch_source_t _ticker;
+    BOOL _invalidated;
+}
+
++ (GustDownloadManager *)sharedManager {
+    static GustDownloadManager *shared;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *support = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject]
+            ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+        NSString *state = [[support stringByAppendingPathComponent:@"Gust"] stringByAppendingPathComponent:@"downloads.json"];
+        shared = [[GustDownloadManager alloc] initWithDirectory:nil
+                                                      stateFile:state
+                                                  maxConcurrent:kDefaultMaxConcurrent
+                                                   maxFileBytes:kDefaultMaxFileBytes
+                                                  callbackQueue:nil];
+    });
+    return shared;
+}
+
+- (instancetype)initWithDirectory:(NSString *)directory
+                        stateFile:(NSString *)stateFile
+                    maxConcurrent:(NSUInteger)maxConcurrent
+                     maxFileBytes:(uint64_t)maxFileBytes
+                    callbackQueue:(dispatch_queue_t)callbackQueue {
+    if ((self = [super init])) {
+        NSString *folder = directory.length
+            ? directory
+            : ([NSSearchPathForDirectoriesInDomains(NSDownloadsDirectory, NSUserDomainMask, YES) firstObject]
+               ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"]);
+        _directory = [folder stringByStandardizingPath];
+        _maxConcurrent = MIN(MAX(maxConcurrent ?: kDefaultMaxConcurrent, 1), kMaxConcurrentLimit);
+        _maxFileBytes = maxFileBytes ?: kDefaultMaxFileBytes;
+        _stateFile = [stateFile copy];
+        _callbackQueue = callbackQueue ?: dispatch_get_main_queue();
+        _items = [NSMutableArray array];
+        _tasks = [NSMutableDictionary dictionary];
+        _queue = dispatch_queue_create("dev.gust.downloads", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_set_specific(_queue, kManagerQueueKey, (__bridge void *)self, NULL);
+        _operations = [NSOperationQueue new];
+        _operations.maxConcurrentOperationCount = 1;
+        _operations.underlyingQueue = _queue;
+
+        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        configuration.timeoutIntervalForRequest = 30;  // idle time between packets
+        configuration.timeoutIntervalForResource = 7 * 24 * 3600;
+        configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        configuration.URLCache = nil;
+        configuration.HTTPCookieStorage = nil;
+        configuration.HTTPShouldSetCookies = NO;
+        configuration.URLCredentialStorage = nil;
+        _session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:_operations];
+        [self loadStateLocked];
+    }
+    return self;
+}
+
+// Runs on the manager queue, or inline when already there.
+- (void)sync:(void (^)(void))block {
+    if (dispatch_get_specific(kManagerQueueKey) == (__bridge void *)self) {
+        block();
+    } else {
+        dispatch_sync(_queue, block);
+    }
+}
+
+- (NSArray<GustDownloadItem *> *)downloads {
+    __block NSArray *result;
+    [self sync:^{
+        double now = MonotonicNow();
+        NSMutableArray *snapshots = [NSMutableArray arrayWithCapacity:self->_items.count];
+        for (GustDownloadItem *item in self->_items) {
+            [snapshots addObject:[item snapshotAt:now]];
+        }
+        result = snapshots;
+    }];
+    return result;
+}
+
+- (GustDownloadItem *)downloadWithIdentifier:(NSString *)identifier {
+    __block GustDownloadItem *result;
+    [self sync:^{
+        result = [[self itemLocked:identifier] snapshotAt:MonotonicNow()];
+    }];
+    return result;
+}
+
+- (GustDownloadItem *)itemLocked:(NSString *)identifier {
+    for (GustDownloadItem *item in _items) {
+        if ([item.identifier isEqualToString:identifier]) {
+            return item;
+        }
+    }
+    return nil;
+}
+
+// ---- Events ----------------------------------------------------------------
+
+- (void)emitLocked:(GustDownloadItem *)item kind:(GustDownloadEventKind)kind {
+    GustDownloadItem *snapshot = [item snapshotAt:MonotonicNow()];
+    item.lastEmit = MonotonicNow();
+    GustDownloadEventHandler handler = self.eventHandler;
+    __weak id<GustDownloadManagerDelegate> delegate = self.delegate;
+    if (handler == nil && delegate == nil) {
+        return;
+    }
+    dispatch_async(_callbackQueue, ^{
+        if (handler) {
+            handler(snapshot, kind);
+        }
+        id<GustDownloadManagerDelegate> strongDelegate = delegate;
+        if ([strongDelegate respondsToSelector:@selector(downloadManager:didUpdateDownload:kind:)]) {
+            [strongDelegate downloadManager:self didUpdateDownload:snapshot kind:kind];
+        }
+    });
+}
+
+// Something other than progress changed: tell listeners, persist, and fill free slots.
+- (void)changedLocked:(GustDownloadItem *)item {
+    [self emitLocked:item kind:GustDownloadEventStateChanged];
+    [self saveLocked];
+    [self scheduleLocked];
+}
+
+- (void)updateTickerLocked {
+    BOOL needed = NO;
+    for (GustDownloadItem *item in _items) {
+        needed |= item.state == GustDownloadStateDownloading;
+    }
+    if (needed && _ticker == nil && !_invalidated) {
+        _ticker = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+        dispatch_source_set_timer(_ticker, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC,
+                                  NSEC_PER_SEC / 10);
+        __weak GustDownloadManager *weakSelf = self;
+        dispatch_source_set_event_handler(_ticker, ^{
+            // Keeps speed and ETA fresh, and lets a stalled transfer decay to 0 B/s.
+            GustDownloadManager *strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            for (GustDownloadItem *item in strongSelf->_items) {
+                if (item.state == GustDownloadStateDownloading) {
+                    [strongSelf emitLocked:item kind:GustDownloadEventProgress];
+                }
+            }
+        });
+        dispatch_resume(_ticker);
+    } else if (!needed && _ticker != nil) {
+        dispatch_source_cancel(_ticker);
+        _ticker = nil;
+    }
+}
+
+// ---- Starting --------------------------------------------------------------
+
+- (GustDownloadItem *)startDownloadWithURL:(NSString *)URLString
+                             suggestedName:(NSString *)suggestedName
+                                     error:(NSError **)error {
+    NSString *reason = nil;
+    NSURL *url = ValidatedHTTPSURL(URLString, &reason);
+    if (url == nil) {
+        if (error) {
+            *error = DownloadError(reason);
+        }
+        return nil;
+    }
+    __block GustDownloadItem *snapshot = nil;
+    __block NSString *failure = nil;
+    [self sync:^{
+        if (self->_invalidated) {
+            failure = @"The downloads manager is shut down.";
+            return;
+        }
+        NSUInteger open = 0;
+        for (GustDownloadItem *existing in self->_items) {
+            open += existing.state == GustDownloadStateQueued || existing.state == GustDownloadStateDownloading ||
+                    existing.state == GustDownloadStatePaused;
+        }
+        if (open >= kMaxOpenDownloads) {
+            failure = @"Too many downloads are in progress. Finish or cancel some first.";
+            return;
+        }
+        GustDownloadItem *item = [GustDownloadItem new];
+        item.identifier = [[NSUUID UUID] UUIDString];
+        item.URLString = url.absoluteString;
+        item.directory = self->_directory;
+        item.filename = @"";
+        item.state = GustDownloadStateQueued;
+        item.createdAt = [NSDate date];
+        item.requestedName = suggestedName.length ? GustDownloadSanitizeFilename(suggestedName) : nil;
+        [self->_items addObject:item];
+        [self trimHistoryLocked];
+        [self emitLocked:item kind:GustDownloadEventAdded];
+        [self saveLocked];
+        [self scheduleLocked];
+        snapshot = [item snapshotAt:MonotonicNow()];
+    }];
+    if (snapshot == nil && error) {
+        *error = DownloadError(failure ?: @"The download could not be started.");
+    }
+    return snapshot;
+}
+
+// Drops the oldest finished entries (never their files) once the list is too long.
+- (void)trimHistoryLocked {
+    NSUInteger index = 0;
+    while (_items.count > kMaxListedDownloads && index < _items.count) {
+        GustDownloadItem *item = _items[index];
+        if (item.state == GustDownloadStateCompleted || item.state == GustDownloadStateFailed ||
+            item.state == GustDownloadStateCancelled) {
+            [_items removeObjectAtIndex:index];
+            [self emitLocked:item kind:GustDownloadEventRemoved];
+        } else {
+            index++;
+        }
+    }
+}
+
+// Starts queued downloads while there are free slots.
+- (void)scheduleLocked {
+    if (_invalidated) {
+        return;
+    }
+    NSUInteger active = 0;
+    for (GustDownloadItem *item in _items) {
+        active += item.state == GustDownloadStateDownloading;
+    }
+    for (GustDownloadItem *item in [_items copy]) {
+        if (active >= _maxConcurrent) {
+            break;
+        }
+        if (item.state == GustDownloadStateQueued) {
+            [self launchLocked:item];
+            if (item.state == GustDownloadStateDownloading) {
+                active++;
+            }
+        }
+    }
+    [self updateTickerLocked];
+}
+
+- (void)launchLocked:(GustDownloadItem *)item {
+    NSURL *url = [NSURL URLWithString:item.URLString];
+    if (url == nil) {
+        [self failLocked:item message:@"The download URL is invalid." discardPartial:NO];
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:30];
+    // Raw bytes only: a decoded body would not match Content-Length or Range offsets.
+    [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+
+    item.resumeOffset = 0;
+    item.pendingFailure = nil;
+    item.redirects = 0;
+    item.error = nil;
+    item.state = GustDownloadStateDownloading;
+    if (item.filename.length) {
+        // A partial file from an earlier attempt: continue it only when the server can prove
+        // the content is unchanged (strong validator); otherwise start over.
+        struct stat info;
+        NSString *partial = item.partialPath;
+        if (lstat(partial.fileSystemRepresentation, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 &&
+            item.validator.length) {
+            item.resumeOffset = info.st_size;
+            item.receivedBytes = info.st_size;
+            [request setValue:[NSString stringWithFormat:@"bytes=%lld-", (long long)info.st_size]
+                forHTTPHeaderField:@"Range"];
+            [request setValue:item.validator forHTTPHeaderField:@"If-Range"];
+        } else {
+            [self discardPartialLocked:item];
+        }
+    }
+    if (item.resumeOffset == 0) {
+        item.receivedBytes = 0;
+        item.totalBytes = -1;
+    }
+    gust_speed_reset(&item->_meter);
+    gust_speed_record(&item->_meter, MonotonicNow(), (uint64_t)item.receivedBytes);
+
+    NSURLSessionDataTask *task = [_session dataTaskWithRequest:request];
+    item.task = task;
+    _tasks[@(task.taskIdentifier)] = item;
+    [task resume];
+    [self emitLocked:item kind:GustDownloadEventStateChanged];
+    [self saveLocked];
+}
+
+// Forgets the partial file and the name chosen for it.
+- (void)discardPartialLocked:(GustDownloadItem *)item {
+    [self closeFileLocked:item];
+    if (item.filename.length) {
+        unlink(item.partialPath.fileSystemRepresentation);
+    }
+    item.filename = @"";
+    item.receivedBytes = 0;
+    item.totalBytes = -1;
+    item.validator = nil;
+    item.resumable = NO;
+}
+
+- (void)closeFileLocked:(GustDownloadItem *)item {
+    if (item.fd >= 0) {
+        close(item.fd);
+        item.fd = -1;
+    }
+}
+
+// Cancels the network task (if any) and ignores whatever it still delivers.
+- (void)stopTaskLocked:(GustDownloadItem *)item {
+    if (item.task != nil) {
+        [_tasks removeObjectForKey:@(item.task.taskIdentifier)];
+        [item.task cancel];
+        item.task = nil;
+    }
+}
+
+// ---- Terminal transitions --------------------------------------------------
+
+- (void)failLocked:(GustDownloadItem *)item message:(NSString *)message discardPartial:(BOOL)discard {
+    [self stopTaskLocked:item];
+    [self closeFileLocked:item];
+    if (discard) {
+        [self discardPartialLocked:item];
+    }
+    item.state = GustDownloadStateFailed;
+    item.error = message;
+    [self changedLocked:item];
+}
+
+- (void)finishLocked:(GustDownloadItem *)item {
+    NSString *partial = item.partialPath;
+    if (item.fd >= 0) {
+        fsync(item.fd);
+        // The partial file was created private (0600); a finished file is a normal user file.
+        fchmod(item.fd, 0644);
+    }
+    [self closeFileLocked:item];
+    if (item.totalBytes < 0) {
+        item.totalBytes = item.receivedBytes;
+    }
+    // Quarantine before the final name exists so the file is never visible unmarked.
+    item.quarantined = ApplyQuarantine(partial, [NSURL URLWithString:item.URLString]);
+    NSString *failure = nil;
+    NSString *finalName = RenameWithoutOverwriting(item.directory, partial, item.filename, &failure);
+    if (finalName == nil) {
+        item.state = GustDownloadStateFailed;
+        item.error = failure;
+        [self changedLocked:item];
+        return;
+    }
+    item.filename = finalName;
+    item.state = GustDownloadStateCompleted;
+    item.completedAt = [NSDate date];
+    item.resumable = NO;
+    item.error = nil;
+    [self changedLocked:item];
+}
+
+// ---- NSURLSession delegate (runs on _queue) --------------------------------
+
+- (void)URLSession:(NSURLSession *)session
+                          task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+                    newRequest:(NSURLRequest *)request
+             completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    GustDownloadItem *item = _tasks[@(task.taskIdentifier)];
+    if (item == nil || item.task != task) {
+        completionHandler(nil);
+        return;
+    }
+    NSURL *target = request.URL;
+    if (target == nil || [target.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame || target.host.length == 0 ||
+        target.user != nil || target.password != nil) {
+        item.pendingFailure = @"The server redirected to a URL that is not HTTPS.";
+        completionHandler(nil);
+    } else if (++item.redirects > kMaxRedirects) {
+        item.pendingFailure = @"Too many redirects.";
+        completionHandler(nil);
+    } else {
+        // Keep Range and If-Range across the redirect; Foundation preserves custom headers.
+        completionHandler(request);
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+              dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    GustDownloadItem *item = _tasks[@(dataTask.taskIdentifier)];
+    if (item == nil || item.task != dataTask || item.state != GustDownloadStateDownloading) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    NSString *problem = [self acceptResponseLocked:item response:response];
+    if (problem == nil) {
+        completionHandler(NSURLSessionResponseAllow);
+        [self emitLocked:item kind:GustDownloadEventStateChanged];
+        [self saveLocked];
+        return;
+    }
+    completionHandler(NSURLSessionResponseCancel);
+    if (item.task == dataTask && item.state == GustDownloadStateDownloading) {
+        // An empty problem means the response was handled by a restart or an early finish.
+        if (problem.length) {
+            [self failLocked:item message:problem discardPartial:YES];
+        }
+    }
+}
+
+// Validates headers, picks the file name and opens the partial file. Returns nil when the
+// body should be streamed, a message to fail with, or @"" when the response was handled
+// here (the download restarted or finished).
+- (NSString *)acceptResponseLocked:(GustDownloadItem *)item response:(NSURLResponse *)rawResponse {
+    NSHTTPURLResponse *response = [rawResponse isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)rawResponse : nil;
+    if (item.pendingFailure) {
+        return item.pendingFailure;
+    }
+    if (response == nil || response.URL == nil || [response.URL.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) {
+        return @"The server did not answer with an HTTPS response.";
+    }
+    NSInteger status = response.statusCode;
+    int64_t first = -1, last = -1, rangeTotal = -1;
+
+    if (status == 416 && item.resumeOffset > 0) {
+        // The saved offset is past the end. If it is exactly the length, the file is whole.
+        ParseContentRange(HeaderValue(response, @"Content-Range"), &first, &last, &rangeTotal);
+        [self stopTaskLocked:item];
+        if (rangeTotal == item.resumeOffset) {
+            item.totalBytes = rangeTotal;
+            item.receivedBytes = rangeTotal;
+            [self reopenPartialForAppendLocked:item truncate:NO];
+            [self finishLocked:item];
+        } else if (!item.restarted) {
+            item.restarted = YES;
+            [self discardPartialLocked:item];
+            item.state = GustDownloadStateQueued;
+            [self launchLocked:item];
+        } else {
+            return @"The server rejected the resume request.";
+        }
+        return @"";
+    }
+    if (status != 200 && status != 206) {
+        return [NSString stringWithFormat:@"The server answered HTTP %ld.", (long)status];
+    }
+
+    BOOL resuming = item.resumeOffset > 0;
+    int64_t total = -1;
+    if (status == 206) {
+        if (!resuming) {
+            return @"The server sent a partial response that was not requested.";
+        }
+        if (!ParseContentRange(HeaderValue(response, @"Content-Range"), &first, &last, &rangeTotal) ||
+            first != item.resumeOffset) {
+            return @"The server resumed from the wrong position.";
+        }
+        total = rangeTotal;
+    } else {
+        total = response.expectedContentLength >= 0 ? response.expectedContentLength : -1;
+        if (resuming) {
+            // The server ignored Range (or the file changed): start over from the first byte.
+            item.resumeOffset = 0;
+            item.receivedBytes = 0;
+        }
+    }
+
+    NSString *etag = HeaderValue(response, @"ETag");
+    NSString *modified = HeaderValue(response, @"Last-Modified");
+    if (etag != nil && ![etag hasPrefix:@"W/"]) {
+        item.validator = etag;
+    } else if (modified != nil) {
+        item.validator = modified;
+    } else if (status == 200) {
+        item.validator = nil;
+    }
+    NSString *ranges = HeaderValue(response, @"Accept-Ranges");
+    item.resumable = item.validator.length > 0 && (status == 206 || [ranges caseInsensitiveCompare:@"bytes"] == NSOrderedSame);
+
+    NSString *mime = [[response.MIMEType ?: @"" lowercaseString] copy];
+    item.mimeType = mime;
+    if (total >= 0 && (uint64_t)total > _maxFileBytes) {
+        return [NSString stringWithFormat:@"The file is larger than the %@ limit.",
+                [NSByteCountFormatter stringFromByteCount:(long long)_maxFileBytes countStyle:NSByteCountFormatterCountStyleFile]];
+    }
+    item.totalBytes = total;
+
+    // Free space check, with the bytes already on disk subtracted.
+    if (total >= 0) {
+        NSNumber *available = nil;
+        [[NSURL fileURLWithPath:item.directory] getResourceValue:&available
+                                                          forKey:NSURLVolumeAvailableCapacityForImportantUsageKey
+                                                           error:NULL];
+        int64_t needed = total - item.resumeOffset;
+        if (available != nil && needed > available.longLongValue) {
+            return @"There is not enough free disk space for this file.";
+        }
+    }
+
+    if (item.filename.length == 0 || item.fd < 0) {
+        if (item.filename.length == 0) {
+            NSString *name = GustDownloadFilenameFromContentDisposition(HeaderValue(response, @"Content-Disposition"), NULL);
+            if (name.length == 0) {
+                name = item.requestedName;
+            }
+            if (name.length == 0) {
+                name = response.URL.lastPathComponent;
+            }
+            NSString *clean = GustDownloadSanitizeFilename(name);
+            NSString *chosen = nil, *failure = nil;
+            int fd = ReservePartialFile(item.directory, clean, &chosen, &failure);
+            if (fd < 0) {
+                return failure;
+            }
+            item.fd = fd;
+            item.filename = chosen;
+            item.dangerous = GustDownloadIsDangerousFilename(chosen, mime);
+        } else if (![self reopenPartialForAppendLocked:item truncate:item.resumeOffset == 0]) {
+            return @"The partial file could not be reopened.";
+        }
+    }
+    item.error = nil;
+    return nil;
+}
+
+// Reopens an existing partial file after a pause, failure or relaunch.
+- (BOOL)reopenPartialForAppendLocked:(GustDownloadItem *)item truncate:(BOOL)truncate {
+    [self closeFileLocked:item];
+    int flags = O_WRONLY | O_NOFOLLOW | O_CLOEXEC | (truncate ? O_TRUNC : 0);
+    int fd = open(item.partialPath.fileSystemRepresentation, flags);
+    if (fd < 0) {
+        return NO;
+    }
+    if (!truncate) {
+        struct stat info;
+        if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || (int64_t)info.st_size < item.resumeOffset) {
+            close(fd);
+            return NO;
+        }
+        // Anything past the offset was never acknowledged; drop it.
+        if (ftruncate(fd, item.resumeOffset) != 0 || lseek(fd, item.resumeOffset, SEEK_SET) < 0) {
+            close(fd);
+            return NO;
+        }
+    }
+    item.fd = fd;
+    return YES;
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
+    GustDownloadItem *item = _tasks[@(dataTask.taskIdentifier)];
+    if (item == nil || item.task != dataTask || item.fd < 0 || item.state != GustDownloadStateDownloading) {
+        return;
+    }
+    __block int savedErrno = 0;
+    __block BOOL ok = YES;
+    [data enumerateByteRangesUsingBlock:^(const void *bytes, NSRange range, BOOL *stop) {
+        if (!WriteFully(item.fd, bytes, range.length, &savedErrno)) {
+            ok = NO;
+            *stop = YES;
+        }
+    }];
+    if (!ok) {
+        // Keep what was written: a freed disk lets the user resume.
+        [self failLocked:item
+                 message:[NSString stringWithFormat:@"Could not write to disk: %s", strerror(savedErrno)]
+          discardPartial:NO];
+        return;
+    }
+    item.receivedBytes += (int64_t)data.length;
+    if ((uint64_t)item.receivedBytes > _maxFileBytes) {
+        [self failLocked:item message:@"The file is larger than the allowed limit." discardPartial:YES];
+        return;
+    }
+    if (item.totalBytes >= 0 && item.receivedBytes > item.totalBytes) {
+        [self failLocked:item message:@"The server sent more data than it announced." discardPartial:YES];
+        return;
+    }
+    double now = MonotonicNow();
+    gust_speed_record(&item->_meter, now, (uint64_t)item.receivedBytes);
+    if (now - item.lastEmit >= kProgressInterval) {
+        [self emitLocked:item kind:GustDownloadEventProgress];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    GustDownloadItem *item = _tasks[@(task.taskIdentifier)];
+    if (item == nil || item.task != task) {
+        return;  // stale: a paused, cancelled or replaced task
+    }
+    [_tasks removeObjectForKey:@(task.taskIdentifier)];
+    item.task = nil;
+    if (item.state != GustDownloadStateDownloading) {
+        return;
+    }
+    if (item.pendingFailure != nil) {
+        [self failLocked:item message:item.pendingFailure discardPartial:YES];
+    } else if (error != nil) {
+        [self failLocked:item message:error.localizedDescription discardPartial:NO];
+    } else if (item.fd < 0) {
+        [self failLocked:item message:@"The request ended before the server answered." discardPartial:NO];
+    } else if (item.totalBytes >= 0 && item.receivedBytes != item.totalBytes) {
+        [self failLocked:item message:@"The download ended before the whole file arrived." discardPartial:NO];
+    } else {
+        [self finishLocked:item];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+    didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+      completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    NSData *fixtureRoot = self.fixtureRootCertificate;
+    NSURLProtectionSpace *space = challenge.protectionSpace;
+    if (fixtureRoot == nil || ![space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+        return;
+    }
+    // Test fixtures only, and only for loopback hosts: trust one extra anchor but keep the
+    // normal TLS policy, including hostname checks. The system trust store is untouched.
+    NSString *host = space.host.lowercaseString;
+    BOOL loopback = [host isEqualToString:@"localhost"] || [host isEqualToString:@"127.0.0.1"] ||
+                    [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"];
+    SecTrustRef trust = space.serverTrust;
+    if (trust != NULL && loopback) {
+        SecCertificateRef anchor = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)fixtureRoot);
+        if (anchor != NULL) {
+            NSArray *anchors = @[(__bridge id)anchor];
+            BOOL valid = SecTrustSetAnchorCertificates(trust, (__bridge CFArrayRef)anchors) == errSecSuccess &&
+                         SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess &&
+                         SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess &&
+                         SecTrustEvaluateWithError(trust, NULL);
+            CFRelease(anchor);
+            if (valid) {
+                completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
+                return;
+            }
+        }
+    }
+    completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+}
+
+// ---- Shutdown --------------------------------------------------------------
+
+- (void)invalidate {
+    [self sync:^{
+        if (self->_invalidated) {
+            return;
+        }
+        self->_invalidated = YES;
+        for (GustDownloadItem *item in self->_items) {
+            if (item.state == GustDownloadStateDownloading || item.state == GustDownloadStateQueued) {
+                [self stopTaskLocked:item];
+                [self closeFileLocked:item];
+                item.state = GustDownloadStatePaused;
+            }
+        }
+        if (self->_ticker) {
+            dispatch_source_cancel(self->_ticker);
+            self->_ticker = nil;
+        }
+        [self saveLocked];
+        [self->_session invalidateAndCancel];
+    }];
+}
+
+// ---- Persistence (filled in below) ------------------------------------------
+- (void)loadStateLocked {
+}
+- (void)saveLocked {
+}
+@end
+
+// ===========================================================================
+// C API
+// ===========================================================================
+
+static GustDownloadManager *ManagerFor(GustDownloadManagerRef ref) {
+    return ref ? (__bridge GustDownloadManager *)ref : [GustDownloadManager sharedManager];
+}
+
+GustDownloadManagerRef gust_downloads_shared(void) {
+    return (__bridge GustDownloadManagerRef)[GustDownloadManager sharedManager];
+}
+
+GustDownloadManagerRef gust_downloads_create(const char *directory, const char *state_file,
+                                             uint32_t max_concurrent, uint64_t max_file_bytes) {
+    @autoreleasepool {
+        dispatch_queue_t queue = dispatch_queue_create("dev.gust.downloads.events", DISPATCH_QUEUE_SERIAL);
+        GustDownloadManager *manager = [[GustDownloadManager alloc]
+            initWithDirectory:directory ? StringFromC(directory) : nil
+                    stateFile:state_file ? StringFromC(state_file) : nil
+                maxConcurrent:max_concurrent
+                 maxFileBytes:max_file_bytes
+                callbackQueue:queue];
+        return (GustDownloadManagerRef)CFBridgingRetain(manager);
+    }
+}
+
+void gust_downloads_destroy(GustDownloadManagerRef ref) {
+    if (ref == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        GustDownloadManager *manager = CFBridgingRelease(ref);
+        [manager invalidate];
+    }
+}
+
+void gust_downloads_set_event_callback(GustDownloadManagerRef ref, GustDownloadEventCallback callback, void *context) {
+    GustDownloadManager *manager = ManagerFor(ref);
+    if (callback == NULL) {
+        manager.eventHandler = nil;
+        return;
+    }
+    manager.eventHandler = ^(GustDownloadItem *item, GustDownloadEventKind kind) {
+        NSDictionary *event = @{@"event": EventName(kind), @"download": item.dictionaryRepresentation};
+        NSData *json = [NSJSONSerialization dataWithJSONObject:event options:0 error:NULL];
+        NSString *text = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : nil;
+        if (text) {
+            callback(text.UTF8String, context);
+        }
+    };
+}
+
+void gust_downloads_set_fixture_root(GustDownloadManagerRef ref, const uint8_t *der, size_t length) {
+    ManagerFor(ref).fixtureRootCertificate = der && length ? [NSData dataWithBytes:der length:length] : nil;
+}
+
+int gust_downloads_start(GustDownloadManagerRef ref, const char *url, const char *suggested_name,
+                         char *identifier_out, size_t identifier_capacity, char *error_out,
+                         size_t error_capacity) {
+    @autoreleasepool {
+        NSError *error = nil;
+        GustDownloadItem *item = [ManagerFor(ref) startDownloadWithURL:StringFromC(url)
+                                                         suggestedName:suggested_name ? StringFromC(suggested_name) : nil
+                                                                 error:&error];
+        if (item == nil) {
+            CopyOut(error.localizedDescription ?: @"", error_out, error_capacity);
+            return 0;
+        }
+        CopyOut(item.identifier, identifier_out, identifier_capacity);
+        return 1;
+    }
+}
+
+static void FillInfo(GustDownloadItem *item, GustDownloadInfo *out) {
+    memset(out, 0, sizeof(*out));
+    CopyOut(item.identifier, out->identifier, sizeof(out->identifier));
+    out->state = (int32_t)item.state;
+    out->received_bytes = item.receivedBytes;
+    out->total_bytes = item.totalBytes;
+    out->bytes_per_second = item.bytesPerSecond;
+    out->eta_seconds = item.etaSeconds;
+    out->dangerous = item.dangerous;
+    out->quarantined = item.quarantined;
+    out->resumable = item.resumable;
+    CopyOut(item.filename, out->filename, sizeof(out->filename));
+    CopyOut(item.destinationPath ?: @"", out->path, sizeof(out->path));
+    CopyOut(item.error ?: @"", out->error, sizeof(out->error));
+    CopyOut(item.mimeType ?: @"", out->mime_type, sizeof(out->mime_type));
+}
+
+int gust_downloads_info(GustDownloadManagerRef ref, const char *identifier, GustDownloadInfo *out) {
+    @autoreleasepool {
+        GustDownloadItem *item = [ManagerFor(ref) downloadWithIdentifier:StringFromC(identifier)];
+        if (item == nil || out == NULL) {
+            return 0;
+        }
+        FillInfo(item, out);
+        return 1;
+    }
+}
+
+char *gust_downloads_list_json(GustDownloadManagerRef ref) {
+    @autoreleasepool {
+        NSMutableArray *list = [NSMutableArray array];
+        for (GustDownloadItem *item in [ManagerFor(ref) downloads]) {
+            [list addObject:item.dictionaryRepresentation];
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:list options:0 error:NULL];
+        NSString *text = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"[]";
+        return strdup(text.UTF8String);
+    }
+}
+
+void gust_downloads_free_string(char *text) {
+    free(text);
+}
