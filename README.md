@@ -100,3 +100,7 @@ window keeps drawing during a burst of scroll input with the following command.
 python3 scripts/capture_window.py --scroll \
   --url https://www.rfc-editor.org/rfc/rfc1034.html
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
