@@ -580,3 +580,48 @@ fn later_downloads_reuse_the_connection_to_the_same_host() {
     assert!(stats.reused >= 1, "keep-alive was not used: {stats:?}");
     assert!(!stats.protocol.is_empty(), "{stats:?}");
 }
+
+/// Benchmark driven by scripts/bench_download.py (`cargo test ... -- --ignored --nocapture`).
+/// Prints one `BENCH` line per run: connections allowed, the per-connection throttle, bytes and
+/// seconds. Settings come from the environment so the script can choose them.
+#[test]
+#[ignore = "benchmark: run it through scripts/bench_download.py"]
+fn bench_single_versus_segmented_throughput() {
+    fn list(name: &str, default: &str) -> Vec<u64> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.to_owned())
+            .split(',')
+            .filter(|piece| !piece.trim().is_empty())
+            .map(|piece| piece.trim().parse().expect("number"))
+            .collect()
+    }
+    let size = list("GUST_BENCH_BYTES", "16777216")[0] as usize;
+    let rates = list("GUST_BENCH_RATES", "0");
+    let connections = list("GUST_BENCH_CONNECTIONS", "1,2,4,8");
+    let runs = list("GUST_BENCH_RUNS", "1")[0];
+
+    let fixture = Fixture::start();
+    for rate in rates {
+        for &conns in &connections {
+            for run in 0..runs {
+                let directory = TempDir::new("bench");
+                // Production defaults (8 MiB threshold, 1 MiB pieces, 6 per host), except for the
+                // connection limit under test.
+                let manager = Manager::new(directory.path(), None, 4, 1 << 34);
+                manager.set_fixture_root(&fixture.ca_der);
+                manager.set_segment_options(8 * MIB, MIB, conns as u32, 6);
+                let throttle = if rate > 0 { format!("&rate={rate}") } else { String::new() };
+                let (took, info) = timed(
+                    &manager,
+                    &fixture,
+                    &format!("/file/{size}?cd=attachment%3B%20filename%3Dbench{conns}-{run}.bin{throttle}"),
+                );
+                assert_eq!(info.received, size as i64);
+                println!(
+                    "BENCH rate={rate} connections={conns} run={run} bytes={size} seconds={:.4}",
+                    took.as_secs_f64()
+                );
+            }
+        }
+    }
+}

@@ -2254,6 +2254,19 @@ static double ParseRetryAfter(NSString *header) {
     for (GustSegment *segment in item.segments) {
         received += segment.pos - segment.start;
         remaining += segment.remaining;
+    }
+    // The file already has its full length, but its holes still need disk blocks.
+    NSNumber *available = nil;
+    [[NSURL fileURLWithPath:item.directory] getResourceValue:&available
+                                                      forKey:NSURLVolumeAvailableCapacityForImportantUsageKey
+                                                       error:NULL];
+    if (available != nil && remaining > available.longLongValue) {
+        close(fd);
+        item.state = GustDownloadStateDownloading;  // failLocked expects a running download
+        [self failLocked:item message:@"There is not enough free disk space for this file." discardPartial:NO];
+        return YES;  // handled: the pieces are kept so a later resume can continue
+    }
+    for (GustSegment *segment in item.segments) {
         segment.task = nil;
         segment.responseChecked = NO;
         segment.failures = 0;
@@ -2731,7 +2744,7 @@ static NSNumber *NumberField(NSDictionary *entry, NSString *key) {
             item.filename = @"";
             item.receivedBytes = 0;
         }
-        if (item.receivedBytes == 0 && item.state != GustDownloadStateCompleted) {
+        if (item.receivedBytes == 0 && item.state != GustDownloadStateCompleted && item.segments == nil) {
             item.totalBytes = -1;
         }
         [seen addObject:identifier];

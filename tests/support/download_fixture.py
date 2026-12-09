@@ -66,8 +66,19 @@ LOCK = threading.Lock()
 STATE = {"version": 0, "broken": set(), "log": None, "active": 0, "max_active": 0, "failed503": {}, "ranged_seen": {}}
 
 
+_TABLES = {}
+
+
 def pattern(start, count, version):
-    return bytes((i * 131 + 17 + 7 * version) & 0xFF for i in range(start, start + count))
+    # Byte i is (i * 131 + 17 + 7 * version) & 0xFF, which repeats every 256 bytes, so build
+    # the content from a rotated copy of one period instead of byte by byte (this keeps the
+    # fixture fast enough not to be the bottleneck of an unthrottled benchmark).
+    table = _TABLES.get(version)
+    if table is None:
+        table = _TABLES[version] = bytes((i * 131 + 17 + 7 * version) & 0xFF for i in range(256))
+    shift = start % 256
+    rotated = table[shift:] + table[:shift]
+    return (rotated * (count // 256 + 1))[:count]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
