@@ -1,19 +1,32 @@
 use super::html::{self, Kind, Node, MAX_DEPTH, MAX_NODES};
 use super::selectors;
+use std::collections::HashMap;
 
 const MAX_DOM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCRIPTS: usize = 64;
+const MAX_EXTERNAL_STYLESHEETS: usize = 32;
 
 pub type NodeId = usize;
 
 pub enum PageScript {
     Inline(String),
-    External { src: String, source: Option<String> },
+    External {
+        src: String,
+        source: Option<String>,
+        resolved_url: Option<String>,
+        deferred: bool,
+    },
+    Module {
+        input: String,
+        inline: bool,
+        key: Option<String>,
+    },
 }
 
 pub struct Document {
     pub(super) nodes: Vec<Node>,
     retained_mutation_bytes: usize,
+    pub(super) input_values: HashMap<NodeId, String>,
 }
 
 impl Document {
@@ -27,20 +40,60 @@ impl Document {
         Ok(Self {
             nodes: html::parse(input)?,
             retained_mutation_bytes: bytes.len(),
+            input_values: HashMap::new(),
         })
     }
 
     pub fn has_meta_csp(&self) -> bool {
+        html::preorder(&self.nodes, 0).any(|id| is_meta_csp(&self.nodes[id]))
+    }
+
+    pub(super) fn meta_csp_allows_stylesheets(&self) -> bool {
+        html::preorder(&self.nodes, 0)
+            .filter(|&id| is_meta_csp(&self.nodes[id]))
+            .all(|id| {
+                // Apply every policy to all links. Only accept allowances from a
+                // document-level head, where the meaning of the meta is clear.
+                let node = &self.nodes[id];
+                let in_head = node.parent.is_some_and(|parent| {
+                    let head = &self.nodes[parent];
+                    head.name() == "head"
+                        && head.parent.is_some_and(|parent| {
+                            let container = &self.nodes[parent];
+                            parent == 0
+                                || (container.name() == "html" && container.parent == Some(0))
+                        })
+                });
+                in_head
+                    && node
+                        .attribute("content")
+                        .is_some_and(|content| content.split(',').all(policy_allows_stylesheets))
+            })
+    }
+
+    pub(super) fn meta_csp_blocks_forms(&self) -> bool {
         html::preorder(&self.nodes, 0).any(|id| {
             let node = &self.nodes[id];
             node.name() == "meta"
+                && !self.in_template(id)
                 && node.attribute("http-equiv").is_some_and(|value| {
                     value.trim().eq_ignore_ascii_case("content-security-policy")
+                })
+                && node.attribute("content").is_some_and(|value| {
+                    value.split([';', ',']).any(|directive| {
+                        directive
+                            .split_ascii_whitespace()
+                            .next()
+                            .is_some_and(|name| {
+                                name.eq_ignore_ascii_case("form-action")
+                                    || name.eq_ignore_ascii_case("sandbox")
+                            })
+                    })
                 })
         })
     }
 
-    fn in_template(&self, id: NodeId) -> bool {
+    pub(super) fn in_template(&self, id: NodeId) -> bool {
         let mut current = self.nodes[id].parent;
         while let Some(parent) = current {
             let node = &self.nodes[parent];
@@ -56,18 +109,44 @@ impl Document {
         html::preorder(&self.nodes, 0)
             .filter(|&id| {
                 let node = &self.nodes[id];
-                node.name() == "script"
-                    && node.attribute("type").is_none_or(is_classic_script)
-                    && !self.in_template(id)
+                node.name() == "script" && !self.in_template(id)
             })
             .take(MAX_SCRIPTS)
             .filter_map(|id| {
                 let node = &self.nodes[id];
+                let module = node
+                    .attribute("type")
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"));
+                if module {
+                    if ["async", "integrity"]
+                        .iter()
+                        .any(|name| node.attribute(name).is_some())
+                    {
+                        return None;
+                    }
+                    let (input, inline) = if let Some(src) = node.attribute("src") {
+                        (src.to_owned(), false)
+                    } else {
+                        (self.text_content(node.children.first().copied()?)?, true)
+                    };
+                    return (!input.is_empty()
+                        && input.len() <= if inline { 256 * 1024 } else { 8192 })
+                    .then_some(PageScript::Module {
+                        input,
+                        inline,
+                        key: None,
+                    });
+                }
+                if !node.attribute("type").is_none_or(is_classic_script)
+                    || node.attribute("nomodule").is_some()
+                {
+                    return None;
+                }
                 if let Some(src) = node.attribute("src") {
                     // Initial classic dependencies are loaded in document order.
                     if src.is_empty()
                         || src.len() > 8192
-                        || ["defer", "async", "integrity"]
+                        || ["async", "integrity"]
                             .iter()
                             .any(|attr| node.attribute(attr).is_some())
                     {
@@ -76,6 +155,8 @@ impl Document {
                     Some(PageScript::External {
                         src: src.to_owned(),
                         source: None,
+                        resolved_url: None,
+                        deferred: node.attribute("defer").is_some(),
                     })
                 } else {
                     self.text_content(node.children.first().copied()?)
@@ -83,6 +164,43 @@ impl Document {
                 }
             })
             .collect()
+    }
+
+    pub fn external_stylesheets(&self) -> impl Iterator<Item = (NodeId, &str)> {
+        html::preorder(&self.nodes, 0)
+            .filter_map(|id| Some((id, self.stylesheet_href(id)?)))
+            .take(MAX_EXTERNAL_STYLESHEETS)
+    }
+
+    pub fn stylesheet_href(&self, id: NodeId) -> Option<&str> {
+        let node = self.node(id)?;
+        if node.name() != "link"
+            || node.attribute("disabled").is_some()
+            || node.attribute("integrity").is_some()
+            || !node.attribute("type").is_none_or(|value| {
+                let value = value.trim();
+                value.is_empty() || value.eq_ignore_ascii_case("text/css")
+            })
+            || !node.attribute("media").is_none_or(|value| {
+                let value = value.trim();
+                value.is_empty()
+                    || value.eq_ignore_ascii_case("all")
+                    || value.eq_ignore_ascii_case("screen")
+            })
+            || self.in_template(id)
+        {
+            return None;
+        }
+        let mut relations = node.attribute("rel")?.split_ascii_whitespace();
+        if !relations
+            .clone()
+            .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+            || relations.any(|rel| rel.eq_ignore_ascii_case("alternate"))
+        {
+            return None;
+        }
+        let href = node.attribute("href")?.trim();
+        (!href.is_empty() && href.len() <= 8192).then_some(href)
     }
 
     pub fn body(&self) -> Option<NodeId> {
@@ -337,6 +455,20 @@ impl Document {
         self.insert_fragment(parent, index, contents)
     }
 
+    pub fn replace_inner_html(&mut self, element: NodeId, contents: &str) -> Result<(), String> {
+        let node = self.node(element).ok_or("Invalid element")?;
+        if node.name().is_empty() {
+            return Err("Node is not an element".into());
+        }
+        let old_len = node.children.len();
+        self.insert_fragment(element, old_len, contents)?;
+        let old: Vec<_> = self.nodes[element].children.drain(..old_len).collect();
+        for id in old {
+            self.nodes[id].parent = None;
+        }
+        Ok(())
+    }
+
     fn insert_fragment(
         &mut self,
         parent: NodeId,
@@ -395,6 +527,14 @@ impl Document {
         Ok(())
     }
 
+    pub(super) fn store_input_value(&mut self, id: NodeId, value: String) -> Result<(), String> {
+        let old_length = self.input_values.get(&id).map_or(0, String::len);
+        self.check_capacity(0, value.len().saturating_sub(old_length))?;
+        self.retained_mutation_bytes = self.retained_mutation_bytes - old_length + value.len();
+        self.input_values.insert(id, value);
+        Ok(())
+    }
+
     fn reserve(&mut self, nodes: usize, bytes: usize) -> Result<(), String> {
         self.check_capacity(nodes, bytes)?;
         self.retained_mutation_bytes += bytes;
@@ -410,6 +550,66 @@ impl Document {
         });
         id
     }
+}
+
+fn is_meta_csp(node: &Node) -> bool {
+    node.name() == "meta"
+        && node
+            .attribute("http-equiv")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("content-security-policy"))
+}
+
+fn policy_allows_stylesheets(policy: &str) -> bool {
+    if policy.trim_ascii().is_empty()
+        || policy
+            .bytes()
+            .any(|byte| !byte.is_ascii_whitespace() && !(b' '..=b'~').contains(&byte))
+    {
+        return false;
+    }
+
+    let mut style_element = None;
+    let mut style = None;
+    let mut default = None;
+    let mut sandbox = None;
+    for directive in policy.split(';') {
+        let mut words = directive.split_ascii_whitespace();
+        let Some(name) = words.next() else { continue };
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return false;
+        }
+        let slot = match name.to_ascii_lowercase().as_str() {
+            "style-src-elem" => &mut style_element,
+            "style-src" => &mut style,
+            "default-src" => &mut default,
+            "sandbox" => &mut sandbox,
+            _ => continue,
+        };
+        slot.get_or_insert(words);
+    }
+
+    if sandbox
+        .is_some_and(|mut words| !words.any(|word| word.eq_ignore_ascii_case("allow-same-origin")))
+    {
+        return false;
+    }
+
+    style_element.or(style).or(default).is_none_or(|words| {
+        let mut has_self = false;
+        for word in words {
+            let quoted = word
+                .strip_prefix('\'')
+                .and_then(|word| word.strip_suffix('\''));
+            if word.contains('"') || quoted.unwrap_or(word).contains('\'') {
+                return false;
+            }
+            has_self |= word.eq_ignore_ascii_case("'self'");
+        }
+        has_self
+    })
 }
 
 fn valid_name(name: &str) -> Result<String, String> {

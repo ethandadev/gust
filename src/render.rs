@@ -1,26 +1,36 @@
 mod css;
 mod dom;
 mod flex;
+mod forms;
 mod html;
+mod mse;
 mod script;
 mod selectors;
 mod svg;
+mod video;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use css::{Display, Length, Style, TextAlign, TextStyle};
+use forms::{input_kind, InputKind};
 use html::{Kind, Node};
+
+pub use forms::{FormMethod, FormSubmission};
+pub use script::{VideoPlaybackEvent, VideoPlaybackState, WebSocketCommand, WebSocketEvent};
 
 const MAX_FRAME_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_PAINT_ITEMS: usize = 100_000;
+const MAX_STYLESHEET_BYTES: usize = 512 * 1024;
 
 pub struct Frame {
     pub pixels: Vec<u8>,
     pub links: Vec<Link>,
     pub hits: Vec<HitRegion>,
+    pub videos: Vec<VideoRegion>,
     pub title: Option<String>,
     pub scroll_y: f64,
     pub content_height: f64,
@@ -43,6 +53,19 @@ pub struct HitRegion {
     pub element: usize,
 }
 
+pub struct VideoRegion {
+    pub rect: HitRegion,
+    pub source: String,
+    pub muted: bool,
+    pub controls: bool,
+}
+
+struct VideoRegionSource {
+    source: String,
+    muted: bool,
+    controls: bool,
+}
+
 pub struct Timings {
     pub parse: Duration,
     pub script: Duration,
@@ -58,7 +81,37 @@ pub struct RenderDocument {
     script_errors: Vec<String>,
     script_state: Option<script::ScriptState>,
     pending_scripts: Vec<dom::PageScript>,
+    stylesheets: Vec<LinkedStylesheet>,
+    modules: ModuleGraph,
     display_list: RefCell<Option<DisplayList>>,
+    media_restricted: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ModuleGraph {
+    pub(super) sources: HashMap<String, String>,
+    pub(super) edges: HashMap<String, HashMap<String, String>>,
+}
+
+impl ModuleGraph {
+    fn resolve(&self, importer: &str, specifier: &str) -> Result<(String, String), String> {
+        let resolved = self
+            .edges
+            .get(importer)
+            .and_then(|edges| edges.get(specifier))
+            .ok_or_else(|| format!("Module dependency unavailable: {specifier}"))?;
+        let source = self
+            .sources
+            .get(resolved)
+            .ok_or_else(|| format!("Module source unavailable: {resolved}"))?;
+        Ok((resolved.clone(), source.clone()))
+    }
+}
+
+struct LinkedStylesheet {
+    node: dom::NodeId,
+    href: String,
+    source: Option<String>,
 }
 
 struct DisplayList {
@@ -79,8 +132,21 @@ impl RenderDocument {
     pub fn prepare(body: &[u8], scripts_allowed: bool) -> Result<Self, String> {
         let started = Instant::now();
         let document = dom::Document::parse(body)?;
-        let pending_scripts = if scripts_allowed && !document.has_meta_csp() {
+        let has_meta_csp = document.has_meta_csp();
+        let pending_scripts = if scripts_allowed && !has_meta_csp {
             document.scripts()
+        } else {
+            Vec::new()
+        };
+        let stylesheets = if document.meta_csp_allows_stylesheets() {
+            document
+                .external_stylesheets()
+                .map(|(node, href)| LinkedStylesheet {
+                    node,
+                    href: href.to_owned(),
+                    source: None,
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -91,8 +157,35 @@ impl RenderDocument {
             script_errors: Vec::new(),
             script_state: None,
             pending_scripts,
+            stylesheets,
+            modules: ModuleGraph::default(),
             display_list: RefCell::new(None),
+            media_restricted: has_meta_csp,
         })
+    }
+
+    pub fn external_stylesheets(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.stylesheets
+            .iter()
+            .map(|sheet| (sheet.node, sheet.href.as_str()))
+    }
+
+    pub fn provide_stylesheet(&mut self, slot: usize, css: &str) {
+        if css.len() <= MAX_STYLESHEET_BYTES {
+            if let Some(sheet) = self.stylesheets.iter_mut().find(|sheet| sheet.node == slot) {
+                sheet.source = Some(css.to_owned());
+                self.display_list.get_mut().take();
+            }
+        }
+    }
+
+    fn stylesheet_source(&self, id: dom::NodeId) -> Option<&str> {
+        let href = self.document.stylesheet_href(id)?;
+        self.stylesheets
+            .iter()
+            .find(|sheet| sheet.node == id && sheet.href == href)?
+            .source
+            .as_deref()
     }
 
     pub fn external_scripts(&self) -> impl Iterator<Item = (usize, &str)> {
@@ -118,12 +211,67 @@ impl RenderDocument {
         }
     }
 
+    pub fn provide_script_url(&mut self, slot: usize, url: &str) {
+        if let Some(dom::PageScript::External { resolved_url, .. }) =
+            self.pending_scripts.get_mut(slot)
+        {
+            *resolved_url = Some(url.to_owned());
+        }
+    }
+
+    pub fn module_requests(&self) -> impl Iterator<Item = (usize, bool, &str)> {
+        self.pending_scripts
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, script)| match script {
+                dom::PageScript::Module { input, inline, .. } => {
+                    Some((slot, *inline, input.as_str()))
+                }
+                _ => None,
+            })
+    }
+
+    pub fn provide_module_entry(&mut self, slot: usize, resolved: &str) {
+        if let Some(dom::PageScript::Module { key, .. }) = self.pending_scripts.get_mut(slot) {
+            *key = Some(resolved.to_owned());
+        }
+    }
+
+    pub fn provide_module_source(&mut self, key: &str, source: &str) {
+        if self.modules.sources.len() < 64 && source.len() <= 256 * 1024 {
+            self.modules
+                .sources
+                .entry(key.to_owned())
+                .or_insert_with(|| source.to_owned());
+        }
+    }
+
+    pub fn provide_module_edge(&mut self, importer: &str, specifier: &str, resolved: &str) {
+        if self.modules.sources.contains_key(importer) {
+            let edges = self.modules.edges.entry(importer.to_owned()).or_default();
+            if edges.len() < 32 {
+                edges
+                    .entry(specifier.to_owned())
+                    .or_insert_with(|| resolved.to_owned());
+            }
+        }
+    }
+
     pub fn run_scripts(&mut self) {
         if !self.pending_scripts.is_empty() {
             let started = Instant::now();
-            let (state, errors) = script::run(
+            let mut scripts = std::mem::take(&mut self.pending_scripts);
+            scripts.sort_by_key(|script| {
+                matches!(
+                    script,
+                    dom::PageScript::External { deferred: true, .. }
+                        | dom::PageScript::Module { .. }
+                )
+            });
+            let (state, errors) = script::run_with_modules(
                 &mut self.document,
-                std::mem::take(&mut self.pending_scripts),
+                scripts,
+                std::mem::take(&mut self.modules),
             );
             self.script_state = Some(state);
             self.script_errors = errors;
@@ -144,6 +292,28 @@ impl RenderDocument {
         prevented
     }
 
+    pub fn is_editable_input(&self, node: usize) -> bool {
+        self.document.is_editable_input(node)
+    }
+
+    pub fn input_is_password(&self, node: usize) -> bool {
+        self.document.node(node).and_then(input_kind) == Some(InputKind::Password)
+    }
+
+    pub fn input_value(&self, node: usize) -> Option<&str> {
+        self.document.input_value(node)
+    }
+
+    pub fn set_input_value(&mut self, node: usize, value: String) -> Result<(), String> {
+        self.document.set_input_value(node, value)?;
+        self.display_list.get_mut().take();
+        Ok(())
+    }
+
+    pub fn form_submission(&self, node: usize, implicit: bool) -> Option<FormSubmission> {
+        self.document.form_submission(node, implicit)
+    }
+
     pub fn script_errors(&self) -> &[String] {
         &self.script_errors
     }
@@ -162,6 +332,102 @@ impl RenderDocument {
         self.script_state
             .as_ref()
             .and_then(script::ScriptState::next_timer_delay)
+    }
+
+    pub fn drain_websocket_commands(&mut self) -> Vec<WebSocketCommand> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::drain_websocket_commands)
+    }
+
+    pub fn drain_module_imports(&mut self) -> Vec<crate::js::DynamicImportRequest> {
+        self.script_state
+            .as_mut()
+            .map_or_else(Vec::new, script::ScriptState::take_dynamic_imports)
+    }
+
+    pub fn complete_module_import(&mut self, request: u32, response: Result<&str, &str>) -> bool {
+        let graph = std::mem::take(&mut self.modules);
+        let Some(state) = &mut self.script_state else {
+            return false;
+        };
+        for error in state.complete_dynamic_import(&mut self.document, request, response, graph) {
+            eprintln!("page import: {error}");
+        }
+        self.display_list.get_mut().take();
+        true
+    }
+
+    pub fn dispatch_websocket_event(&mut self, id: u32, event: WebSocketEvent) {
+        if let Some(state) = &mut self.script_state {
+            for error in state.dispatch_websocket_event(&mut self.document, id, event) {
+                eprintln!("page event: {error}");
+            }
+            self.display_list.get_mut().take();
+        }
+    }
+
+    pub fn update_video_playback(
+        &mut self,
+        node: usize,
+        source: &str,
+        state: VideoPlaybackState,
+        event: VideoPlaybackEvent,
+    ) -> bool {
+        if self
+            .video_source(node)
+            .is_none_or(|current| current.source != source)
+        {
+            return false;
+        }
+        let Some(script) = &mut self.script_state else {
+            return false;
+        };
+        let (needs_paint, errors) =
+            script.update_video_playback(&mut self.document, node, state, Some(event));
+        for error in errors {
+            eprintln!("page media event: {error}");
+        }
+        if needs_paint {
+            self.display_list.get_mut().take();
+        }
+        needs_paint
+    }
+
+    fn buffered_video_key(&self, node: usize) -> Option<String> {
+        let script = self.script_state.as_ref()?;
+        let id = script.media_source_for_video(&self.document, node)?;
+        script.media_bytes_for_video(&self.document, node)?;
+        Some(format!("gust-media:{id}"))
+    }
+
+    pub fn buffered_video(&self, node: usize, key: &str) -> Option<&[u8]> {
+        if self.media_restricted
+            || !key.starts_with("gust-media:")
+            || self.buffered_video_key(node)?.as_str() != key
+        {
+            return None;
+        }
+        self.script_state
+            .as_ref()?
+            .media_bytes_for_video(&self.document, node)
+    }
+
+    fn video_source(&self, node: usize) -> Option<VideoRegionSource> {
+        if let Some(source) = video::direct_source(&self.document, node) {
+            return Some(VideoRegionSource {
+                source: source.src.to_owned(),
+                muted: source.muted,
+                controls: source.controls,
+            });
+        }
+        let source = self.buffered_video_key(node)?;
+        let element = self.document.node(node)?;
+        Some(VideoRegionSource {
+            source,
+            muted: element.attribute("muted").is_some(),
+            controls: element.attribute("controls").is_some(),
+        })
     }
 
     pub fn paint(&self, width: u32, height: u32, scale: f64) -> Result<Frame, String> {
@@ -190,11 +456,11 @@ impl RenderDocument {
         let mut cache = self.display_list.borrow_mut();
         let (style, layout_time) = if cache.as_ref().is_none_or(|list| list.viewport != viewport) {
             let started = Instant::now();
-            let styles = css::compute(nodes, viewport);
+            let styles = css::compute(nodes, viewport, |id| self.stylesheet_source(id));
             let style = started.elapsed();
 
             let started = Instant::now();
-            let mut layout = Layout::new(nodes, &styles, viewport);
+            let mut layout = Layout::new(&self.document, &styles, viewport);
             layout.track_hits = self
                 .script_state
                 .as_ref()
@@ -222,11 +488,40 @@ impl RenderDocument {
         let started = Instant::now();
         let mut pixels = vec![0; count * 4];
         let mut hits = Vec::new();
+        let mut videos = Vec::new();
         {
             let canvas = Canvas::new(&mut pixels, width, height, scale)?;
             canvas.fill(0.0, 0.0, viewport.0, viewport.1, list.background);
             for item in &list.paint {
                 match item {
+                    Paint::Video {
+                        x,
+                        y,
+                        width,
+                        height,
+                        element,
+                    } if !self.media_restricted
+                        && *x < viewport.0
+                        && x + width > 0.0
+                        && *y < viewport_bottom
+                        && y + height > scroll_y
+                        && videos.len() < 8 =>
+                    {
+                        if let Some(source) = self.video_source(*element) {
+                            videos.push(VideoRegion {
+                                rect: HitRegion {
+                                    x: *x,
+                                    y: *y - scroll_y,
+                                    width: *width,
+                                    height: *height,
+                                    element: *element,
+                                },
+                                source: source.source,
+                                muted: source.muted,
+                                controls: source.controls,
+                            });
+                        }
+                    }
                     Paint::Hit {
                         x,
                         y,
@@ -325,6 +620,7 @@ impl RenderDocument {
             pixels,
             links,
             hits,
+            videos,
             title,
             scroll_y,
             content_height: list.content_height,
@@ -402,6 +698,13 @@ enum Paint {
         height: f64,
         element: usize,
     },
+    Video {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        element: usize,
+    },
     Fill {
         x: f64,
         y: f64,
@@ -431,6 +734,7 @@ struct InlineHit {
 }
 
 struct Layout<'a> {
+    document: &'a dom::Document,
     nodes: &'a [Node],
     styles: &'a [Style],
     viewport: (f64, f64),
@@ -444,6 +748,7 @@ struct Flow {
     x: f64,
     y: f64,
     width: f64,
+    containing_height: Option<f64>,
     trailing_margin: Option<f64>,
     inline: Inline,
     text: TextStyle,
@@ -516,9 +821,10 @@ impl Inline {
 }
 
 impl<'a> Layout<'a> {
-    fn new(nodes: &'a [Node], styles: &'a [Style], viewport: (f64, f64)) -> Self {
+    fn new(document: &'a dom::Document, styles: &'a [Style], viewport: (f64, f64)) -> Self {
         Self {
-            nodes,
+            document,
+            nodes: &document.nodes,
             styles,
             viewport,
             paint: Vec::new(),
@@ -533,7 +839,7 @@ impl<'a> Layout<'a> {
     }
 
     fn block(&mut self, index: usize, x: f64, y: f64, available: f64) -> Result<f64, String> {
-        self.block_with_link(index, x, y, available, None)
+        self.block_with_link(index, x, y, available, None, None)
     }
 
     fn block_with_link(
@@ -542,6 +848,7 @@ impl<'a> Layout<'a> {
         x: f64,
         y: f64,
         available: f64,
+        containing_height: Option<f64>,
         inherited_link: Option<usize>,
     ) -> Result<f64, String> {
         let style = self.styles[index];
@@ -556,7 +863,7 @@ impl<'a> Layout<'a> {
         if preferred_width.is_none() && self.nodes[index].name() == "button" {
             preferred_width = Some(self.intrinsic_width(index)?.min(auto_width.max(0.0)));
         }
-        let preferred_height = self.definite(style.height, None, style);
+        let preferred_height = self.definite(style.height, containing_height, style);
         let (preferred_width, preferred_height) =
             self.preferred_media_size(index, preferred_width, preferred_height, available);
         let width = self
@@ -576,7 +883,12 @@ impl<'a> Layout<'a> {
             width,
             height: preferred_height,
             padding,
-            height_limits: self.limits(style.min_height, style.max_height, None, style),
+            height_limits: self.limits(
+                style.min_height,
+                style.max_height,
+                containing_height,
+                style,
+            ),
         };
         self.box_contents(index, area, inherited_link)
     }
@@ -587,7 +899,10 @@ impl<'a> Layout<'a> {
             return Ok(());
         }
         if matches!(style.display, Display::Block | Display::Flex)
-            || matches!(self.nodes[index].name(), "svg" | "canvas" | "button")
+            || matches!(
+                self.nodes[index].name(),
+                "svg" | "canvas" | "video" | "button" | "input"
+            )
         {
             self.flush(flow)?;
             let top = self
@@ -597,7 +912,14 @@ impl<'a> Layout<'a> {
                 .trailing_margin
                 .take()
                 .map_or(top, |bottom| collapse(bottom, top));
-            flow.y = self.block_with_link(index, flow.x, flow.y, flow.width, link)?;
+            flow.y = self.block_with_link(
+                index,
+                flow.x,
+                flow.y,
+                flow.width,
+                flow.containing_height,
+                link,
+            )?;
             flow.trailing_margin = self.length(style.margin[2], flow.width, style);
             return Ok(());
         }
@@ -915,6 +1237,265 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trusted_html_flows_to_dom_insertion_sinks() {
+        let html = br#"<title>Before</title><div id='target'><b>Old</b></div><script>
+            const policy = trustedTypes.createPolicy('renderer-fixture', {createHTML(value) { return value; }});
+            const target = document.getElementById('target');
+            target.innerHTML = policy.createHTML('<span>New</span>');
+            target.insertAdjacentHTML('beforeend', policy.createHTML('<strong> HTML</strong>'));
+            document.querySelector('title').textContent = target.textContent;
+        </script>"#;
+        let document = RenderDocument::new(html, true).unwrap();
+        assert!(
+            document.script_errors().is_empty(),
+            "{:?}",
+            document.script_errors()
+        );
+        assert_eq!(
+            document.paint(200, 100, 1.0).unwrap().title.as_deref(),
+            Some("New HTML")
+        );
+    }
+
+    #[test]
+    fn deferred_classic_scripts_run_after_parser_blocking_scripts_in_document_order() {
+        let page = br#"
+            <script defer src='first.js'></script>
+            <script src='blocking.js'></script>
+            <script defer>trace += 'inline ';</script>
+            <script defer src='second.js'></script>
+            <script defer async src='async.js'></script>
+            <script defer integrity='sha256-invalid' src='integrity.js'></script>
+            <script type='module' src='module.js'></script>
+            <body id='result'></body>
+        "#;
+        let mut doc = RenderDocument::prepare(page, true).unwrap();
+        assert_eq!(
+            doc.external_scripts().collect::<Vec<_>>(),
+            [(0, "first.js"), (1, "blocking.js"), (3, "second.js")]
+        );
+
+        doc.provide_script(3, "document.body.textContent = trace + 'second';");
+        doc.provide_script(1, "let trace = 'blocking ';");
+        doc.provide_script(0, "trace += 'first ';");
+        doc.run_scripts();
+
+        assert!(doc.script_errors().is_empty(), "{:?}", doc.script_errors());
+        let result = doc.document.by_id("result").unwrap();
+        assert_eq!(
+            doc.document.text_content(result).as_deref(),
+            Some("blocking inline first second")
+        );
+    }
+
+    #[test]
+    fn linked_stylesheets_cascade_in_document_order() {
+        let page = br#"
+            <link rel='stylesheet' href='before.css'>
+            <style>body { background: red }</style>
+            <link rel='StyleSheet' href='after.css'>
+            <link rel='alternate stylesheet' href='alternate.css'>
+            <template><link rel='stylesheet' href='template.css'></template>
+            <body></body>
+        "#;
+        let mut doc = RenderDocument::prepare(page, false).unwrap();
+        let links: Vec<_> = doc.external_stylesheets().collect();
+        let [(before, "before.css"), (after, "after.css")] = links.as_slice() else {
+            panic!("unexpected stylesheet links: {links:?}");
+        };
+        let (before, after) = (*before, *after);
+
+        assert_eq!(
+            &doc.paint(16, 16, 1.0).unwrap().pixels[..4],
+            &[0, 0, 255, 255]
+        );
+        doc.provide_stylesheet(after, "body { background: blue }");
+        doc.provide_stylesheet(before, "body { background: red }");
+        assert_eq!(
+            &doc.paint(16, 16, 1.0).unwrap().pixels[..4],
+            &[255, 0, 0, 255]
+        );
+        doc.provide_stylesheet(after, "");
+        doc.provide_stylesheet(before, "body { background: blue }");
+        assert_eq!(
+            &doc.paint(16, 16, 1.0).unwrap().pixels[..4],
+            &[0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn meta_csp_limits_linked_stylesheets_to_allowed_policies() {
+        for (policy, allowed) in [
+            ("style-src 'none'", false),
+            ("style-src 'self' 'unsafe-inline'; default-src 'none'", true),
+            ("STYLE-SRC-ELEM 'SELF'; style-src 'none'", true),
+            ("style-src-elem; style-src 'self'", false),
+            ("default-src 'self'; style-src-attr 'none'", true),
+            ("default-src https:", false),
+            ("script-src 'none'", true),
+            ("sandbox allow-same-origin; style-src 'self'", true),
+            ("sandbox allow-scripts; style-src 'self'", false),
+            ("style-src 'self'; style-src 'none'", true),
+            ("style-src 'none'; style-src 'self'", false),
+            ("style-src 'self', default-src 'none'", false),
+            ("style-src 'self', script-src 'none'", true),
+            ("style-src 'self' 'unclosed", false),
+            ("", false),
+        ] {
+            let page = format!(
+                r#"<html><head><link rel='stylesheet' href='before.css'>
+                <meta http-equiv='Content-Security-Policy' content="{policy}">
+                <link rel='stylesheet' href='after.css'><script src='main.js'></script>
+                </head></html>"#,
+            );
+            let doc = RenderDocument::prepare(page.as_bytes(), true).unwrap();
+            assert_eq!(
+                doc.external_stylesheets().count(),
+                if allowed { 2 } else { 0 },
+                "{policy}"
+            );
+            assert_eq!(doc.external_scripts().count(), 0);
+            assert!(doc.media_restricted);
+        }
+    }
+
+    #[test]
+    fn meta_csp_requires_all_policies_in_document_head() {
+        let allow = r#"<meta http-equiv='Content-Security-Policy' content="style-src 'self'">"#;
+        let deny = r#"<meta http-equiv='Content-Security-Policy' content="style-src-elem 'none'">"#;
+        let link = "<link rel='stylesheet' href='site.css'>";
+        for page in [
+            format!("<head>{allow}{deny}{link}</head>"),
+            format!("<head>{link}</head><body>{allow}</body>"),
+            format!("<head><template><head>{allow}</head></template>{link}</head>"),
+            format!("<head><meta http-equiv='Content-Security-Policy'>{link}</head>"),
+        ] {
+            let doc = RenderDocument::prepare(page.as_bytes(), false).unwrap();
+            assert_eq!(doc.external_stylesheets().count(), 0, "{page}");
+        }
+    }
+
+    #[test]
+    fn inputs_paint_and_hit_independently_of_page_scripts() {
+        let page = br#"<body style='margin:0'><form>
+            <input id='hidden' type='HIDDEN' value='never paint' style='display:block'>
+            <input id='password' type='password' style='width:100px;height:40px'>
+            <button id='submit'><span id='label'>Go</span></button></form>"#;
+        let mut doc = RenderDocument::new(page, false).unwrap();
+        let password = doc.document.by_id("password").unwrap();
+        let hidden = doc.document.by_id("hidden").unwrap();
+        let submit = doc.document.by_id("submit").unwrap();
+        let label = doc.document.by_id("label").unwrap();
+        assert!(doc.input_is_password(password));
+        assert!(doc.is_editable_input(password));
+        assert!(!doc.is_editable_input(hidden));
+        assert!(doc.form_submission(label, false).is_some());
+        assert!(doc.form_submission(password, false).is_none());
+
+        let empty = doc.paint(200, 100, 1.0).unwrap();
+        let hit = empty
+            .hits
+            .iter()
+            .find(|hit| hit.element == password)
+            .unwrap();
+        assert!(hit.width >= 100.0 && hit.height >= 40.0);
+        assert!(empty.hits.iter().any(|hit| hit.element == submit));
+        assert!(!empty.hits.iter().any(|hit| hit.element == hidden));
+
+        doc.set_input_value(password, "aaaa".into()).unwrap();
+        let first = doc.paint(200, 100, 1.0).unwrap();
+        assert_ne!(first.pixels, empty.pixels);
+        doc.set_input_value(password, "WWWW".into()).unwrap();
+        let second = doc.paint(200, 100, 1.0).unwrap();
+        assert_eq!(first.pixels, second.pixels);
+        assert_eq!(doc.input_value(password), Some("WWWW"));
+    }
+
+    #[test]
+    fn form_submission_preserves_control_order_and_submitter_overrides() {
+        let page = br#"<input form='login' name='locale' value='en'>
+          <form id='login' action='/default' method='get'>
+            <input type='hidden' name='token' value='a&amp;b'>
+            <input id='email' type='email' name='account' required>
+            <input id='password' type='password' name='password' maxlength='4' required>
+            <fieldset disabled><legend><input name='hint' value='allowed'></legend>
+              <input name='ignored' value='disabled'></fieldset>
+            <input name='account' value='alias' readonly>
+            <input name='skip' form='missing'>
+            <input name='remember' type='checkbox' checked>
+            <input name='unchecked' type='checkbox'>
+            <select name='language'><option>English</option><option value='ja' selected>Japanese</option></select>
+            <template><input name='inert' value='ignored'></template>
+            <button id='next' name='next' value='continue' formaction='/session' formmethod='POST'>Next</button>
+            <button id='preview' formmethod='post'>Preview</button>
+            <button id='unsafe'>Unsafe GET</button>
+          </form>
+          <input form='login' name='locale' value='zh'>"#;
+        let mut doc = RenderDocument::new(page, false).unwrap();
+        let email = doc.document.by_id("email").unwrap();
+        let password = doc.document.by_id("password").unwrap();
+        let next = doc.document.by_id("next").unwrap();
+        let preview = doc.document.by_id("preview").unwrap();
+        let unsafe_get = doc.document.by_id("unsafe").unwrap();
+        assert!(doc.form_submission(next, false).is_none());
+        doc.set_input_value(
+            email,
+            " alice@example.test
+ "
+            .into(),
+        )
+        .unwrap();
+        doc.set_input_value(password, "ö🔒xz".into()).unwrap();
+
+        let submission = doc.form_submission(email, true).unwrap();
+        assert_eq!(submission.action, "/session");
+        assert_eq!(submission.method, FormMethod::Post);
+        assert_eq!(
+            submission
+                .fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("locale", "en"),
+                ("token", "a&b"),
+                ("account", "alice@example.test"),
+                ("password", "ö🔒x"),
+                ("hint", "allowed"),
+                ("account", "alias"),
+                ("remember", "on"),
+                ("language", "ja"),
+                ("next", "continue"),
+                ("locale", "zh"),
+            ]
+        );
+        let preview = doc.form_submission(preview, false).unwrap();
+        assert_eq!(preview.action, "/default");
+        assert_eq!(preview.method, FormMethod::Post);
+        assert!(doc.form_submission(unsafe_get, false).is_none());
+        assert!(!preview.fields.iter().any(|(key, _)| key == "next"));
+    }
+
+    #[test]
+    fn forms_respect_meta_policy_and_allow_ordinary_get_forms() {
+        let form = "<form action='/search'><input id='q' name='q' value='test'></form>";
+        let doc = RenderDocument::new(form.as_bytes(), false).unwrap();
+        let q = doc.document.by_id("q").unwrap();
+        let submission = doc.form_submission(q, true).unwrap();
+        assert_eq!(submission.action, "/search");
+        assert_eq!(submission.method, FormMethod::Get);
+        assert_eq!(submission.fields, [("q".into(), "test".into())]);
+
+        let page = format!(
+            "<meta http-equiv='Content-Security-Policy' content=\"default-src 'self'; form-action 'none'\">{form}"
+        );
+        let doc = RenderDocument::new(page.as_bytes(), false).unwrap();
+        assert!(doc
+            .form_submission(doc.document.by_id("q").unwrap(), true)
+            .is_none());
+    }
+
+    #[test]
     fn button_box_paints_and_receives_clicks_outside_text_in_flex() {
         let page = br#"<body style='margin:0'><div style='display:flex;justify-content:end;width:200px'>
         <button id='b' style='width:100px;height:60px;background:red'>OK</button></div><script>
@@ -1065,5 +1646,26 @@ mod tests {
         let document = format!("<title>{}</title>", "字".repeat(300));
         let frame = render(document.as_bytes(), 3, 3, 1.0).unwrap();
         assert_eq!(frame.title.unwrap(), "字".repeat(256));
+    }
+
+    #[test]
+    fn resolves_block_height_percentages_against_definite_parent_content_height() {
+        let page = br#"<body style='margin:0;background:white'>
+        <div style='height:80px;max-height:60px;padding:10px 0'>
+          <div style='height:75%;max-height:50%;background:#333'></div>
+          <div style='height:10%;min-height:25%;background:#999'></div>
+        </div>
+        <div style='min-height:40px'>
+          <div style='height:50%;background:#333'></div>
+        </div></body>"#;
+        let frame = render(page, 100, 130, 1.0).unwrap();
+        let pixel = |y: usize| &frame.pixels[(y * 100 + 50) * 4..][..4];
+        assert_eq!(pixel(9), &[255, 255, 255, 255]);
+        assert_eq!(pixel(10), &[51, 51, 51, 255]);
+        assert_eq!(pixel(39), &[51, 51, 51, 255]);
+        assert_eq!(pixel(40), &[153, 153, 153, 255]);
+        assert_eq!(pixel(54), &[153, 153, 153, 255]);
+        assert_eq!(pixel(55), &[255, 255, 255, 255]);
+        assert_eq!(pixel(80), &[255, 255, 255, 255]);
     }
 }

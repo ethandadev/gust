@@ -1,7 +1,8 @@
 use std::ops::Range;
 
-use super::css::{Align, Display, FlexDirection, Justify, Length, Style};
-use super::{html, svg, text_runs, Flow, Inline, Kind, Layout, Link, Paint, Paragraph};
+use super::css::{Align, Display, FlexDirection, Justify, Length, Style, TextAlign, TextStyle};
+use super::forms::{input_kind, is_submitter, InputKind};
+use super::{html, svg, text_runs, video, Flow, Inline, Kind, Layout, Link, Paint, Paragraph, Run};
 
 #[derive(Clone, Copy)]
 pub(super) struct SizeLimits {
@@ -61,7 +62,22 @@ impl Layout<'_> {
         height: Option<f64>,
         available_width: f64,
     ) -> (Option<f64>, Option<f64>) {
-        if self.nodes[index].name() == "canvas" {
+        if let Some(kind) = input_kind(&self.nodes[index]) {
+            let style = self.styles[index];
+            let columns = self.nodes[index]
+                .attribute("size")
+                .and_then(|size| size.parse::<u32>().ok());
+            let intrinsic = match kind {
+                InputKind::Checkable => style.text.size,
+                InputKind::Submit => style.text.size * 5.0,
+                _ => f64::from(columns.unwrap_or(20).clamp(1, 1000)) * style.text.size * 0.55,
+            };
+            return (
+                Some(width.unwrap_or(intrinsic.min(available_width))),
+                Some(height.unwrap_or(style.text.line_height.unwrap_or(style.text.size * 1.2))),
+            );
+        }
+        if matches!(self.nodes[index].name(), "canvas" | "video") {
             let node = &self.nodes[index];
             let intrinsic = |name: &str, default: f64| {
                 node.attribute_ignore_ascii_case(name)
@@ -111,17 +127,27 @@ impl Layout<'_> {
     ) -> Result<f64, String> {
         let style = self.styles[index];
         let [top, right, bottom, left] = area.padding;
-        let hit = (self.track_hits && self.nodes[index].name() == "button").then(|| {
-            let position = self.paint.len();
-            self.paint.push(Paint::Hit {
-                x: area.x,
-                y: area.y,
-                width: area.width + left + right,
-                height: 0.0,
-                element: index,
+        let node = &self.nodes[index];
+        let input = input_kind(node);
+        if (input.is_some() || node.name() == "button")
+            && self.paint.len() > super::MAX_PAINT_ITEMS.saturating_sub(7)
+        {
+            return Err("Document contains too many painted items".into());
+        }
+        let hit = (self.document.is_editable_input(index)
+            || is_submitter(node)
+            || (self.track_hits && (input.is_some() || node.name() == "button")))
+            .then(|| {
+                let position = self.paint.len();
+                self.paint.push(Paint::Hit {
+                    x: area.x,
+                    y: area.y,
+                    width: area.width + left + right,
+                    height: 0.0,
+                    element: index,
+                });
+                position
             });
-            position
-        });
         let fill = style
             .background
             .filter(|color| color & 255 != 0)
@@ -141,7 +167,11 @@ impl Layout<'_> {
         let x = area.x + left;
         let y = area.y + top;
         let height = area.height.map(|height| area.height_limits.clamp(height));
-        let content_height = if self.nodes[index].name() == "canvas" {
+        let content_height = if let Some(kind) = input {
+            let height = height.unwrap_or(style.text.size * 1.2);
+            self.paint_input(index, kind, x, y, area.width, height)?;
+            height
+        } else if self.nodes[index].name() == "canvas" {
             let height = height.unwrap_or(150.0);
             self.paint.push(Paint::Canvas {
                 x,
@@ -150,6 +180,10 @@ impl Layout<'_> {
                 height,
                 element: index,
             });
+            height
+        } else if node.name() == "video" {
+            let height = height.unwrap_or(150.0);
+            self.paint_video(index, x, y, area.width, height)?;
             height
         } else if self.nodes[index].name() == "svg" {
             let height = height.unwrap_or(0.0);
@@ -171,6 +205,7 @@ impl Layout<'_> {
                 x,
                 y,
                 width: area.width,
+                containing_height: height,
                 trailing_margin: None,
                 inline: Inline::default(),
                 text: style.text,
@@ -193,7 +228,146 @@ impl Layout<'_> {
         if let Some(Paint::Fill { height, .. }) = fill.map(|index| &mut self.paint[index]) {
             *height = (end - area.y).max(0.0);
         }
+        if input.is_some() || node.name() == "button" {
+            let outer_width = area.width + left + right;
+            let outer_height = end - area.y;
+            let border = 1.0_f64.min(outer_width).min(outer_height).max(0.0);
+            for (x, y, width, height) in [
+                (area.x, area.y, outer_width, border),
+                (area.x, end - border, outer_width, border),
+                (area.x, area.y, border, outer_height),
+                (area.x + outer_width - border, area.y, border, outer_height),
+            ] {
+                self.paint.push(Paint::Fill {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color: 0x767676ff,
+                });
+            }
+        }
         Ok(end)
+    }
+
+    fn paint_video(
+        &mut self,
+        index: usize,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        if width <= 0.0 || height <= 0.0 {
+            return Ok(());
+        }
+        if self.paint.len() > super::MAX_PAINT_ITEMS.saturating_sub(3) {
+            return Err("Document contains too many painted items".into());
+        }
+        self.paint.push(Paint::Fill {
+            x,
+            y,
+            width,
+            height,
+            color: 0x191919ff,
+        });
+        if video::direct_source(self.document, index).is_none()
+            && !self.nodes[index]
+                .attribute("src")
+                .is_some_and(|src| src.starts_with("blob:null/"))
+        {
+            return Ok(());
+        }
+        self.paint.push(Paint::Video {
+            x,
+            y,
+            width,
+            height,
+            element: index,
+        });
+
+        if width.min(height) >= 24.0 {
+            let run = Run {
+                text: "▶".into(),
+                style: TextStyle {
+                    size: 20.0,
+                    line_height: None,
+                    color: 0xffffffff,
+                    flags: 0,
+                    align: TextAlign::Center,
+                },
+                link: None,
+                element: None,
+            };
+            let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+            let text = Paragraph::new(&runs)?;
+            let (line, metrics) = text.break_line(0, length, width)?;
+            self.paint.push(Paint::Line {
+                x: x + (width - metrics.width) / 2.0,
+                baseline: y + (height + metrics.ascent - metrics.descent) / 2.0,
+                line,
+                targets: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn paint_input(
+        &mut self,
+        index: usize,
+        kind: InputKind,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(), String> {
+        if width <= 0.0 || height <= 0.0 {
+            return Ok(());
+        }
+        let node = &self.nodes[index];
+        let value = self.document.input_value(index).unwrap_or_default();
+        let mut style = self.styles[index].text;
+        let text: String = if kind == InputKind::Checkable {
+            if node.attribute("checked").is_some() {
+                "✓"
+            } else {
+                ""
+            }
+            .into()
+        } else if kind == InputKind::Password && !value.is_empty() {
+            value.chars().take(1024).map(|_| '•').collect()
+        } else if kind == InputKind::Submit && node.attribute("value").is_none() {
+            "Submit".into()
+        } else if value.is_empty() {
+            style.color = 0x666666ff;
+            node.attribute("placeholder")
+                .unwrap_or_default()
+                .chars()
+                .take(1024)
+                .collect()
+        } else {
+            value.chars().take(1024).collect()
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let run = Run {
+            text,
+            style,
+            link: None,
+            element: None,
+        };
+        let (runs, _, _, length) = text_runs(std::slice::from_ref(&run));
+        let text = Paragraph::new(&runs)?;
+        let (line, metrics) = text.break_line(0, length, width)?;
+        let baseline = y + (height + metrics.ascent - metrics.descent) / 2.0;
+        self.paint.push(Paint::Line {
+            x,
+            baseline,
+            line,
+            targets: Vec::new(),
+        });
+        Ok(())
     }
 
     pub(super) fn href_for(&mut self, index: usize, inherited: Option<usize>) -> Option<usize> {
@@ -667,6 +841,7 @@ fn move_items(paint: &mut [Paint], links: &mut [Link], dx: f64, dy: f64) {
             Paint::Fill { x, y, .. }
             | Paint::Vector { x, y, .. }
             | Paint::Canvas { x, y, .. }
+            | Paint::Video { x, y, .. }
             | Paint::Hit { x, y, .. } => {
                 *x += dx;
                 *y += dy;
@@ -714,6 +889,37 @@ mod tests {
         assert_eq!(pixel(&frame, 240, 95, 25), BLUE);
         assert_eq!(pixel(&frame, 240, 205, 25), BLUE);
         assert_eq!(pixel(&frame, 240, 205, 10), WHITE);
+    }
+
+    #[test]
+    fn video_regions_follow_flow_and_flex_alignment() {
+        let page = br#"
+            <style>
+              body { margin: 0; }
+              main { display: flex; width: 400px; height: 100px;
+                     justify-content: end; align-items: center; }
+            </style>
+            <body>
+              <video src="/default.mp4"></video>
+              <main><video src="/aligned.mp4" width="120" height="60"></video></main>
+            </body>
+        "#;
+        let frame = render(page, 400, 250, 1.0).unwrap();
+        let [flow, flex] = &frame.videos[..] else {
+            panic!("expected two visible video regions");
+        };
+        let flow = &flow.rect;
+        assert_eq!(
+            (flow.x, flow.y, flow.width, flow.height),
+            (0.0, 0.0, 300.0, 150.0)
+        );
+        let flex = &flex.rect;
+        assert_eq!(
+            (flex.x, flex.y, flex.width, flex.height),
+            (280.0, 170.0, 120.0, 60.0)
+        );
+        assert_eq!(pixel(&frame, 400, 281, 171), &[25, 25, 25, 255]);
+        assert_eq!(pixel(&frame, 400, 279, 171), WHITE);
     }
 
     #[test]

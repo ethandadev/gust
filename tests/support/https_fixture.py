@@ -12,11 +12,86 @@ import threading
 
 BODY = b"gust fixture\x00\xff\r\n"
 SCRIPT = "print('Crossing 港');\n".encode("utf-8")
-SCRIPT_LIMIT = 256 * 1024
+STYLESHEET = "body::before { content: '港'; }\n".encode("utf-8")
+SUBRESOURCE_LIMIT = 256 * 1024
+ENFORCING_POLICIES = {
+    "self": ["default-src 'none'; style-src  'self'; script-src 'none'"],
+    "elem": ["style-src 'none'; STYLE-SRC-ELEM 'SELF'"],
+    "elem-deny": ["default-src 'self'; style-src 'self'; style-src-elem 'none'"],
+    "default": ["default-src 'self'"],
+    "default-deny": ["default-src 'none'"],
+    "ungoverned": ["script-src 'none'; style-src-attr 'none'"],
+    "wildcard": ["style-src * https:"],
+    "empty": ["style-src; default-src 'self'"],
+    "first": ["style-src 'self'; STYLE-SRC 'none'"],
+    "first-deny": ["style-src 'none'; STYLE-SRC 'self'"],
+    "multiple": ["style-src 'self', default-src 'self'"],
+    "multiple-deny": ["style-src 'self', default-src 'none'"],
+    "repeated-deny": ["style-src 'self'", "style-src 'none'"],
+    "sandbox": ["style-src 'self'; sandbox allow-same-origin"],
+    "sandbox-deny": ["style-src 'self'; sandbox allow-scripts"],
+    "malformed": ["style-src='self'"],
+    "malformed-separator": ["style-src 'self', "],
+    "malformed-source": ["style-src 'bogus 'self'"],
+    "form-script-only": ["require-trusted-types-for 'script'", "script-src 'none'; base-uri 'self'"],
+    "form-action": ["form-action 'none'"],
+    "frame-only": ["frame-ancestors 'none'"],
+    "connect-only": ["connect-src 'self'"],
+    "connect-deny": ["connect-src 'none'"],
+    "connect-override": ["default-src 'none'; CONNECT-SRC 'SELF'"],
+    "connect-empty": ["default-src 'self'; connect-src"],
+    "connect-wildcard": ["connect-src * wss:"],
+    "connect-host": ["connect-src wss://localhost"],
+    "connect-first": ["connect-src 'self'; connect-src 'none'"],
+    "connect-multiple": ["connect-src 'self', default-src 'self'"],
+    "connect-repeated-deny": ["connect-src 'self'", "default-src 'none'"],
+    "connect-malformed-source": ["connect-src 'bogus 'self'"],
+    "media-only": ["media-src 'self'"],
+    "trusted-types": ["require-trusted-types-for 'script'"],
+    "script-attr": ["script-src-attr 'none'"],
+    "script-elem": ["frame-ancestors 'none'", "SCRIPT-SRC-ELEM 'none'"],
+    "sandbox-scripts-allowed": ["sandbox allow-scripts allow-same-origin"],
+    "form-sandbox": ["sandbox allow-same-origin"],
+    "form-sandbox-opaque": ["sandbox allow-forms"],
+    "form-sandbox-allowed": ["sandbox allow-forms allow-same-origin"],
+}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    def html(self, status, body, headers=()):
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        origin = f"https://localhost:{self.server.server_port}"
+        if self.path == "/form-post" and self.headers.get("Origin") == origin and \
+                self.headers.get("Content-Type") == "application/x-www-form-urlencoded" and \
+                self.headers.get("Cookie") == "preflight=ready" and \
+                body == b"email=test%40example.com&password=not-a-real-secret":
+            self.html(303, b"", [("Location", "/form-session"),
+                                 ("Set-Cookie", "session=test; Secure; HttpOnly; Path=/")])
+        elif self.path == "/form-cross-origin":
+            self.html(307, b"", [("Location", f"https://127.0.0.1:{self.server.server_port}/form-post")])
+        else:
+            self.html(401, b"Sign-in failed")
+
     def do_GET(self):
+        if self.path == "/form-start":
+            self.html(200, b"<form method='post' action='/form-post'><input name='email'>"
+                      b"<input name='password' type='password'><button>Sign in</button></form>",
+                      [("Set-Cookie", "preflight=ready; Secure; HttpOnly; Path=/")])
+            return
+        if self.path == "/form-session":
+            signed_in = "session=test" in self.headers.get("Cookie", "").split("; ")
+            self.html(200 if signed_in else 401, b"Signed in" if signed_in else b"Sign-in required")
+            return
+
         redirects = {
             "/redirect": "/content",
             "/loop": "/loop",
@@ -24,6 +99,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/outside": "https://127.0.0.2:1/",
             "/script-redirect": "/assets/main.js",
             "/script-other-port": "https://localhost:1/assets/main.js",
+            "/stylesheet-redirect": "/assets/main.css",
+            "/stylesheet-other-port": "https://localhost:1/assets/main.css",
         }
         if self.path in redirects:
             self.send_response(302)
@@ -33,11 +110,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path.startswith("/assets/"):
-            self.send_script()
+            self.send_subresource()
             return
 
         self.send_response(404 if self.path == "/missing" else 200)
         self.send_header("Content-Type", "application/octet-stream")
+        if self.path.startswith("/csp/"):
+            name = self.path.split("/", 2)[2]
+            if name == "report-only":
+                self.send_header("Content-Security-Policy-Report-Only", "default-src 'none'")
+            for policy in ENFORCING_POLICIES.get(name, []):
+                self.send_header("Content-Security-Policy", policy)
         length = {"/oversized": 32 * 1024 * 1024 + 1, "/truncated": 1024}.get(
             self.path, len(BODY)
         )
@@ -46,35 +129,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != "/oversized":
             self.wfile.write(BODY)
 
-    def send_script(self):
-        body = SCRIPT
-        mime = "Text/JavaScript; charset=utf-8"
+    def send_subresource(self):
+        name = Path(self.path).stem
+        stylesheet = self.path.endswith(".css")
+        body = STYLESHEET if stylesheet else SCRIPT
+        media_type = "Text/CSS" if stylesheet else "Text/JavaScript"
+        mime = f"{media_type}; charset=utf-8"
         status = 200
         length = None
         encoding = None
-        if self.path == "/assets/missing.js":
+        if name == "missing":
             status = 404
-        elif self.path == "/assets/plain.js":
+        elif name == "plain":
             mime = "text/plain"
-        elif self.path == "/assets/quoted-mime.js":
-            mime = 'text/javascript; note="a,b"'
-        elif self.path == "/assets/combined-mime.js":
-            mime = "text/javascript; charset=utf-8, text/html"
-        elif self.path == "/assets/no-mime.js":
+        elif name == "quoted-mime":
+            mime = f'{media_type}; note="a,b"'
+        elif name == "combined-mime":
+            mime = f"{media_type}; charset=utf-8, text/html"
+        elif name == "no-mime":
             mime = None
-        elif self.path == "/assets/bad-utf8.js":
+        elif name == "bad-utf8":
             body = b"\xff"
-        elif self.path == "/assets/oversized.js":
+        elif name == "oversized":
             body = b""
-            length = SCRIPT_LIMIT + 1
-        elif self.path == "/assets/small-compressed.js":
+            length = SUBRESOURCE_LIMIT + 1
+        elif name == "small-compressed":
             body = gzip.compress(body)
             encoding = "gzip"
-        elif self.path == "/assets/large-compressed.js":
-            body = gzip.compress(b"x" * (SCRIPT_LIMIT + 1))
+        elif name == "large-compressed":
+            body = gzip.compress(b"x" * (SUBRESOURCE_LIMIT + 1))
             encoding = "gzip"
-        elif self.path == "/assets/max-compressed.js":
-            body = gzip.compress(b"x" * SCRIPT_LIMIT)
+        elif name == "max-compressed":
+            body = gzip.compress(b"x" * SUBRESOURCE_LIMIT)
             encoding = "gzip"
 
         self.send_response(status)

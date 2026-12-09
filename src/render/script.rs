@@ -1,4 +1,12 @@
-use std::collections::{HashMap, VecDeque};
+mod canvas2d;
+mod media;
+mod mse;
+mod websocket;
+
+pub use media::{VideoPlaybackEvent, VideoPlaybackState};
+pub use websocket::{WebSocketCommand, WebSocketEvent};
+
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::dom::{Document, NodeId, PageScript};
@@ -11,6 +19,7 @@ const WINDOW: u64 = 1 << 63;
 const CONSOLE: u64 = WINDOW + 1;
 const NAVIGATOR: u64 = WINDOW + 2;
 const LANGUAGES: u64 = WINDOW + 3;
+const MEDIA_PROTOTYPE: u64 = WINDOW + 4;
 const EVENT_START: u64 = WINDOW + 4096;
 const CHILDREN: u64 = 1 << 32;
 const CHILD_NODES: u64 = 1 << 33;
@@ -66,7 +75,6 @@ const INSERT_BEFORE: u64 = 43;
 const REMOVE_CHILD: u64 = 44;
 const REPLACE_CHILD: u64 = 45;
 const CONTAINS: u64 = 46;
-const QUEUE_MICROTASK: u64 = 47;
 const SET_TIMEOUT: u64 = 48;
 const CLEAR_TIMEOUT: u64 = 49;
 const NODE_CTOR: u64 = 50;
@@ -78,9 +86,10 @@ const TEXT_CTOR: u64 = 55;
 
 const MAX_RETAINED_NODES: usize = 100_000;
 const MAX_EXPANDOS: usize = 4096;
-const MAX_EVENTS: usize = 4096;
+const MAX_CLICK_EVENTS: usize = 4096;
+const MAX_MEDIA_EVENTS: usize = 4096;
+const MAX_MEDIA_TIME_UPDATES: usize = 65_536;
 const MAX_LISTENERS: usize = 4096;
-const MAX_MICROTASKS: usize = 1024;
 const MAX_TIMERS: usize = 1024;
 
 pub struct ScriptState {
@@ -88,7 +97,7 @@ pub struct ScriptState {
     host: HostState,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Listener {
     target: u64,
     name: String,
@@ -97,6 +106,7 @@ struct Listener {
 }
 
 struct Event {
+    name: &'static str,
     target: u64,
     current: Option<u64>,
     phase: u8,
@@ -120,17 +130,32 @@ struct HostState {
     languages: Vec<String>,
     listeners: Vec<Listener>,
     events: Vec<Event>,
+    click_events: usize,
+    media_events: usize,
+    media_time_updates: usize,
     webgl: HashMap<NodeId, crate::webgl::WebGlSurface>,
+    canvas2d: HashMap<NodeId, canvas2d::Canvas2d>,
     clear_colors: HashMap<NodeId, [f64; 4]>,
     programs: HashMap<NodeId, crate::gl_program::ProgramState>,
     gl_objects: Vec<(NodeId, u8, u32)>,
     buffers: HashMap<NodeId, crate::gl_buffer::BufferState>,
-    microtasks: VecDeque<Value>,
     timers: Vec<Timer>,
     next_timer_id: u32,
+    sockets: websocket::Sockets,
+    mse: mse::Sources,
+    video_playback: HashMap<NodeId, VideoPlaybackState>,
 }
 
-pub fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, Vec<String>) {
+#[cfg(test)]
+fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, Vec<String>) {
+    run_with_modules(document, sources, super::ModuleGraph::default())
+}
+
+pub(super) fn run_with_modules(
+    document: &mut Document,
+    sources: Vec<PageScript>,
+    modules: super::ModuleGraph,
+) -> (ScriptState, Vec<String>) {
     let mut state = ScriptState {
         realm: Realm::new(),
         host: HostState {
@@ -140,14 +165,20 @@ pub fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, V
             languages: preferred_languages(),
             listeners: Vec::new(),
             events: Vec::new(),
+            click_events: 0,
+            media_events: 0,
+            media_time_updates: 0,
             webgl: HashMap::new(),
+            canvas2d: HashMap::new(),
             clear_colors: HashMap::new(),
             programs: HashMap::new(),
             gl_objects: Vec::new(),
             buffers: HashMap::new(),
-            microtasks: VecDeque::new(),
             timers: Vec::new(),
             next_timer_id: 1,
+            sockets: websocket::Sockets::default(),
+            mse: mse::Sources::default(),
+            video_playback: HashMap::new(),
         },
     };
     let mut host = DocumentHost {
@@ -155,16 +186,54 @@ pub fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, V
         state: &mut state.host,
     };
     let mut errors = Vec::new();
-    for script in sources {
-        let source = match script {
-            PageScript::Inline(source)
-            | PageScript::External {
+    for (index, script) in sources.into_iter().enumerate() {
+        let result = match script {
+            PageScript::Inline(source) => state.realm.eval(&source, &mut host).map(|_| ()),
+            PageScript::External {
                 source: Some(source),
+                resolved_url,
                 ..
-            } => source,
+            } => state
+                .realm
+                .eval_with_url(
+                    &source,
+                    resolved_url.as_deref().unwrap_or_default(),
+                    &mut host,
+                )
+                .map(|_| ()),
             PageScript::External { source: None, .. } => continue,
+            PageScript::Module { input, inline, key } => {
+                let key = match key {
+                    Some(key) => key,
+                    None if inline => format!("gust:inline-{index}"),
+                    None => continue,
+                };
+                let Some(source) = modules
+                    .sources
+                    .get(&key)
+                    .or_else(|| inline.then_some(&input))
+                else {
+                    continue;
+                };
+                let mut resolve =
+                    |importer: &str, specifier: &str| modules.resolve(importer, specifier);
+                let inline_url = inline
+                    .then(|| key.strip_prefix("inline-module:"))
+                    .flatten()
+                    .and_then(|key| key.split_once(':'))
+                    .map(|(_, url)| url);
+                if let Some(url) = inline_url {
+                    state
+                        .realm
+                        .evaluate_module_with_url(&key, url, source, &mut host, &mut resolve)
+                } else {
+                    state
+                        .realm
+                        .evaluate_module(&key, source, &mut host, &mut resolve)
+                }
+            }
         };
-        if let Err(error) = state.realm.eval(&source, &mut host) {
+        if let Err(error) = result {
             errors.push(error.to_string());
         }
         flush_microtasks(&mut state.realm, &mut host, &mut errors);
@@ -173,6 +242,40 @@ pub fn run(document: &mut Document, sources: Vec<PageScript>) -> (ScriptState, V
 }
 
 impl ScriptState {
+    pub fn take_dynamic_imports(&mut self) -> Vec<crate::js::DynamicImportRequest> {
+        self.realm.take_dynamic_import_requests()
+    }
+
+    pub fn complete_dynamic_import(
+        &mut self,
+        document: &mut Document,
+        request: u32,
+        response: Result<&str, &str>,
+        graph: super::ModuleGraph,
+    ) -> Vec<String> {
+        let mut host = DocumentHost {
+            document,
+            state: &mut self.host,
+        };
+        let module = response.map_err(str::to_owned).and_then(|key| {
+            graph
+                .sources
+                .get(key)
+                .map(|source| (key, source.as_str()))
+                .ok_or_else(|| "Module source unavailable".to_owned())
+        });
+        let mut errors = Vec::new();
+        if let Err(error) = self.realm.complete_dynamic_import(
+            request,
+            module,
+            &mut host,
+            &mut |importer, specifier| graph.resolve(importer, specifier),
+        ) {
+            errors.push(error.to_string());
+        }
+        flush_microtasks(&mut self.realm, &mut host, &mut errors);
+        errors
+    }
     pub fn next_timer_delay(&self) -> Option<Duration> {
         self.host
             .timers
@@ -216,6 +319,9 @@ impl ScriptState {
         true
     }
     pub fn canvas_pixels(&self, id: NodeId) -> Option<(u32, u32, Vec<u8>)> {
+        if let Some(surface) = self.host.canvas2d.get(&id) {
+            return surface.pixels();
+        }
         let surface = self.host.webgl.get(&id)?;
         Some((surface.width(), surface.height(), surface.read_rgba().ok()?))
     }
@@ -230,15 +336,68 @@ impl ScriptState {
             })
     }
 
+    pub fn update_video_playback(
+        &mut self,
+        document: &mut Document,
+        target: NodeId,
+        state: VideoPlaybackState,
+        event: Option<VideoPlaybackEvent>,
+    ) -> (bool, Vec<String>) {
+        if document
+            .node(target)
+            .is_none_or(|node| node.name() != "video")
+            || (!self.host.video_playback.contains_key(&target)
+                && self.host.video_playback.len() >= MAX_RETAINED_NODES)
+        {
+            return (false, Vec::new());
+        }
+        self.host.video_playback.insert(target, state.normalized());
+        if let Some(event) = event {
+            let name = event.name();
+            let handler = format!("on{name}");
+            if self
+                .host
+                .listeners
+                .iter()
+                .any(|listener| listener.name == name)
+                || self.host.expandos.contains_key(&(target as u64, handler))
+            {
+                return (true, self.dispatch_event(document, target, name, true).1);
+            }
+        }
+        (false, Vec::new())
+    }
+
     pub fn dispatch_click(
         &mut self,
         document: &mut Document,
         target: NodeId,
         trusted: bool,
     ) -> (bool, Vec<String>) {
-        if document.node(target).is_none() || self.host.events.len() >= MAX_EVENTS {
+        self.dispatch_event(document, target, "click", trusted)
+    }
+
+    fn dispatch_event(
+        &mut self,
+        document: &mut Document,
+        target: NodeId,
+        name: &'static str,
+        trusted: bool,
+    ) -> (bool, Vec<String>) {
+        if document.node(target).is_none() {
             return (false, Vec::new());
         }
+        let (count, limit) = match name {
+            "click" => (&mut self.host.click_events, MAX_CLICK_EVENTS),
+            "timeupdate" => (&mut self.host.media_time_updates, MAX_MEDIA_TIME_UPDATES),
+            _ => (&mut self.host.media_events, MAX_MEDIA_EVENTS),
+        };
+        // JavaScript can retain event handles beyond the callback.
+        // Time updates have their own budget so playback and click events stay available.
+        if *count >= limit {
+            return (false, Vec::new());
+        }
+        *count += 1;
         let target = target as u64;
         let mut ancestors = Vec::new();
         let mut parent = document.node(target as NodeId).and_then(|node| node.parent);
@@ -251,6 +410,7 @@ impl ScriptState {
         }
         let index = self.host.events.len();
         self.host.events.push(Event {
+            name,
             target,
             current: None,
             phase: 0,
@@ -263,7 +423,7 @@ impl ScriptState {
             document,
             state: &mut self.host,
         };
-        let mut dispatch = ClickDispatch {
+        let mut dispatch = DomDispatch {
             index,
             runtime: &mut self.realm,
             errors: Vec::new(),
@@ -281,7 +441,7 @@ impl ScriptState {
                 dispatch.invoke(&mut host, target, 2, false);
             }
         }
-        if !host.state.events[index].stopped {
+        if name == "click" && !host.state.events[index].stopped {
             for ancestor in ancestors {
                 dispatch.invoke(&mut host, ancestor, 3, false);
                 if host.state.events[index].stopped {
@@ -298,23 +458,24 @@ impl ScriptState {
     }
 }
 
-struct ClickDispatch<'a> {
+struct DomDispatch<'a> {
     index: usize,
     runtime: &'a mut Realm,
     errors: Vec<String>,
 }
 
-impl ClickDispatch<'_> {
+impl DomDispatch<'_> {
     fn invoke(&mut self, host: &mut DocumentHost<'_>, target: u64, phase: u8, capture: bool) {
         let event = &mut host.state.events[self.index];
         event.phase = phase;
         event.current = Some(target);
+        let name = event.name;
         let event_object = [Value::HostObject(EVENT_START + self.index as u64)];
         let callbacks: Vec<_> = host
             .state
             .listeners
             .iter()
-            .filter(|item| item.target == target && item.name == "click" && item.capture == capture)
+            .filter(|item| item.target == target && item.name == name && item.capture == capture)
             .cloned()
             .collect();
         for listener in callbacks {
@@ -323,7 +484,7 @@ impl ClickDispatch<'_> {
             }
             if host.state.listeners.iter().any(|item| {
                 item.target == target
-                    && item.name == "click"
+                    && item.name == name
                     && item.capture == capture
                     && item.callback == listener.callback
             }) {
@@ -341,7 +502,7 @@ impl ClickDispatch<'_> {
             if let Some(callback) = host
                 .state
                 .expandos
-                .get(&(target, "onclick".into()))
+                .get(&(target, format!("on{name}")))
                 .cloned()
             {
                 if matches!(callback, Value::Object(_) | Value::HostFunction(_)) {
@@ -351,7 +512,9 @@ impl ClickDispatch<'_> {
                         &event_object,
                         host,
                     ) {
-                        Ok(Value::Bool(false)) => host.state.events[self.index].cancelled = true,
+                        Ok(Value::Bool(false)) if name == "click" => {
+                            host.state.events[self.index].cancelled = true;
+                        }
                         Ok(_) => {}
                         Err(error) => self.errors.push(error.to_string()),
                     }
@@ -367,23 +530,92 @@ struct DocumentHost<'a> {
 }
 
 fn flush_microtasks(realm: &mut Realm, host: &mut DocumentHost<'_>, errors: &mut Vec<String>) {
-    for _ in 0..MAX_MICROTASKS {
-        let Some(callback) = host.state.microtasks.pop_front() else {
-            return;
-        };
-        if let Err(error) = realm.call(callback, Value::Undefined, &[], host) {
-            errors.push(error.to_string());
-        }
-    }
-    if !host.state.microtasks.is_empty() {
-        host.state.microtasks.clear();
-        errors.push("Microtask execution limit exceeded".into());
-    }
+    errors.extend(
+        realm
+            .drain_jobs(host)
+            .into_iter()
+            .map(|error| error.to_string()),
+    );
+    mse::checkpoint(realm, host, errors);
 }
 
 impl Host for DocumentHost<'_> {
+    fn trusted_property_sink(&self, object: u64, name: &str) -> Option<crate::js::TrustedType> {
+        use crate::js::TrustedType;
+        if object >= CHILDREN {
+            return None;
+        }
+        let node = self.document.node(object as NodeId)?;
+        match name {
+            "innerHTML" if !node.name().is_empty() => Some(TrustedType::Html),
+            "textContent" | "text" if node.name() == "script" => Some(TrustedType::Script),
+            "src" if node.name() == "script" => Some(TrustedType::ScriptUrl),
+            _ => None,
+        }
+    }
+
+    fn trusted_call_sink(
+        &self,
+        function: u64,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Option<(usize, crate::js::TrustedType)> {
+        use crate::js::TrustedType;
+        let Value::HostObject(object) = receiver else {
+            return None;
+        };
+        if *object >= CHILDREN {
+            return None;
+        }
+        let node = self.document.node(*object as NodeId)?;
+        if node.name().is_empty() {
+            return None;
+        }
+        if function == INSERT_HTML {
+            return Some((1, TrustedType::Html));
+        }
+        if function == SET_ATTRIBUTE
+            && node.name() == "script"
+            && matches!(args.first(), Some(Value::String(name)) if name.eq_ignore_ascii_case("src"))
+        {
+            return Some((1, TrustedType::ScriptUrl));
+        }
+        None
+    }
+    fn is_global_object(&self, object: u64) -> bool {
+        object == WINDOW
+    }
+    fn construct(&mut self, constructor: u64, args: &[Value]) -> Result<Option<Value>, String> {
+        if constructor == mse::CONSTRUCTOR {
+            return self.state.mse.construct().map(Some);
+        }
+        if constructor == websocket::CONSTRUCTOR {
+            return self.state.sockets.construct(args).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn get_function(&mut self, function: u64, name: &str) -> Result<Value, String> {
+        Ok(match function {
+            websocket::CONSTRUCTOR => websocket::constant(name),
+            media::MEDIA_CTOR if name == "prototype" => Value::HostObject(MEDIA_PROTOTYPE),
+            media::MEDIA_CTOR..=media::AUDIO_CTOR => media::constant(name),
+            _ => mse::get_function(function, name),
+        })
+    }
+
     fn has_instance(&mut self, constructor: u64, value: &Value) -> Result<Option<bool>, String> {
-        if !(NODE_CTOR..=TEXT_CTOR).contains(&constructor) {
+        if let Some(result) = self.state.mse.instance(constructor, value) {
+            return Ok(Some(result));
+        }
+        if constructor == websocket::CONSTRUCTOR {
+            return Ok(Some(
+                matches!(value, Value::HostObject(id) if self.state.sockets.id(*id).is_some()),
+            ));
+        }
+        if !(NODE_CTOR..=TEXT_CTOR).contains(&constructor)
+            && !(media::MEDIA_CTOR..=media::AUDIO_CTOR).contains(&constructor)
+        {
             return Ok(None);
         }
         let node = match value {
@@ -394,6 +626,9 @@ impl Host for DocumentHost<'_> {
             NODE_CTOR => true,
             ELEMENT_CTOR | HTML_ELEMENT_CTOR => matches!(node.kind, Kind::Element { .. }),
             IFRAME_CTOR => node.name() == "iframe",
+            media::MEDIA_CTOR => media::is_media_element(node.name()),
+            media::VIDEO_CTOR => node.name() == "video",
+            media::AUDIO_CTOR => node.name() == "audio",
             DOCUMENT_CTOR => matches!(node.kind, Kind::Root),
             TEXT_CTOR => matches!(node.kind, Kind::Text(_)),
             _ => false,
@@ -405,7 +640,6 @@ impl Host for DocumentHost<'_> {
             return Ok(Some(Value::HostFunction(constructor)));
         }
         if let Some(method) = match name {
-            "queueMicrotask" => Some(QUEUE_MICROTASK),
             "setTimeout" => Some(SET_TIMEOUT),
             "clearTimeout" => Some(CLEAR_TIMEOUT),
             _ => None,
@@ -414,7 +648,7 @@ impl Host for DocumentHost<'_> {
         }
         let id = match name {
             "document" => 0,
-            "window" | "self" => WINDOW,
+            "window" | "self" | "globalThis" => WINDOW,
             "console" => CONSOLE,
             "navigator" => NAVIGATOR,
             _ => return Ok(None),
@@ -430,6 +664,12 @@ impl Host for DocumentHost<'_> {
             if let Some(constructor) = dom_constructor(name) {
                 return Ok(Value::HostFunction(constructor));
             }
+        }
+        if let Some(id) = self.state.sockets.id(object) {
+            return Ok(self.state.sockets.get(id, name));
+        }
+        if let Some(value) = self.state.mse.get(object, name) {
+            return Ok(value);
         }
         if (STYLE..STYLE_END).contains(&object) {
             let node = self
@@ -447,6 +687,20 @@ impl Host for DocumentHost<'_> {
         }
         if (GL_OBJECT..WINDOW).contains(&object) {
             return Ok(Value::Undefined);
+        }
+        if let Some(canvas) = canvas2d_node(object) {
+            let context = self
+                .state
+                .canvas2d
+                .get(&canvas)
+                .ok_or("Invalid 2D context")?;
+            return Ok(match name {
+                "canvas" => host_node(canvas),
+                "fillStyle" => context.fill_style(),
+                "fillRect" => Value::HostFunction(canvas2d::FILL_RECT),
+                "clearRect" => Value::HostFunction(canvas2d::CLEAR_RECT),
+                _ => Value::Undefined,
+            });
         }
         if (WEBGL..GL_OBJECT).contains(&object) {
             return Ok(match name {
@@ -509,11 +763,10 @@ impl Host for DocumentHost<'_> {
         }
         let value = match object {
             WINDOW => match name {
-                "queueMicrotask" => Value::HostFunction(QUEUE_MICROTASK),
                 "setTimeout" => Value::HostFunction(SET_TIMEOUT),
                 "clearTimeout" => Value::HostFunction(CLEAR_TIMEOUT),
                 "document" => Value::HostObject(0),
-                "window" | "self" => Value::HostObject(WINDOW),
+                "window" | "self" | "globalThis" => Value::HostObject(WINDOW),
                 "console" => Value::HostObject(CONSOLE),
                 "navigator" => Value::HostObject(NAVIGATOR),
                 _ => Value::Undefined,
@@ -526,6 +779,10 @@ impl Host for DocumentHost<'_> {
                 "language" => string(self.state.languages.first().map_or("en-US", String::as_str)),
                 "languages" => Value::HostObject(LANGUAGES),
                 _ => Value::Undefined,
+            },
+            MEDIA_PROTOTYPE => match name {
+                "canPlayType" => Value::HostFunction(media::CAN_PLAY_TYPE),
+                _ => media::constant(name),
             },
             LANGUAGES => match name {
                 "length" => Value::Number(self.state.languages.len() as f64),
@@ -549,6 +806,29 @@ impl Host for DocumentHost<'_> {
     }
 
     fn set(&mut self, object: u64, name: &str, value: Value) -> Result<(), String> {
+        if self.state.mse.is_read_only(object, name) {
+            return Ok(());
+        }
+        if let Some(canvas) = canvas2d_node(object) {
+            if name == "fillStyle" {
+                let context = self
+                    .state
+                    .canvas2d
+                    .get_mut(&canvas)
+                    .ok_or("Invalid 2D context")?;
+                context.set_fill_style(value);
+                return Ok(());
+            }
+            if name == "canvas" {
+                return Ok(());
+            }
+        }
+        if self.state.sockets.id(object).is_some()
+            && (matches!(name, "readyState" | "url" | "protocol" | "extensions")
+                || websocket::constant(name) != Value::Undefined)
+        {
+            return Ok(());
+        }
         if (STYLE..STYLE_END).contains(&object) {
             let id = (object - STYLE) as NodeId;
             if name == "cssText" {
@@ -595,6 +875,26 @@ impl Host for DocumentHost<'_> {
         }
         if let Some(node) = self.document.node(object as NodeId) {
             match name {
+                "innerHTML" if !node.name().is_empty() => {
+                    let html = if matches!(value, Value::Null) {
+                        String::new()
+                    } else {
+                        value.to_js_string()
+                    };
+                    return self.document.replace_inner_html(object as NodeId, &html);
+                }
+                "text" if node.name() == "script" => {
+                    return self
+                        .document
+                        .set_text_content(object as NodeId, value.to_js_string());
+                }
+                "src" if node.name() == "script" => {
+                    return self.document.set_attribute(
+                        object as NodeId,
+                        name,
+                        value.to_js_string(),
+                    );
+                }
                 "textContent" => {
                     let text = if matches!(value, Value::Null) {
                         String::new()
@@ -602,6 +902,31 @@ impl Host for DocumentHost<'_> {
                         value.to_js_string()
                     };
                     return self.document.set_text_content(object as NodeId, text);
+                }
+                name if media::is_media_element(node.name())
+                    && VideoPlaybackState::default().property(name) != Value::Undefined =>
+                {
+                    return Ok(());
+                }
+                "src" if node.name() == "video" => {
+                    return self.set_video_src(object as NodeId, Some(value.to_js_string()));
+                }
+                "value" if node.name() == "input" => {
+                    let value = if matches!(value, Value::Null) {
+                        String::new()
+                    } else {
+                        value.to_js_string()
+                    };
+                    return self
+                        .document
+                        .set_script_input_value(object as NodeId, value);
+                }
+                "name" if node.name() == "input" => {
+                    return self.document.set_attribute(
+                        object as NodeId,
+                        name,
+                        value.to_js_string(),
+                    );
                 }
                 "width" | "height" if node.name() == "canvas" => {
                     let id = object as NodeId;
@@ -626,6 +951,9 @@ impl Host for DocumentHost<'_> {
                         value.to_js_string(),
                     );
                 }
+                "parentElement" | "lastChild" | "nextSibling" | "previousSibling" => return Ok(()),
+                "lastElementChild" if object == 0 || !node.name().is_empty() => return Ok(()),
+                "nextElementSibling" | "previousElementSibling" if object != 0 => return Ok(()),
                 _ => {}
             }
         }
@@ -664,8 +992,31 @@ impl Host for DocumentHost<'_> {
         Ok(None)
     }
 
+    fn buffer_source_argument(&self, method: u64) -> Option<usize> {
+        (method == mse::APPEND_BUFFER).then_some(0)
+    }
+
+    fn call_with_buffer_source(
+        &mut self,
+        method: u64,
+        receiver: Value,
+        _args: &[Value],
+        bytes: Vec<u8>,
+    ) -> Result<Value, String> {
+        if method == mse::APPEND_BUFFER {
+            return self.state.mse.append(receiver, &bytes);
+        }
+        Err("Invalid buffer source method".into())
+    }
+
     fn call(&mut self, method: u64, receiver: Value, args: &[Value]) -> Result<Value, String> {
-        if (NODE_CTOR..=TEXT_CTOR).contains(&method) {
+        if mse::handles_method(method) {
+            return self.state.mse.call(method, receiver, args);
+        }
+        if (NODE_CTOR..=TEXT_CTOR).contains(&method)
+            || (media::MEDIA_CTOR..=media::AUDIO_CTOR).contains(&method)
+            || method == websocket::CONSTRUCTOR
+        {
             return Err("Illegal constructor".into());
         }
         if method == CLEAR_TIMEOUT {
@@ -708,23 +1059,43 @@ impl Host for DocumentHost<'_> {
             });
             return Ok(Value::Number(id as f64));
         }
-        if method == QUEUE_MICROTASK {
-            let callback = args
-                .first()
-                .filter(|value| matches!(value, Value::Object(_) | Value::HostFunction(_)))
-                .ok_or("Expected a microtask callback")?;
-            if self.state.microtasks.len() >= MAX_MICROTASKS {
-                return Err("Microtask queue limit exceeded".into());
-            }
-            self.state.microtasks.push_back(callback.clone());
-            return Ok(Value::Undefined);
-        }
         if method == LOG {
             return Ok(Value::Undefined);
         }
         let Value::HostObject(receiver) = receiver else {
             return Err("Invalid receiver for DOM method".into());
         };
+        if method == media::CAN_PLAY_TYPE {
+            if receiver >= CHILDREN
+                || !self
+                    .document
+                    .node(receiver as NodeId)
+                    .is_some_and(|node| media::is_media_element(node.name()))
+            {
+                return Err("Invalid media element receiver".into());
+            }
+            let mime = args.first().ok_or("Expected a media type")?.to_js_string();
+            return Ok(string(media::can_play_type(&mime)));
+        }
+        if matches!(method, websocket::SEND | websocket::CLOSE) {
+            let id = self
+                .state
+                .sockets
+                .id(receiver)
+                .ok_or("Invalid WebSocket receiver")?;
+            return if method == websocket::SEND {
+                self.state.sockets.send(id, args)
+            } else {
+                self.state.sockets.close(id, args)
+            };
+        }
+        if matches!(method, canvas2d::FILL_RECT | canvas2d::CLEAR_RECT) {
+            let context = canvas2d_node(receiver)
+                .and_then(|id| self.state.canvas2d.get_mut(&id))
+                .ok_or("Invalid 2D context")?;
+            context.rect(args, method == canvas2d::CLEAR_RECT);
+            return Ok(Value::Undefined);
+        }
         if (CREATE_BUFFER..=DRAW_ARRAYS).contains(&method) {
             return self.call_buffer(method, receiver, args);
         }
@@ -765,8 +1136,19 @@ impl Host for DocumentHost<'_> {
         if method == GET_CONTEXT {
             let id = receiver as NodeId;
             let node = self.document.node(id).ok_or("Invalid canvas")?;
-            if node.name() != "canvas"
-                || !matches!(args.first(), Some(Value::String(s)) if s == "webgl" || s == "experimental-webgl")
+            if node.name() != "canvas" {
+                return Ok(Value::Null);
+            }
+            let context = args.first().unwrap_or(&Value::Undefined).to_js_string();
+            if context == "2d" && !self.state.webgl.contains_key(&id) {
+                self.state
+                    .canvas2d
+                    .entry(id)
+                    .or_insert_with(|| new_canvas2d(node));
+                return Ok(Value::HostObject(canvas2d::CONTEXT + receiver));
+            }
+            if !matches!(context.as_str(), "webgl" | "experimental-webgl")
+                || self.state.canvas2d.contains_key(&id)
             {
                 return Ok(Value::Null);
             }
@@ -788,7 +1170,8 @@ impl Host for DocumentHost<'_> {
                 .get_mut(event_index(receiver)?)
                 .ok_or("Invalid event")?;
             match method {
-                PREVENT_DEFAULT => event.cancelled = true,
+                PREVENT_DEFAULT if event.name == "click" => event.cancelled = true,
+                PREVENT_DEFAULT => {}
                 STOP_PROPAGATION => event.stopped = true,
                 STOP_IMMEDIATE => {
                     event.stopped = true;
@@ -833,19 +1216,34 @@ impl Host for DocumentHost<'_> {
                 .attribute_ignore_ascii_case(&arg(0))
                 .map_or(Value::Null, string),
             HAS_ATTRIBUTE => Value::Bool(node.attribute_ignore_ascii_case(&arg(0)).is_some()),
-            SET_ATTRIBUTE => {
-                if node.name() == "canvas"
-                    && matches!(arg(0).to_ascii_lowercase().as_str(), "width" | "height")
-                {
-                    self.state.webgl.remove(&id);
+            SET_ATTRIBUTE | REMOVE_ATTRIBUTE => {
+                let name = arg(0).to_ascii_lowercase();
+                if node.name() == "video" && name == "src" {
+                    self.set_video_src(id, (method == SET_ATTRIBUTE).then(|| arg(1)))?;
+                    return Ok(Value::Undefined);
                 }
-                self.document.set_attribute(id, &arg(0), arg(1))?;
-                Value::Undefined
-            }
-            REMOVE_ATTRIBUTE => {
-                let resize = node.name() == "canvas"
-                    && matches!(arg(0).to_ascii_lowercase().as_str(), "width" | "height");
-                self.document.remove_attribute(id, &arg(0));
+                let resize = node.name() == "canvas" && matches!(name.as_str(), "width" | "height");
+                let video = match (node.name(), name.as_str()) {
+                    ("source", "src" | "type") => node.parent,
+                    _ => None,
+                }
+                .filter(|video| self.state.video_playback.contains_key(video));
+                let selected = video.and_then(|video| {
+                    super::video::direct_source(self.document, video)
+                        .map(|source| source.src.to_owned())
+                });
+                if method == SET_ATTRIBUTE {
+                    self.document.set_attribute(id, &name, arg(1))?;
+                } else {
+                    self.document.remove_attribute(id, &name);
+                }
+                if let Some(video) = video {
+                    let current =
+                        super::video::direct_source(self.document, video).map(|source| source.src);
+                    if selected.as_deref() != current {
+                        self.state.video_playback.remove(&video);
+                    }
+                }
                 if resize {
                     self.resize_canvas(id);
                 }
@@ -938,7 +1336,7 @@ impl DocumentHost<'_> {
                     let handle = GL_OBJECT + self.state.gl_objects.len() as u64;
                     self.state.gl_objects.push((context, 2, id));
                     Value::HostObject(handle)
-                }))
+                }));
             }
             BIND_BUFFER => {
                 if buffer.is_some() || matches!(args.get(1), Some(Value::Null)) {
@@ -1068,12 +1466,12 @@ impl DocumentHost<'_> {
                         }),
                         _ => None,
                     })
-                    .unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null));
             }
             GET_SHADER_INFO_LOG => {
                 return Ok(first_shader
                     .and_then(|id| state.shader_info_log(id))
-                    .map_or(Value::Null, string))
+                    .map_or(Value::Null, string));
             }
             ATTACH_SHADER => {
                 if let (Some(p), Some(s)) = (first_program, second_shader) {
@@ -1091,12 +1489,12 @@ impl DocumentHost<'_> {
                 return Ok(first_program
                     .filter(|_| number(1) == 35714)
                     .and_then(|id| state.program_link_status(id))
-                    .map_or(Value::Null, Value::Bool))
+                    .map_or(Value::Null, Value::Bool));
             }
             GET_PROGRAM_INFO_LOG => {
                 return Ok(first_program
                     .and_then(|id| state.program_info_log(id))
-                    .map_or(Value::Null, string))
+                    .map_or(Value::Null, string));
             }
             USE_PROGRAM => {
                 if matches!(args.first(), Some(Value::Null)) {
@@ -1115,7 +1513,7 @@ impl DocumentHost<'_> {
                                 == exe.attribute_name
                         })
                         .map_or(-1.0, |_| 0.0),
-                ))
+                ));
             }
             _ => return Err("Invalid WebGL method".into()),
         };
@@ -1134,11 +1532,11 @@ impl DocumentHost<'_> {
             .get(event_index(object)?)
             .ok_or("Invalid event")?;
         Ok(match name {
-            "type" => string("click"),
+            "type" => string(event.name),
             "target" => Value::HostObject(event.target),
             "currentTarget" => event.current.map_or(Value::Null, Value::HostObject),
             "eventPhase" => Value::Number(f64::from(event.phase)),
-            "bubbles" | "cancelable" => Value::Bool(true),
+            "bubbles" | "cancelable" => Value::Bool(event.name == "click"),
             "isTrusted" => Value::Bool(event.trusted),
             "defaultPrevented" => Value::Bool(event.cancelled),
             "preventDefault" => Value::HostFunction(PREVENT_DEFAULT),
@@ -1148,8 +1546,30 @@ impl DocumentHost<'_> {
         })
     }
 
+    fn set_video_src(&mut self, video: NodeId, url: Option<String>) -> Result<(), String> {
+        let previous =
+            super::video::direct_source(self.document, video).map(|source| source.src.to_owned());
+        let node = self.document.node(video).ok_or("Invalid video element")?;
+        let previous_blob = node.attribute("src").filter(|url| url.starts_with("blob:"));
+        let blob_changed = previous_blob != url.as_deref().filter(|url| url.starts_with("blob:"));
+        if let Some(url) = url {
+            self.document.set_attribute(video, "src", url)?;
+        } else {
+            self.document.remove_attribute(video, "src");
+        }
+        let node = self.document.node(video).ok_or("Invalid video element")?;
+        self.state.mse.sync_video(video, node.attribute("src"));
+        let current = super::video::direct_source(self.document, video).map(|source| source.src);
+        if blob_changed || previous.as_deref() != current {
+            self.state.video_playback.remove(&video);
+        }
+        Ok(())
+    }
+
     fn listener(&mut self, target: u64, add: bool, args: &[Value]) -> Result<Value, String> {
         if target != WINDOW
+            && self.state.sockets.id(target).is_none()
+            && !self.state.mse.has_target(target)
             && (target >= CHILDREN || self.document.node(target as NodeId).is_none())
         {
             return Err("Invalid event target".into());
@@ -1182,10 +1602,13 @@ impl DocumentHost<'_> {
     }
 
     fn resize_canvas(&mut self, id: NodeId) {
+        let node = &self.document.nodes[id];
+        if let Some(context) = self.state.canvas2d.get_mut(&id) {
+            *context = new_canvas2d(node);
+        }
         if !self.state.webgl.contains_key(&id) {
             return;
         }
-        let node = &self.document.nodes[id];
         if let Ok(mut surface) = crate::webgl::WebGlSurface::new(
             canvas_dimension(node, "width", 300),
             canvas_dimension(node, "height", 150),
@@ -1203,6 +1626,14 @@ impl DocumentHost<'_> {
         let node = self.document.node(id).ok_or("Invalid DOM node")?;
         let is_element = !node.name().is_empty();
         let value = match name {
+            "src" if node.name() == "video" => string(node.attribute("src").unwrap_or_default()),
+            "value" if node.name() == "input" => {
+                string(self.document.input_value(id).unwrap_or_default())
+            }
+            "name" if node.name() == "input" => string(node.attribute("name").unwrap_or_default()),
+            "canPlayType" if media::is_media_element(node.name()) => {
+                Value::HostFunction(media::CAN_PLAY_TYPE)
+            }
             "getContext" if node.name() == "canvas" => Value::HostFunction(GET_CONTEXT),
             "width" if node.name() == "canvas" => {
                 Value::Number(canvas_dimension(node, "width", 300) as f64)
@@ -1257,17 +1688,39 @@ impl DocumentHost<'_> {
                 }
             }
             "parentNode" => node.parent.map_or(Value::Null, host_node),
+            "parentElement" => node
+                .parent
+                .filter(|&parent| !self.document.nodes[parent].name().is_empty())
+                .map_or(Value::Null, host_node),
             "firstChild" => node
                 .children
                 .first()
                 .copied()
                 .map_or(Value::Null, host_node),
+            "lastChild" => node.children.last().copied().map_or(Value::Null, host_node),
             "firstElementChild" if id == 0 || is_element => node
                 .children
                 .iter()
                 .copied()
                 .find(|&child| !self.document.nodes[child].name().is_empty())
                 .map_or(Value::Null, host_node),
+            "lastElementChild" if id == 0 || is_element => node
+                .children
+                .iter()
+                .rev()
+                .copied()
+                .find(|&child| !self.document.nodes[child].name().is_empty())
+                .map_or(Value::Null, host_node),
+            "nextSibling" | "previousSibling" | "nextElementSibling" | "previousElementSibling" => {
+                let elements_only = matches!(name, "nextElementSibling" | "previousElementSibling");
+                if elements_only && id == 0 {
+                    Value::Undefined
+                } else {
+                    let forward = matches!(name, "nextSibling" | "nextElementSibling");
+                    self.sibling(id, node.parent, forward, elements_only)
+                        .map_or(Value::Null, host_node)
+                }
+            }
             "children" if id == 0 || is_element => Value::HostObject(CHILDREN + id as u64),
             "childNodes" => Value::HostObject(CHILD_NODES + id as u64),
             "id" | "lang" if is_element => string(node.attribute(name).unwrap_or("")),
@@ -1286,9 +1739,34 @@ impl DocumentHost<'_> {
             "prepend" if is_element => Value::HostFunction(PREPEND),
             "remove" if is_element => Value::HostFunction(REMOVE),
             "insertAdjacentHTML" if is_element => Value::HostFunction(INSERT_HTML),
+            name if media::is_media_element(node.name()) => self
+                .state
+                .video_playback
+                .get(&id)
+                .copied()
+                .unwrap_or_default()
+                .property(name),
             _ => Value::Undefined,
         };
         Ok(value)
+    }
+
+    fn sibling(
+        &self,
+        id: NodeId,
+        parent: Option<NodeId>,
+        forward: bool,
+        elements_only: bool,
+    ) -> Option<NodeId> {
+        let children = &self.document.nodes[parent?].children;
+        let index = children.iter().position(|&child| child == id)?;
+        let matches =
+            |&child: &NodeId| !elements_only || !self.document.nodes[child].name().is_empty();
+        if forward {
+            children[index + 1..].iter().copied().find(matches)
+        } else {
+            children[..index].iter().rev().copied().find(matches)
+        }
     }
 
     fn append(&mut self, parent: NodeId, value: &Value, front: bool) -> Result<(), String> {
@@ -1353,8 +1831,15 @@ fn dom_constructor(name: &str) -> Option<u64> {
         "Element" => Some(ELEMENT_CTOR),
         "HTMLElement" => Some(HTML_ELEMENT_CTOR),
         "HTMLIFrameElement" => Some(IFRAME_CTOR),
+        "HTMLMediaElement" => Some(media::MEDIA_CTOR),
+        "HTMLVideoElement" => Some(media::VIDEO_CTOR),
+        "HTMLAudioElement" => Some(media::AUDIO_CTOR),
         "Document" => Some(DOCUMENT_CTOR),
         "Text" => Some(TEXT_CTOR),
+        "WebSocket" => Some(websocket::CONSTRUCTOR),
+        "MediaSource" => Some(mse::CONSTRUCTOR),
+        "SourceBuffer" => Some(mse::BUFFER_CONSTRUCTOR),
+        "URL" => Some(mse::URL),
         _ => None,
     }
 }
@@ -1477,6 +1962,19 @@ fn string(value: &str) -> Value {
     Value::String(value.to_owned())
 }
 
+fn canvas2d_node(object: u64) -> Option<NodeId> {
+    (canvas2d::CONTEXT..WEBGL)
+        .contains(&object)
+        .then(|| (object - canvas2d::CONTEXT) as NodeId)
+}
+
+fn new_canvas2d(node: &super::html::Node) -> canvas2d::Canvas2d {
+    canvas2d::Canvas2d::new(
+        canvas_dimension(node, "width", 300),
+        canvas_dimension(node, "height", 150),
+    )
+}
+
 fn canvas_dimension(node: &super::html::Node, name: &str, default: u32) -> u32 {
     node.attribute_ignore_ascii_case(name)
         .and_then(|s| s.trim().parse().ok())
@@ -1486,6 +1984,101 @@ fn canvas_dimension(node: &super::html::Node, name: &str, default: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_properties_use_live_form_state() {
+        let page = br#"<form id='form' action='/auth' method='post'>
+            <input id='account' name='before' value='markup' maxlength='1' readonly>
+            <input id='password' name='password' type='password'>
+            <input id='token' name='token' type='hidden' value='initial'>
+            <button id='submit'>Continue</button>
+            </form><p id='result'></p><script>
+            let a = document.getElementById('account');
+            let p = document.getElementById('password');
+            let t = document.getElementById('token');
+            let f = document.getElementById('form');
+            let before = a.value;
+            a.value = 'updated';
+            a.setAttribute('value', 'new default');
+            a.name = 'account';
+            p.value = null;
+            let wasEmpty = p.value === '';
+            p.value = 'secret';
+            t.value = 'updated token';
+            let field = document.createElement('input');
+            field.name = 'extra';
+            field.value = 42;
+            f.appendChild(field);
+            document.getElementById('result').textContent =
+                before + ':' + a.value + ':' + a.getAttribute('value') + ':' +
+                a.getAttribute('name') + ':' + t.getAttribute('value') + ':' +
+                wasEmpty + ':' + field.value;
+            </script>"#;
+        let mut document = Document::parse(page).unwrap();
+        let scripts = document.scripts();
+        let (_, errors) = run(&mut document, scripts);
+        assert!(errors.is_empty(), "{errors:?}");
+        let result = document.by_id("result").unwrap();
+        assert_eq!(
+            document.text_content(result).as_deref(),
+            Some("markup:updated:new default:account:updated token:true:42")
+        );
+
+        let submission = document
+            .form_submission(document.by_id("submit").unwrap(), false)
+            .unwrap();
+        let mut fields = submission.fields.iter().map(|(name, _)| name.as_str());
+        assert!(fields
+            .by_ref()
+            .eq(["account", "password", "token", "extra"]));
+        let values = submission.fields.iter().map(|(_, value)| value.as_str());
+        assert!(values.eq(["updated", "secret", "updated token", "42"]));
+    }
+
+    #[test]
+    fn canvas_2d_draws_and_clears_pixels_after_resize() {
+        let mut document = Document::parse(
+            br#"
+            <canvas id="image" width="3" height="2"></canvas>
+            <script>
+                let canvas = document.getElementById('image');
+                let ctx = canvas.getContext('2d');
+                ctx.fillStyle = 'red';
+                ctx.fillRect(0, 0, 3, 2);
+                canvas.setAttribute('width', '3');
+                if (ctx !== canvas.getContext('2d') || ctx.canvas !== canvas ||
+                    ctx.fillStyle !== '#000000' || canvas.getContext('webgl') !== null) {
+                    throw 'incorrect canvas context state';
+                }
+                ctx.fillStyle = 'blue';
+                ctx.fillStyle = 'invalid';
+                ctx.fillRect(-1, 0, 3, 1);
+                ctx.fillStyle = 'rgb(255, 0, 0)';
+                ctx.fillRect(3, 2, -2, -1);
+                ctx.clearRect(1, 0, 1, 2);
+            </script>
+        "#,
+        )
+        .unwrap();
+        let scripts = document.scripts();
+        let (state, errors) = run(&mut document, scripts);
+        assert!(errors.is_empty(), "{errors:?}");
+        let id = document.by_id("image").unwrap();
+        let (w, h, pixels) = state.canvas_pixels(id).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(
+            pixels,
+            [
+                [0, 0, 255, 255],
+                [0; 4],
+                [0; 4],
+                [0; 4],
+                [0; 4],
+                [255, 0, 0, 255]
+            ]
+            .concat()
+        );
+    }
 
     #[test]
     fn webgl_resize_preserves_clear_color() {
@@ -1605,6 +2198,44 @@ mod tests {
         assert_eq!(
             doc.text_content(doc.by_id("result").unwrap()).as_deref(),
             Some("true:true:true:1:true:false:true")
+        );
+    }
+
+    #[test]
+    fn tree_navigation_distinguishes_nodes_from_elements_and_tracks_moves() {
+        let mut doc = Document::parse(br#"<html><body><div id='p'><i id='a'></i>middle<i id='b'></i>end</div><div id='q'></div><p id='result'></p><script>
+            let p = document.getElementById('p');
+            let q = document.getElementById('q');
+            let a = document.getElementById('a');
+            let b = document.getElementById('b');
+            let middle = a.nextSibling;
+            let tail = p.lastChild;
+            let nodes = middle.textContent === 'middle' && tail.textContent === 'end'
+                && middle.nextSibling === b && b.previousSibling === middle
+                && a.previousSibling === null && tail.nextSibling === null;
+            let elements = p.lastElementChild === b && a.nextElementSibling === b
+                && b.previousElementSibling === a && middle.previousElementSibling === a
+                && tail.nextElementSibling === null;
+            let parents = middle.parentElement === p && document.documentElement.parentElement === null
+                && document.documentElement.parentNode === document;
+            a.nextSibling = null;
+            let readOnly = a.nextSibling === middle;
+            q.appendChild(b);
+            let moved = p.lastElementChild === a && a.nextElementSibling === null
+                && b.parentElement === q && q.lastChild === b
+                && b.previousSibling === null && b.previousElementSibling === null;
+            q.removeChild(b);
+            let detached = b.parentElement === null && b.nextSibling === null
+                && q.lastChild === null && q.lastElementChild === null;
+            document.getElementById('result').textContent =
+                nodes + ':' + elements + ':' + parents + ':' + readOnly + ':' + moved + ':' + detached;
+        </script></body></html>"#).unwrap();
+        let scripts = doc.scripts();
+        let (_, errors) = run(&mut doc, scripts);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            doc.text_content(doc.by_id("result").unwrap()).as_deref(),
+            Some("true:true:true:true:true:true")
         );
     }
 
