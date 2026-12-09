@@ -274,7 +274,7 @@ main queue, so no run loop is needed.
 ## Tests
 
 ```sh
-cargo test --locked downloads
+cargo test --locked -p gust-net downloads
 ```
 
 `crates/gust-net/src/tests/downloads.rs` covers the pure helpers and the speed meter.

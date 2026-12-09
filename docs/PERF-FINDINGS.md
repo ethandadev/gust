@@ -177,7 +177,7 @@ Scroll path, measured rather than changed. `paint_at` already keeps the layout
 and the display list keyed by viewport, so a scroll does no parse, style or
 layout (`layout_ms` is 0.0 in `perf_scroll.py`) and re-rasters only. A warm
 repaint of a 3,000 paragraph page (161,000 px tall) at 1840x1104 costs 0.52 ms
-(`cargo test --release scroll_repaint_cost -- --ignored --nocapture`), about 0.7
+(`cargo test --release -p gust-render scroll_repaint_cost -- --ignored --nocapture`), about 0.7
 to 1.0 ms in the app on the 600 and 6,000 paragraph articles. The rest of the
 1.6 ms round trip is XPC transport. A band-only render or frame shifting would
 save part of 0.5 ms and needs a protocol change, so it was not done. Frames are

@@ -23,7 +23,7 @@ Everything is pure Rust with no third-party crates, matching the rest of the pro
 | `api.rs` | The `chrome.*`/`browser.*` surface table with status per namespace and member, a generated compat report, manifest compatibility analysis, extension URL helpers, and the promise-vs-callback shim specification as testable Rust. | yes |
 | `zip.rs` | Dependency-free ZIP + inflate + CRC-32 + CRX2/CRX3 header reader with strict path-traversal protection. Unpacks `.crx`, `.xpi`, `.zip`. | yes |
 
-`cargo test --locked ext::` runs 205 tests. They are unit tests of logic against hand-built
+`cargo test --locked -p gust-ext` runs 205 tests. They are unit tests of logic against hand-built
 inputs and a few vectors generated with Python's `zlib`/`zipfile`. They do not exercise a real
 extension, a real page or a real browser window.
 

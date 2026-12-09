@@ -5,8 +5,8 @@ the other three need the network or a lot of CPU and are run on demand.
 
 | Layer | Command | Answers | Network | In CI by default |
 | --- | --- | --- | --- | --- |
-| Unit and integration | `cargo test --locked` | Does the code do what its authors expected? | local fixture only | yes |
-| Style and lints | `cargo fmt --check`, `cargo clippy -- -D warnings` | Is it formatted and lint-clean? | no | yes |
+| Unit and integration | `cargo test --workspace --locked` | Does the code do what its authors expected? | local fixture only | yes |
+| Style and lints | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | Is it formatted and lint-clean? | no | yes |
 | Compatibility corpus | `python3 tools/compat/compat_corpus.py` | Does Gust survive real documents from ~100 real sites? | yes | no |
 | WPT subset | `python3 tools/test/wpt_runner.py` | How much of a slice of the Web Platform Tests passes? | first run only | no |
 | Fuzz smoke | `python3 tools/test/fuzz_smoke.py` | Does malformed input crash, hang or balloon Gust? | no | no |
@@ -271,15 +271,17 @@ and did not reproduce on the old build either.
 Graphics, Metal and Foundation) for every pull request and push to `main`:
 
 1. `cargo fmt --all -- --check`
-2. `cargo clippy --locked --all-targets -- -D warnings`
+2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
 3. `cargo build --release --locked`
-4. `cargo test --locked` (includes the local HTTPS fixture, which needs
-   `python3` and the system `openssl`, both on the runner)
-5. A tooling smoke check: every script compiles and shows `--help`.
-6. The release binary is uploaded as an artifact.
+4. `cargo test --workspace --locked` (every crate; includes the local HTTPS
+   fixture, which needs `python3` and the system `openssl`, both on the runner)
+5. A tooling check: every Python tool compiles and shows `--help`, and
+   `tools/package/package.sh` is valid shell.
+6. A check that the release binary contains none of the test-only trust hooks.
+7. The release binary is uploaded as an artifact.
 
-All six steps pass on the current tree. The network corpus, the WPT subset and
-the fuzz run are in a separate `extended` job that only runs when started by
+The network corpus, the WPT subset, the renderer-isolation check on the packaged
+app and the fuzz run are in a separate `extended` job that only runs when started by
 hand (Actions tab, "Run workflow", tick *extended*): it uses the live internet
 and its results move with the world, so it must not gate merges. To run it on a
 schedule add a `schedule:` trigger to the workflow and relax its `if:` accordingly.
@@ -288,10 +290,16 @@ The same checks locally:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked
-cargo test --locked
+cargo test --workspace --locked
 ```
+
+`cargo test --workspace` runs the unit tests of all five crates plus the integration test in
+`crates/gust/tests`. Run one crate with `cargo test -p gust-render`. A release-mode test run
+needs the test hooks: `cargo test --release -p gust-net --features test-hooks` (see `SECURITY.md`).
+The app-driving scripts (`tools/test/verify_downloads_app.py`, `tools/bench/perf_scroll.py`,
+`tools/bench/perf_modules.py`) need the app from `tools/package/package.sh --test-hooks`.
 
 ## Files
 
@@ -307,4 +315,5 @@ cargo test --locked
 | `tools/test/fuzz_smoke.py` | Seeded fuzz smoke test |
 | `tests/data/fuzz-known.json` | Known fuzz findings |
 | `tools/lib/gust_proc.py` | Shared bounded-process helper |
+| `tools/package/package.sh` | Builds and signs `Gust.app` (`--test-hooks` for the scripted-test app) |
 | `.github/workflows/ci.yml` | CI workflow |
