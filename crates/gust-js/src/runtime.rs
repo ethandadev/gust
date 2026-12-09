@@ -679,7 +679,7 @@ struct Object {
     function_props_realized: bool,
     /// For Map and Set once they grow past a few entries: key to position in the entry list,
     /// so that lookups are constant time. Always kept in step with the entries when present.
-    lookup: Option<Box<HashMap<CollectionKey, usize>>>,
+    lookup: Option<HashMap<CollectionKey, usize>>,
 }
 
 /// A hashable stand-in for a Map or Set key, equal exactly when SameValueZero is.
@@ -757,7 +757,7 @@ impl Object {
                     table.insert(CollectionKey::of(stored), position);
                 }
             }
-            self.lookup = Some(Box::new(table));
+            self.lookup = Some(table);
         }
         self.lookup
             .as_ref()
